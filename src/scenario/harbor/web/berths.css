@@ -1,0 +1,35 @@
+/* The board of the berths, as the port office reads it from the door. */
+:root {
+    --quay: #1d4e5f;
+    --water: #2f7d95;
+    --taken: #d1495b;
+    --free: #7fb069;
+    --paper: #f7f3e8;
+    --fog: rgb(29 78 95 / 35%);
+}
+
+/* #region Board */
+.board {
+    display: grid;
+    gap: 6px;
+    background: var(--paper);
+    color: #24313a;
+    border: 1px solid rgba(29, 78, 95, 0.4);
+}
+
+.berth {
+    padding: 8px 12px;
+    border-radius: 3px;
+    box-shadow: 0 1px 2px hsla(198, 53%, 24%, 0.3);
+}
+
+.berth--taken {
+    background: #d1495b;
+    color: #fff;
+}
+/* #endregion */
+
+.legend {
+    color: #5c6f7b;
+    font-size: 12px;
+}

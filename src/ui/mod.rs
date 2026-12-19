@@ -1,0 +1,513 @@
+//! The window (spec 2): a rail of sections, the sidebar, tabs in one or two
+//! groups, the status bar. [`Workbench`] holds everything a window shows; the
+//! other files draw its parts and run its commands.
+
+mod act;
+mod author;
+mod blame;
+mod branches;
+mod carry;
+mod change_rows;
+mod changes;
+pub mod command;
+mod commit;
+pub mod config;
+mod controls;
+mod dialogs;
+mod diff_sides;
+mod diff_tab;
+mod editing;
+mod files;
+mod files_view;
+mod find_bar;
+mod frame;
+mod git_menu;
+mod history;
+mod history_filter;
+mod huge_editor;
+mod huge_find;
+mod huge_tab;
+mod huge_view;
+mod menus;
+mod merge;
+mod minimap;
+mod moves;
+mod notices;
+mod open_files;
+mod overlay;
+mod paint;
+mod palette;
+mod path_line;
+mod pictures;
+mod preview;
+mod project;
+mod rebase;
+pub mod receiving;
+mod replacing;
+mod restore;
+mod run;
+mod scripts;
+mod search_view;
+mod settings_window;
+mod shell;
+#[cfg(debug_assertions)]
+mod staging;
+mod status_bar;
+mod styled;
+mod symbols;
+mod tabs;
+mod text_tab;
+pub mod theme;
+mod title;
+mod title_bar;
+pub mod updates;
+mod versions;
+mod watch;
+mod welcome;
+#[cfg(test)]
+mod window_tests;
+mod working;
+
+use crate::keeping::Keeper;
+use crate::session::{Frame, Session, Store};
+use command::{Do, Run};
+use gpui_kit::component::input::InputState;
+use gpui_kit::prelude::FluentBuilder as _;
+use gpui_kit::*;
+use std::path::PathBuf;
+use std::time::Duration;
+use theme::{hsla, palette, u};
+
+pub const MIN_SIDEBAR: f32 = 200.;
+pub const MAX_SIDEBAR: f32 = 480.;
+
+/// How long the window waits after a change before the session is written and
+/// the marks are counted again (spec 3.6).
+const SETTLE: Duration = Duration::from_millis(400);
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum Section {
+    #[default]
+    Files,
+    Search,
+    Changes,
+    Scripts,
+}
+
+impl Section {
+    const ALL: [Section; 4] = [
+        Section::Files,
+        Section::Search,
+        Section::Changes,
+        Section::Scripts,
+    ];
+}
+
+/// What the pressed mouse button is moving.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Drag {
+    Sidebar,
+    Split,
+    /// The line above the details of a commit.
+    Details,
+    /// The edge between the versions of a file and their comparison.
+    Versions,
+    Minimap,
+}
+
+pub(crate) struct Workbench {
+    focus: FocusHandle,
+    window: AnyWindowHandle,
+    /// The block of columns the keyboard draws.
+    columns: Option<crate::text::columns::Block>,
+    /// Keeps the open tabs; a window of a test has none.
+    keeper: Option<Keeper>,
+    frame: Option<Frame>,
+    pub(crate) project: Option<project::Project>,
+    git_missing: bool,
+
+    pub(crate) section: Section,
+    pub(crate) sidebar: bool,
+    sidebar_width: f32,
+    tree: files_view::TreeView,
+    pub(crate) search: search_view::SearchView,
+    changes: changes::ChangesView,
+    pub(crate) scripts: scripts::ScriptsView,
+    /// The colours the open comparisons were painted with.
+    look: theme::Look,
+
+    pub(crate) groups: Vec<tabs::Group>,
+    /// Folders of committed files that are closed, by their names.
+    folded_commits: std::collections::HashSet<String>,
+    pub(crate) group: usize,
+    /// The second group stands below the first.
+    stacked: bool,
+    ratio: f32,
+    main: Bounds<Pixels>,
+    tab_ids: u64,
+    untitled: usize,
+    closed: Vec<PathBuf>,
+    /// Tabs to close once they are saved, and what goes with them.
+    closing: Option<(Vec<u64>, dialogs::Leave)>,
+
+    pub(crate) find: find_bar::FindBar,
+    pub(crate) palette: Option<palette::PaletteView>,
+    pub(crate) dialog: Option<dialogs::Dialog>,
+    dialog_focus: FocusHandle,
+    /// The word some dialogs want typed.
+    typed_word: Entity<InputState>,
+    pub(crate) notices: Vec<notices::Notice>,
+    notice_ids: u64,
+    /// A git command that takes a while: "Fetching".
+    pub(crate) working: Option<working::Working>,
+    /// A save of the session that waits for the typing to pause.
+    settling: bool,
+    last_fetch: std::time::Instant,
+    watch: Option<watch::Watch>,
+    drag: Option<Drag>,
+    /// The terminals a test would have seen, with what runs in them.
+    #[cfg(test)]
+    started: Vec<(PathBuf, String)>,
+    _subscriptions: Vec<Subscription>,
+}
+
+impl Workbench {
+    pub(crate) fn new(store: Option<Store>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let appearance = cx.observe_window_appearance(window, |this, _, cx| {
+            let settings = config::settings(cx).clone();
+            theme::apply(cx, &settings);
+            this.repaint_diffs(cx);
+            cx.notify();
+        });
+        let settings = cx.observe_in(&config::shared(cx), window, |this, _, window, cx| {
+            this.settings_changed(window, cx);
+        });
+        // A field or a view that had the keys is gone: the open file gets them.
+        let lost = cx.on_focus_lost(window, |this, window, cx| {
+            if this.dialog.is_none() && this.palette.is_none() {
+                this.focus_active(window, cx);
+            }
+        });
+        let moved = cx.observe_window_bounds(window, |this, window, cx| {
+            this.frame = Some(frame::frame_of(window));
+            this.settle(window, cx);
+        });
+        let used = cx.observe_window_activation(window, |this, window, cx| {
+            this.came_to_front(window, cx);
+        });
+        let view = cx.weak_entity();
+        window.on_window_should_close(cx, move |_, cx| {
+            view.update(cx, |this, cx| this.may_close(cx))
+                .unwrap_or(true)
+        });
+        let focus = cx.focus_handle();
+        window.focus(&focus, cx);
+        let search = search_view::SearchView::new(window, cx);
+        let changes = changes::ChangesView::new();
+        let scripts = scripts::ScriptsView::new(window, cx);
+        let find = find_bar::FindBar::new(window, cx);
+        let sidebar_width = config::settings(cx).sidebar_width;
+        let mut this = Workbench {
+            focus,
+            window: window.window_handle(),
+            columns: None,
+            keeper: store.map(Keeper::new),
+            // A window nobody moves comes back as well.
+            frame: Some(frame::frame_of(window)),
+            project: None,
+            git_missing: crate::git::version().is_none(),
+            section: Section::default(),
+            sidebar: true,
+            sidebar_width,
+            tree: files_view::TreeView::default(),
+            search,
+            changes,
+            scripts,
+            look: theme::look(),
+            groups: vec![tabs::Group::default()],
+            folded_commits: std::collections::HashSet::new(),
+            group: 0,
+            stacked: false,
+            ratio: 0.5,
+            main: Bounds::default(),
+            tab_ids: 0,
+            untitled: 0,
+            closed: Vec::new(),
+            closing: None,
+            find,
+            palette: None,
+            dialog: None,
+            dialog_focus: cx.focus_handle(),
+            typed_word: cx.new(|cx| InputState::new(window, cx)),
+            notices: Vec::new(),
+            notice_ids: 0,
+            working: None,
+            settling: false,
+            last_fetch: std::time::Instant::now(),
+            watch: None,
+            drag: None,
+            #[cfg(test)]
+            started: Vec::new(),
+            _subscriptions: vec![appearance, settings, lost, moved, used],
+        };
+        this.tell_repairs(cx);
+        this.keep_watching(window, cx);
+        this
+    }
+
+    /// The first thing a window shows: what it had, what the program was
+    /// started with, or an empty tab.
+    pub(crate) fn begin(
+        &mut self,
+        files: Vec<PathBuf>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.restore(window, cx);
+        // A file is read beside the window and gets its tab a little later.
+        let comes = files.iter().any(|path| !path.is_dir());
+        self.open_paths(files, window, cx);
+        if !comes && self.tabs().next().is_none() && config::settings(cx).start_empty {
+            self.new_file(window, cx);
+        }
+    }
+
+    /// Settings that were out of range are told once, in the first window.
+    fn tell_repairs(&mut self, cx: &mut Context<Self>) {
+        let shared = config::shared(cx);
+        let repaired = shared.update(cx, |config, _| std::mem::take(&mut config.repaired));
+        if !repaired.is_empty() {
+            let names = repaired.join(", ");
+            self.notify(format!("Set back to standard: {names}"), None, cx);
+        }
+    }
+
+    /// Work that needs the window, from a place that has none at hand. It may be
+    /// in the middle of drawing or of another event, so it comes after that.
+    fn in_window(
+        &self,
+        cx: &mut Context<Self>,
+        work: impl FnOnce(&mut Self, &mut Window, &mut Context<Self>) + 'static,
+    ) {
+        let (window, view) = (self.window, cx.weak_entity());
+        cx.defer(move |cx| {
+            let _ = window.update(cx, |_, window, cx| {
+                let _ = view.update(cx, |this, cx| work(this, window, cx));
+            });
+        });
+    }
+
+    /// Wait for the typing to pause, then write the session and count the
+    /// marks of the changed file.
+    fn settle(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.settling {
+            return;
+        }
+        self.settling = true;
+        cx.spawn_in(window, async move |this, cx| {
+            cx.background_executor().timer(SETTLE).await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                this.settling = false;
+                this.refresh_marks(window, cx);
+                this.refresh_diffs(window, cx);
+                this.refresh_previews(cx);
+                this.refresh_symbols(cx);
+                this.keep_session(cx);
+                this.keep_drafts(cx);
+            });
+        })
+        .detach();
+    }
+}
+
+/// Open a window with a folder of its own, files, or nothing yet.
+pub fn open_window(paths: Vec<PathBuf>, cx: &mut App) {
+    let sessions = crate::config::sessions_dir(&config::shared(cx).read(cx).data);
+    let store = Store::new(&sessions)
+        .inspect_err(|e| log::error!("the tabs of this window can't be kept: {e}"))
+        .ok();
+    let frame = front_frame(cx).map(frame::beside);
+    show_window(store, frame, cx, move |workbench, window, cx| {
+        workbench.begin(paths, window, cx);
+    });
+}
+
+/// Open the windows of the last run again, each with its folder, and those
+/// that `paths` need beside them.
+pub fn restore_windows(paths: Vec<PathBuf>, apart: bool, cx: &mut App) {
+    let sessions = crate::config::sessions_dir(&config::shared(cx).read(cx).data);
+    let stores: Vec<(Store, Session)> = Store::all(&sessions)
+        .into_iter()
+        .filter_map(|store| Some((store.clone(), store.load()?)))
+        .collect();
+    let places = stores.iter().map(|(_, session)| receiving::Place {
+        folder: session.folder.clone(),
+        is_free: session.folder.is_none() && session.groups.iter().all(Vec::is_empty),
+    });
+    let front = stores.len().checked_sub(1);
+    let mut shares = receiving::share(places.collect(), front, paths, apart);
+    if stores.is_empty() && shares.is_empty() {
+        shares.push((0, Vec::new()));
+    }
+    let there = stores.len();
+    for (index, (store, session)) in stores.into_iter().enumerate() {
+        let own = shares.iter_mut().find(|share| share.0 == index);
+        let paths = own.map(|share| std::mem::take(&mut share.1));
+        show_window(Some(store), session.frame, cx, |workbench, window, cx| {
+            workbench.begin(paths.unwrap_or_default(), window, cx);
+        });
+    }
+    for (_, paths) in shares.into_iter().filter(|share| share.0 >= there) {
+        open_window(paths, cx);
+    }
+}
+
+/// What the open windows show, without the Settings window.
+fn workbenches(cx: &mut App) -> Vec<Entity<Workbench>> {
+    let shown = |window: AnyWindowHandle, cx: &mut App| {
+        let found = window.update(cx, |root, _, cx| {
+            let view = root
+                .downcast::<gpui_kit::base::Root>()
+                .ok()?
+                .read(cx)
+                .view()
+                .clone();
+            view.downcast::<Workbench>().ok()
+        });
+        found.ok().flatten()
+    };
+    let windows = cx.windows();
+    windows
+        .into_iter()
+        .filter_map(|window| shown(window, cx))
+        .collect()
+}
+
+/// Delete old searches, messages of commits nobody made, and copies no window
+/// needs. What the open windows show is kept.
+pub(super) fn clear_kept(cx: &mut App) {
+    let data = config::shared(cx).read(cx).data.clone();
+    let windows = workbenches(cx);
+    let used: Vec<Store> = windows
+        .iter()
+        .filter_map(|window| Some(window.read(cx).keeper.as_ref()?.store().clone()))
+        .collect();
+    Store::clear(&crate::config::sessions_dir(&data), &used);
+    if let Err(e) = std::fs::remove_file(crate::config::folders_path(&data))
+        && e.kind() != std::io::ErrorKind::NotFound
+    {
+        log::warn!("the notes about folders can't be deleted: {e}");
+    }
+    for window in windows {
+        window.update(cx, |this, cx| this.keep_again(cx));
+    }
+}
+
+/// The place of the window in front, for one that is opened from it.
+fn front_frame(cx: &mut App) -> Option<Frame> {
+    let front = cx.active_window()?;
+    front
+        .update(cx, |_, window, _| frame::frame_of(window))
+        .ok()
+}
+
+/// Open a window and hand its workbench to `begin`.
+pub fn show_window(
+    store: Option<Store>,
+    frame: Option<Frame>,
+    cx: &mut App,
+    begin: impl FnOnce(&mut Workbench, &mut Window, &mut Context<Workbench>) + 'static,
+) {
+    let scale = config::settings(cx).scale;
+    let bounds = frame::place(frame, size(px(1280. * scale), px(820. * scale)), cx);
+    let options = WindowOptions {
+        window_bounds: Some(bounds),
+        window_min_size: Some(size(px(720.), px(420.))),
+        // The title bar is drawn by the app (spec 2.1); the title still names
+        // the window to the taskbar.
+        titlebar: Some(TitlebarOptions {
+            title: Some(crate::config::PRODUCT_NAME.into()),
+            appears_transparent: true,
+            traffic_light_position: Some(point(px(10.), px(10.))),
+        }),
+        app_owns_titlebar_drag: true,
+        ..Default::default()
+    };
+    let task = gpui_kit::open_window(options, cx, move |window, cx| {
+        cx.new(|cx| Workbench::new(store, window, cx))
+    });
+    cx.spawn(async move |cx| {
+        let (window, workbench) = match task.await {
+            Ok(opened) => opened,
+            Err(e) => {
+                log::error!("cannot open the window: {e}");
+                cx.update(|cx| cx.quit());
+                return;
+            }
+        };
+        let _ = window.update(cx, |_, window, cx| {
+            workbench.update(cx, |workbench, cx| begin(workbench, window, cx));
+        });
+    })
+    .detach();
+}
+
+/// Pressing a button leaves the keys where they are: in the text, in a field.
+/// Without this the window itself would take them.
+pub(super) fn keep_focus(area: Div) -> Div {
+    area.on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default())
+}
+
+impl Render for Workbench {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let p = palette(cx);
+        self.name_window(window, cx);
+        let body = div()
+            .flex_1()
+            .min_h_0()
+            .flex()
+            .child(self.rail(cx))
+            .when(self.sidebar, |row| {
+                row.child(self.sidebar_view(window, cx))
+                    .child(self.sidebar_edge(cx))
+            })
+            .child(self.main_view(window, cx));
+        let frame = div()
+            .size_full()
+            .relative()
+            .flex()
+            .flex_col()
+            .map(keep_focus)
+            .child(self.title_bar(window, cx))
+            .child(body)
+            .child(self.status_bar(cx))
+            .child(self.notices_view(cx))
+            .children(self.palette_view(window, cx))
+            .children(self.dialog_view(window, cx));
+        div()
+            .id("workbench")
+            .key_context("Workbench")
+            .track_focus(&self.focus)
+            .size_full()
+            .bg(hsla(p.bg))
+            .text_color(hsla(p.text))
+            .font_family(".SystemUIFont")
+            .text_size(u(12.))
+            .on_action(cx.listener(|this, Run(cmd): &Run, window, cx| this.run(*cmd, window, cx)))
+            .on_action(
+                cx.listener(|this, Do(act): &Do, window, cx| this.act(act.clone(), window, cx)),
+            )
+            .on_mouse_move(cx.listener(Self::drag_moved))
+            // The button can come up over a view that keeps the event, or over
+            // the line that is dragged, which hides the window from the pointer.
+            .capture_any_mouse_up(cx.listener(|this, _, _, cx| this.drag_ended(cx)))
+            .on_mouse_up_out(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| this.drag_ended(cx)),
+            )
+            .on_drop(cx.listener(|this, paths: &ExternalPaths, window, cx| {
+                this.open_paths(paths.paths().to_vec(), window, cx);
+            }))
+            .child(frame)
+    }
+}

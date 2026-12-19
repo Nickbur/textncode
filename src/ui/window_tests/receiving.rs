@@ -1,0 +1,165 @@
+//! Several windows at once: each with a folder of its own, files that come from
+//! another launch, and quitting all of them together.
+
+use super::*;
+use crate::instance::Wish;
+use crate::ui::receiving::{Quitting, receive};
+use crate::ui::{restore_windows, workbenches};
+
+impl Window {
+    fn wish(&mut self, paths: &[&Path]) {
+        let paths = paths.iter().map(|path| path.to_path_buf()).collect();
+        let apart = false;
+        self.receive(Wish::Open { paths, apart });
+    }
+
+    fn receive(&mut self, wish: Wish) -> Option<Quitting> {
+        let answer = self.app.update(|cx| receive(wish, cx));
+        self.app.run_until_parked();
+        answer
+    }
+
+    /// The folders of all windows by their names, and the titles of their tabs.
+    fn windows(&mut self) -> Vec<(String, Vec<String>)> {
+        self.app.update(|cx| {
+            let windows = workbenches(cx);
+            let mut told: Vec<_> = windows
+                .iter()
+                .map(|window| {
+                    let window = window.read(cx);
+                    let folder = window.project.as_ref().map(|project| &project.folder);
+                    let name = folder.map(|folder| crate::files::name_of(folder));
+                    let titles = window.tabs().map(super::super::tabs::Tab::title);
+                    (name.unwrap_or_default(), titles.collect())
+                })
+                .collect();
+            told.sort();
+            told
+        })
+    }
+}
+
+/// Two folders beside each other, the first one open.
+fn two_folders(name: &str) -> (Window, PathBuf) {
+    let window = Window::plain(name, &[("a.txt", "a"), ("inner/b.txt", "b")]);
+    let other = window.folder.with_file_name("other");
+    std::fs::create_dir_all(&other).unwrap();
+    std::fs::write(other.join("c.txt"), "c").unwrap();
+    (window, other)
+}
+
+#[test]
+fn every_folder_has_its_window() {
+    let (mut window, other) = two_folders("receive");
+    window.set(|settings| settings.start_empty = false);
+    let own = window.folder.clone();
+    window.wish(&[&other]);
+    let folders = |window: &mut Window| {
+        let windows = window.windows();
+        windows
+            .into_iter()
+            .map(|window| window.0)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(folders(&mut window), ["other", "project"]);
+    // Each folder is there already.
+    window.wish(&[&own, &other]);
+    assert_eq!(folders(&mut window), ["other", "project"]);
+    // Files go to the window of their folder.
+    window.wish(&[&own.join("inner/b.txt"), &other.join("c.txt")]);
+    assert_eq!(
+        window.windows(),
+        [
+            ("other".into(), vec!["c.txt".into()]),
+            ("project".into(), vec!["b.txt".into()])
+        ]
+    );
+    // Started once more, the program opens one more window, and a folder that
+    // comes then takes it.
+    window.wish(&[]);
+    assert_eq!(folders(&mut window), ["", "other", "project"]);
+    window.wish(&[&own.join("inner")]);
+    assert_eq!(folders(&mut window), ["inner", "other", "project"]);
+    let apart = true;
+    let paths = vec![own];
+    window.receive(Wish::Open { paths, apart });
+    assert_eq!(folders(&mut window).len(), 4);
+    assert_eq!(window.receive(Wish::RegisterTypes), None);
+}
+
+#[test]
+fn all_windows_come_back_with_their_folders() {
+    let (mut window, other) = two_folders("receive-again");
+    window.open("a.txt");
+    window.type_in("typed ");
+    window.wish(&[&other]);
+    window.wish(&[&other.join("c.txt")]);
+    window.wait(500);
+    assert_eq!(window.receive(Wish::Quit), Some(Quitting::Done));
+    let (data, place) = (window.data.clone(), std::mem::take(&mut window.place));
+    let third = window.folder.join("inner");
+    drop(window);
+    let app = TestAppContext::single();
+    app.update(|cx| {
+        gpui_kit::init(cx);
+        config::install(data.clone(), cx);
+        config::update(cx, |settings| settings.fetch_seconds = 0);
+        restore_windows(vec![third], false, cx);
+    });
+    app.run_until_parked();
+    let told = app.update(|cx| {
+        let windows = workbenches(cx);
+        let mut told: Vec<_> = windows
+            .iter()
+            .map(|window| {
+                let window = window.read(cx);
+                let folder = &window.project.as_ref().unwrap().folder;
+                let dirty = window.tabs().filter(|tab| tab.is_dirty()).count();
+                (crate::files::name_of(folder), dirty)
+            })
+            .collect();
+        told.sort();
+        told
+    });
+    assert_eq!(
+        told,
+        [
+            ("inner".into(), 0),
+            ("other".into(), 0),
+            ("project".into(), 1)
+        ]
+    );
+    let _ = std::fs::remove_dir_all(place);
+}
+
+#[test]
+fn quitting_asks_about_what_would_be_lost() {
+    let (mut window, _) = two_folders("receive-quit");
+    window.open("a.txt");
+    window.type_in("typed ");
+    window.set(|settings| settings.restore_unsaved = false);
+    assert_eq!(window.receive(Wish::Quit), Some(Quitting::Asks));
+    window.settle();
+    assert!(window.is_drawn("dialog"));
+    window.update(|this, window, cx| this.accept(window, cx));
+    assert_eq!(window.file("a.txt"), "typed a");
+    assert_eq!(window.titles(), ["a.txt"], "it comes back next time");
+    assert_eq!(window.receive(Wish::Quit), Some(Quitting::Done));
+}
+
+#[test]
+fn an_unfinished_merge_is_asked_about_also_when_text_is_kept() {
+    let mut window = Window::scenario("conflict");
+    window.update(|this, window, cx| {
+        let Some(Content::Merge(merge)) = this.active_tab_mut().map(|tab| &mut tab.content) else {
+            panic!("the conflict is open");
+        };
+        let result = merge.result.clone();
+        result.update(cx, |editor, cx| editor.insert("by hand", window, cx));
+    });
+    assert!(window.read(|this| this.active_tab().unwrap().is_dirty()));
+    assert_eq!(window.receive(Wish::Quit), Some(Quitting::Asks));
+    window.settle();
+    assert!(window.is_drawn("dialog"));
+    assert!(!window.update(|this, _, cx| this.may_close(cx)));
+}

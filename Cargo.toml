@@ -1,0 +1,120 @@
+[package]
+name = "textncode"
+version = "1.0.0"
+edition = "2024"
+description = "A text and code editor for Windows and macOS with git review built in."
+authors = ["burakov"]
+homepage = "https://burakov.net/projects/textncode/"
+repository = "https://github.com/Nickbur/textncode"
+license = "MIT OR Apache-2.0"
+readme = "README.md"
+keywords = ["editor", "text", "code", "git", "diff"]
+categories = ["gui", "text-editors"]
+
+# Installers, via `cargo packager` (BUILD.md, "Packages and releases"): a
+# per-user NSIS setup on Windows, textncode.app and a .dmg on macOS. There is no
+# `before-packaging-command`: the binary is built first, as its own step, so
+# packaging never rebuilds a binary that was already signed.
+[package.metadata.packager]
+product-name = "textncode"
+identifier = "net.burakov.textncode"
+publisher = "burakov"
+copyright = "Copyright (c) 2026 Mykola Burakov"
+category = "DeveloperTool"
+out-dir = "target/packages"
+icons = ["assets/icon.png", "assets/icon.ico", "assets/icon.icns"]
+binaries = [{ path = "textncode", main = true }]
+# The notices of the crates (`npm run license-check` regenerates them), of the
+# grammars and of the file icons.
+resources = ["THIRD-PARTY-NOTICES", "assets/grammars.LICENSE", "assets/file-icons.LICENSE"]
+# The document types of the macOS app, the same list `src/associations.rs`
+# registers on Windows (a test keeps them equal).
+file-associations = [
+    { name = "Text or source code", role = "editor", extensions = [
+        "txt", "text", "astro", "bat", "cmd", "c", "h", "cs", "csx", "cpp", "cc", "cxx", "hpp",
+        "hh", "hxx", "ino", "cmake", "css", "dart", "diff", "patch", "dockerfile", "env", "ex",
+        "exs", "go", "graphql", "gql", "groovy", "gradle", "html", "htm", "xhtml", "ini", "cfg",
+        "conf", "properties", "json", "jsonc", "webmanifest", "map", "java", "js", "mjs", "cjs",
+        "jsx", "kt", "kts", "less", "log", "lua", "mk", "md", "mdx", "markdown", "m", "php", "pl",
+        "pm", "ps1", "psm1", "psd1", "proto", "py", "pyw", "pyi", "rb", "rake", "gemspec", "rs",
+        "scss", "sql", "svg", "sass", "scala", "sc", "sbt", "sh", "bash", "zsh", "fish", "svelte",
+        "swift", "toml", "tsx", "twig", "ts", "mts", "cts", "vue", "xml", "xsd", "xsl", "plist",
+        "csproj", "storyboard", "yml", "yaml", "zig", "zon", "asc", "csv", "lock", "nfo", "reg",
+        "rst", "srt", "tex", "tsv"
+    ] },
+]
+
+# Installs into %LOCALAPPDATA%\Programs\textncode without asking for
+# administrator rights. The template asks a running copy to quit before files
+# are replaced and leaves the file types to the program itself.
+[package.metadata.packager.nsis]
+installer-mode = "currentUser"
+template = "packaging/windows/installer.nsi"
+installer-icon = "assets/icon.ico"
+sidebar-image = "assets/installer-sidebar.bmp"
+appdata-paths = ["$APPDATA/burakov/textncode"]
+
+# Signed with the Developer ID certificate the release workflow imports
+# (APPLE_CERTIFICATE), then notarized and stapled. A macOS package without it
+# can't be opened by most people, so packaging for macOS requires it.
+[package.metadata.packager.macos]
+signing-identity = "Developer ID Application"
+
+# An exception to a lint states why, like `eslint-disable -- <reason>` in JavaScript:
+# write `#[expect(lint, reason = "...")]`.
+[lints.clippy]
+allow_attributes_without_reason = "deny"
+
+# Debug builds optimize the dependencies: unoptimized, tree-sitter and the text
+# layout fall behind the typing in a file of a few thousand lines.
+[profile.dev.package."*"]
+opt-level = 2
+
+[profile.release]
+opt-level = 3
+lto = true
+strip = true
+panic = "abort"
+
+[dependencies]
+anyhow = "1.0.105"
+arboard = { version = "3.6.1", default-features = false }
+cargo-packager-updater = "0.2.3"
+chardetng = "1.0.0"
+directories = "6.0.0"
+encoding_rs = "0.8.44"
+env_logger = "0.11.13"
+globset = "0.4.22"
+gpui-kit = { version = "=0.13.0", features = ["tree-sitter-languages"] }
+grep-matcher = "0.1.10"
+grep-regex = "0.1.15"
+grep-searcher = "0.1.18"
+ignore = "0.4.35"
+jiff = "1.1.1"
+log = "0.4.35"
+memchr = "2.8.4"
+notify = "9.0.0"
+regex = "1.13.2"
+rfd = "0.18.0"
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+similar = "3.3.0"
+single-instance = "0.3.3"
+syntect = { version = "5.3.0", default-features = false, features = ["parsing", "regex-onig"] }
+trash = "5.4.2"
+two-face = { version = "0.5.3", default-features = false, features = ["syntect-onig"] }
+unicode-segmentation = "1.14.0"
+ureq = { version = "3.6.0", default-features = false, features = ["gzip", "native-tls-no-default"] }
+
+[dev-dependencies]
+gpui-kit = { version = "=0.13.0", features = ["test-support"] }
+
+# Windows-only: embeds assets/icon.ico and the version into the .exe.
+[target.'cfg(windows)'.build-dependencies]
+winresource = "0.1"
+
+# Windows-only: the file types and the Explorer menu in the user's registry, and
+# telling Explorer and the terminals that they changed.
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
+winreg = "0.56.0"

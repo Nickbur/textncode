@@ -1,0 +1,15 @@
+{
+    "name": "harbor-web",
+    "private": true,
+    "version": "1.0.0",
+    "type": "module",
+    "scripts": {
+        "serve": "vite --host",
+        "fix": "prettier --write . && eslint . --fix",
+        "build": "vue-tsc --noEmit && vite build",
+        "berths:today": "node scripts/berths.mjs"
+    },
+    "dependencies": {
+        "vue": "3.5.21"
+    }
+}
