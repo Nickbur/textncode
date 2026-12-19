@@ -97,7 +97,8 @@ The packages land in `target/packages`.
 
 - **Windows:** an installer for the user, made from `packaging/windows/installer.nsi` (the template of cargo-packager with
   a few changes, each marked `textncode:`). It installs into `%LOCALAPPDATA%\Programs\textncode` without administrator
-  rights. `textncode --quit` asks a running copy to quit before its files are replaced, and
+  rights. `textncode --quit` asks a running copy to quit before its files are replaced; a silent or passive install
+  stops with exit code 1 when that copy has something that nothing keeps. Then
   `textncode --register-file-types` tells Windows about the file types, the Explorer menu and the folder for `Path`
   (`src/associations.rs`). The uninstaller takes all of it away and asks about your data. An old version that an update
   replaces leaves it as it is. The C++ runtime is inside the program (`.cargo/config.toml`), so nothing else has to be
