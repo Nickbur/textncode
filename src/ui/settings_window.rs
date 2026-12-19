@@ -18,6 +18,7 @@ use crate::settings::{
 };
 use crate::terminal;
 use crate::text::encoding::{Charset, LineEnding};
+use crate::window_frame::Opening;
 use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::component::native_menu::NativeMenu;
 use gpui_kit::component::scroll::ScrollableElement as _;
@@ -362,12 +363,11 @@ pub(super) fn open(page: Page, cx: &mut App) {
         }
     }
     let scale = config::settings(cx).scale;
+    let standard = size(px(760. * scale), px(720. * scale));
+    let opening = Opening::new(super::frame::over(standard, cx), standard, cx);
     let options = WindowOptions {
-        window_bounds: Some(WindowBounds::centered(
-            None,
-            size(px(760. * scale), px(720. * scale)),
-            cx,
-        )),
+        window_bounds: Some(opening.bounds),
+        display_id: opening.display,
         window_min_size: Some(size(px(560.), px(400.))),
         titlebar: Some(TitlebarOptions {
             title: Some(format!("Settings - {PRODUCT_NAME}").into()),

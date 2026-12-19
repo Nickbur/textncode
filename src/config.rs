@@ -53,6 +53,11 @@ pub fn folders_path(data_dir: &Path) -> PathBuf {
     data_dir.join("folders.json")
 }
 
+/// Where the window used last was.
+pub fn window_path(data_dir: &Path) -> PathBuf {
+    data_dir.join("window.json")
+}
+
 /// Open tabs and unsaved text (spec 3.6), one folder for each window.
 pub fn sessions_dir(data_dir: &Path) -> PathBuf {
     data_dir.join("sessions")
@@ -70,6 +75,7 @@ mod tests {
         assert_eq!(settings_path(data).parent(), Some(data));
         assert_eq!(sessions_dir(data).parent(), Some(data));
         assert_eq!(folders_path(data).parent(), Some(data));
+        assert_eq!(window_path(data).parent(), Some(data));
         assert_eq!(log_path(data).parent(), Some(data));
     }
 

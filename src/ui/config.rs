@@ -1,7 +1,7 @@
 //! The settings as all windows share them: a change in the Settings window
 //! shows everywhere at once and is written to the disk.
 
-use super::{command, menus, pictures, theme};
+use super::{command, frame, menus, pictures, theme};
 use crate::config;
 use crate::settings::Settings;
 use gpui_kit::*;
@@ -30,6 +30,7 @@ pub fn install(data: PathBuf, cx: &mut App) {
         repaired,
     });
     cx.set_global(Shared(shared));
+    frame::install(cx);
     menus::install(cx);
     pictures::install(cx);
 }

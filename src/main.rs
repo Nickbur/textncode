@@ -28,6 +28,7 @@ mod testing;
 mod text;
 mod ui;
 mod update;
+mod window_frame;
 
 use anyhow::Result;
 use gpui_kit::{AsyncApp, QuitMode};

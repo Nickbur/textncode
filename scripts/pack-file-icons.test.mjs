@@ -15,13 +15,22 @@ const MAP = {
     light: { fileNames: {}, fileExtensions: { rs: 'crab_light' }, folderNames: {}, folderNamesExpanded: {} },
 };
 
+const grey = (icon) => `<${icon} fill="#90a4ae">`;
+
 describe('pack', () => {
     it('takes the icons that are used, and fills extensions from the languages', () => {
-        const packed = pack(MAP, (icon) => `<${icon}>`);
+        const packed = pack(MAP, grey);
         expect(packed.extensions).toMatchObject({ rs: 'crab', ts: 'typescript', mts: 'typescript' });
         expect(Object.keys(packed.icons)).toEqual([...NAMES, 'typescript']);
-        expect(packed.icons.crab).toBe('<../icons/crab.svg>');
+        expect(packed.icons.crab).toBe('<../icons/crab.svg fill="#90a4ae">');
         expect(packed.light.extensions).toEqual({ rs: 'crab_light' });
+    });
+
+    it('makes the plain folders yellow, and only them', () => {
+        const { icons } = pack(MAP, grey);
+        const yellow = Object.keys(icons).filter((name) => icons[name].includes('fill="#ffca28"'));
+        expect(yellow).toEqual(['folder', 'folder-open']);
+        expect(() => pack(MAP, () => '<svg/>')).toThrow('the icon folder is not #90a4ae any more');
     });
 
     it('stops when an open folder has an icon of another name', () => {
@@ -34,7 +43,7 @@ describe('the command', () => {
     it('writes the icons and their licence', () => {
         const written = {};
         const count = run(['theme'], {
-            read: (file) => (file.endsWith('.json') ? JSON.stringify(MAP) : `${file}\n`),
+            read: (file) => (file.endsWith('.json') ? JSON.stringify(MAP) : `${grey(file)}\n`),
             write: (file, text) => (written[file] = text),
         });
         expect(count).toBeGreaterThan(5);

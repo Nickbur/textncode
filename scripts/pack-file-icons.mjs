@@ -32,6 +32,21 @@ const LANGUAGES = {
     yaml: ['yml', 'yaml'],
 };
 
+// The folders with no icon of their own are grey in the theme. Here they have the yellow of its database folder.
+const PLAIN_FOLDERS = ['folder', 'folder-open'];
+const GREY = '#90a4ae';
+const YELLOW = '#ffca28';
+
+function drawing(name, svg) {
+    if (!PLAIN_FOLDERS.includes(name)) {
+        return svg;
+    }
+    if (!svg.includes(GREY)) {
+        throw new Error(`the icon ${name} is not ${GREY} any more`);
+    }
+    return svg.replaceAll(GREY, YELLOW);
+}
+
 export function pack(map, readIcon) {
     const extensions = { ...map.fileExtensions };
     for (const [language, names] of Object.entries(LANGUAGES)) {
@@ -63,7 +78,7 @@ export function pack(map, readIcon) {
         }
     }
     const at = (name) => map.iconDefinitions[name].iconPath;
-    const icons = Object.fromEntries([...used].sort().map((name) => [name, readIcon(at(name))]));
+    const icons = Object.fromEntries([...used].sort().map((name) => [name, drawing(name, readIcon(at(name)))]));
     return { icons, ...packed };
 }
 
