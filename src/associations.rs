@@ -497,6 +497,27 @@ mod tests {
     }
 
     #[test]
+    fn everything_that_is_written_can_be_taken_away() {
+        let removal = removal();
+        for key in keys(Path::new(r"C:\x\textncode.exe")) {
+            let inside =
+                |whole: &String| key.path == *whole || key.path.starts_with(&format!(r"{whole}\"));
+            let value = (key.path.clone(), key.values[0].0.clone());
+            assert!(
+                removal.keys.iter().any(inside)
+                    || removal.values.contains(&value)
+                    || key.path == REGISTERED_APPLICATIONS,
+                "{} stays",
+                key.path
+            );
+        }
+        // A child goes before its parent, or the parent is never empty.
+        let at = |path: &str| removal.if_empty.iter().position(|known| known == path);
+        assert!(at(r"Software\Classes\.rs\OpenWithProgids") < at(r"Software\Classes\.rs"));
+        assert!(at(r"Software\Classes\Directory\shell") < at(r"Software\Classes\Directory"));
+    }
+
+    #[test]
     fn a_folder_joins_the_path_once() {
         let folder = r"C:\Programs\textncode";
         let joined = with_folder(r"C:\a;C:\b;", folder).unwrap();

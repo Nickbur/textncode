@@ -516,9 +516,10 @@ const FILES: &[(&str, &str)] = &[
         "web/package.json",
         include_str!("scenario/harbor/web/package.json"),
     ),
+    // Under another name here: the lockfiles of npm are never versioned.
     (
         "web/package-lock.json",
-        include_str!("scenario/harbor/web/package-lock.json"),
+        include_str!("scenario/harbor/web/lock.json"),
     ),
     (
         "web/tsconfig.json",

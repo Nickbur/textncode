@@ -2,7 +2,7 @@
 /// comes from Cargo.toml.
 fn main() {
     #[cfg(windows)]
-    {
+    if std::env::var("CARGO_CFG_TARGET_OS").is_ok_and(|system| system == "windows") {
         let mut details = winresource::WindowsResource::new();
         details.set_icon("assets/icon.ico");
         details.set("ProductName", "textncode");

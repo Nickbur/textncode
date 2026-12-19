@@ -101,6 +101,7 @@ pub static LANGUAGES: &[Language] = &[
 ];
 
 impl Language {
+    #[cfg(any(windows, test))]
     pub fn extensions(&self) -> &'static [&'static str] {
         self.extensions
     }
