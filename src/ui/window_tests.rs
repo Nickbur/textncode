@@ -55,6 +55,25 @@ impl Drop for Window {
     }
 }
 
+/// The key that does on this system what `stroke` does on Windows.
+fn here(stroke: &str) -> String {
+    let Some(rest) = stroke.strip_prefix("ctrl-") else {
+        return stroke.to_string();
+    };
+    if !cfg!(target_os = "macos") {
+        return stroke.to_string();
+    }
+    match rest {
+        // Cmd+Tab belongs to the system, so tabs turn with Ctrl there too.
+        "tab" | "shift-tab" => stroke.to_string(),
+        "home" => "cmd-up".into(),
+        "end" => "cmd-down".into(),
+        "h" => "cmd-alt-f".into(),
+        "left" | "right" | "shift-left" | "shift-right" => format!("alt-{rest}"),
+        _ => format!("cmd-{rest}"),
+    }
+}
+
 impl Window {
     fn open_on(data: PathBuf, place: PathBuf, folder: Option<PathBuf>, restore: bool) -> Window {
         let mut app = TestAppContext::single();
@@ -199,13 +218,10 @@ impl Window {
         git(&self.folder, args)
     }
 
+    /// Press keys, written as they are on Windows.
     fn keys(&mut self, keys: &str) {
-        let keys = if cfg!(target_os = "macos") {
-            keys.replace("ctrl-", "cmd-")
-        } else {
-            keys.to_string()
-        };
-        self.cx.simulate_keystrokes(&keys);
+        let keys: Vec<String> = keys.split(' ').map(here).collect();
+        self.cx.simulate_keystrokes(&keys.join(" "));
         self.settle();
     }
 

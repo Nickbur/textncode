@@ -185,6 +185,14 @@ const PARAGRAPHS: [&str; 4] = if cfg!(windows) {
     [""; 4]
 };
 
+/// In a file and in the project. Cmd+H hides the program on macOS, so replacing
+/// has the keys there that it has in VS Code.
+const REPLACING: [&str; 2] = if cfg!(target_os = "macos") {
+    ["mod-alt-f", "mod-alt-shift-f"]
+} else {
+    ["mod-h", "mod-alt-f"]
+};
+
 /// Every command with a name, in the order of the Keyboard page; "mod" is Ctrl
 /// on Windows and Cmd on macOS.
 #[rustfmt::skip]
@@ -246,14 +254,14 @@ const COMMANDS: &[(Cmd, &str, &str, Where)] = &[
     (Cmd::SplitTag, "Put the attributes of a tag on their own lines", "", Code),
 
     (Cmd::Find, "Find", "mod-f", Window),
-    (Cmd::Replace, "Replace", "mod-h", Window),
+    (Cmd::Replace, "Replace", REPLACING[0], Window),
     (Cmd::FindNext, "Next match", "f3", Window),
     (Cmd::FindPrevious, "Previous match", "shift-f3", Window),
     (Cmd::FindAll, "Select all matches", "alt-enter", Window),
     (Cmd::ReplaceOne, "Replace this match", "", Window),
     (Cmd::ReplaceAll, "Replace all matches", "mod-alt-enter", Window),
     (Cmd::FindInProject, "Find in project", "mod-shift-f", Window),
-    (Cmd::ReplaceInProject, "Replace in project", "mod-alt-f", Window),
+    (Cmd::ReplaceInProject, "Replace in project", REPLACING[1], Window),
 
     (Cmd::ToggleSidebar, "Toggle sidebar", "mod-b", Window),
     (Cmd::ShowFiles, "Show files", "mod-1", Window),
@@ -572,6 +580,15 @@ mod tests {
     fn no_key_means_two_things() {
         for (cmd, _, keys, _) in COMMANDS.iter().filter(|(_, _, keys, _)| !keys.is_empty()) {
             assert_eq!(taken_by(keys, *cmd), None, "{keys}");
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn the_keys_of_macos_stay_its_own() {
+        // Hide, hide the others, minimize, the next program, the next window.
+        for keys in ["cmd-h", "cmd-alt-h", "cmd-m", "cmd-tab", "cmd-`"] {
+            assert_eq!(taken_by(keys, Cmd::Cancel), None, "{keys}");
         }
     }
 
