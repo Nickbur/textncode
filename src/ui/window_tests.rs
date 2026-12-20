@@ -14,7 +14,7 @@ use super::{Section, Workbench, config, files, settings_window};
 use crate::scenario::{self, Stage};
 use crate::session::Store;
 use crate::settings::Settings;
-use crate::testing::{Folder, git};
+use crate::testing::{Folder, git, make_repository};
 use crate::text::encoding::{Charset, LineEnding};
 use crate::text::lines::LineCommand;
 use gpui_kit::base::Root;
@@ -1005,7 +1005,6 @@ fn the_pointer_is_a_hand_over_what_can_be_pressed() {
     const HAND: &str = "PointingHand";
     let mut window = Window::project(STORE);
     for place in [
-        "menu",
         "rail.Search",
         "rail.Settings",
         "tree.collapse",
@@ -1018,7 +1017,11 @@ fn the_pointer_is_a_hand_over_what_can_be_pressed() {
     ] {
         assert_eq!(window.pointer(place), HAND, "{place}");
     }
-    assert_eq!(window.pointer("window.close"), "Arrow");
+    // macOS draws these two itself.
+    if !cfg!(target_os = "macos") {
+        assert_eq!(window.pointer("menu"), HAND);
+        assert_eq!(window.pointer("window.close"), "Arrow");
+    }
     assert_eq!(window.pointer("strip-free.0"), "Arrow");
     assert_eq!(window.pointer("sidebar-grip"), "ResizeColumn");
 
@@ -1296,13 +1299,9 @@ fn a_closed_file_is_reverted_on_the_disk_and_comes_back() {
 fn the_map_of_a_diff_leads_to_its_changes() {
     let old: String = (0..400).map(|line| format!("line {line}\n")).collect();
     let mut window = Window::plain("diff-map", &[("long.txt", &old)]);
-    for command in [
-        &["init", "--quiet"][..],
-        &["add", "."],
-        &["commit", "--quiet", "--message", "Long"],
-    ] {
-        window.git(command);
-    }
+    make_repository(&window.folder);
+    window.git(&["add", "."]);
+    window.git(&["commit", "--quiet", "--message", "Long"]);
     let new = old
         .replace("line 20\n", "line twenty\nand one more\n")
         .replace("line 380\n", "");
