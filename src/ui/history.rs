@@ -639,6 +639,7 @@ impl Workbench {
             .flex()
             .items_center()
             .hover(move |style| style.bg(p.hover()))
+            .cursor_pointer()
             .on_click(cx.listener(|this, _, _, cx| this.show_changes(cx)))
             .child(
                 div().w(u(lanes)).pl(u(12. - DOT)).flex_none().child(
@@ -683,6 +684,7 @@ impl Workbench {
             .items_center()
             .when(chosen, |view| view.bg(p.chosen()))
             .when(!chosen, |view| view.hover(move |style| style.bg(p.hover())))
+            .cursor_pointer()
             .on_click(cx.listener({
                 let hash = hash.clone();
                 move |this, event: &ClickEvent, _, cx| {

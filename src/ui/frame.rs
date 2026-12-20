@@ -1,63 +1,87 @@
-//! Where a window stood and where it comes back (spec 11). Screens come and go
-//! between two runs, so a place is taken only when it can still be reached.
+//! Where the window used last stands (spec 2.1). The next window opens there,
+//! or a little beside it as long as it is open.
 
-use crate::session::{Fills, Frame};
+use super::{config, receiving};
+use crate::window_frame::{Fills, Frame};
 use gpui_kit::*;
+use std::path::PathBuf;
 
-/// So much of the title bar has to be on a screen for the window to be moved.
-const REACH: (f32, f32) = (120., 24.);
-/// A new window stands a little beside the one it was opened from.
-const ASIDE: Pixels = px(28.);
+/// A new window stands so much beside the one it was opened from.
+const ASIDE: f32 = 28.;
 
-pub(super) fn frame_of(window: &Window) -> Frame {
-    let (bounds, fills) = match window.window_bounds() {
-        WindowBounds::Windowed(bounds) => (bounds, Fills::Nothing),
-        WindowBounds::Maximized(bounds) => (bounds, Fills::Desktop),
-        WindowBounds::Fullscreen(bounds) => (bounds, Fills::Screen),
-    };
-    Frame {
-        x: bounds.origin.x.into(),
-        y: bounds.origin.y.into(),
-        width: bounds.size.width.into(),
-        height: bounds.size.height.into(),
-        fills,
+#[derive(Default)]
+struct Last {
+    frame: Option<Frame>,
+    /// As the file has it.
+    written: Option<Frame>,
+}
+
+impl Global for Last {}
+
+fn path(cx: &App) -> PathBuf {
+    crate::config::window_path(&config::shared(cx).read(cx).data)
+}
+
+/// Read where the last window of the run before was.
+pub(super) fn install(cx: &mut App) {
+    let frame = std::fs::read_to_string(path(cx))
+        .ok()
+        .and_then(|text| serde_json::from_str(&text).ok());
+    cx.set_global(Last {
+        frame,
+        written: frame,
+    });
+}
+
+pub(super) fn used(frame: Option<Frame>, cx: &mut App) {
+    if frame.is_some() {
+        cx.default_global::<Last>().frame = frame;
     }
 }
 
-/// The place for a window: where it stood, beside the window in front, or in
-/// the middle of the screen.
-pub(super) fn place(kept: Option<Frame>, standard: Size<Pixels>, cx: &App) -> WindowBounds {
-    let screens: Vec<Bounds<Pixels>> = cx.displays().iter().map(|screen| screen.bounds()).collect();
-    kept.and_then(|frame| back(frame, &screens))
-        .unwrap_or_else(|| WindowBounds::centered(None, standard, cx))
+/// Write it down, if it is another place than before.
+pub(super) fn write(cx: &mut App) {
+    let path = path(cx);
+    let last = cx.default_global::<Last>();
+    let Some(frame) = last.frame.filter(|_| last.frame != last.written) else {
+        return;
+    };
+    last.written = last.frame;
+    let text = serde_json::to_string(&frame).expect("a frame is plain numbers");
+    if let Err(e) = std::fs::write(&path, text) {
+        log::warn!("the place of the window can't be kept: {e}");
+    }
 }
 
-/// The frame as GPUI takes it, if some screen still shows its title bar.
-fn back(frame: Frame, screens: &[Bounds<Pixels>]) -> Option<WindowBounds> {
-    let bounds = Bounds::new(
-        point(px(frame.x), px(frame.y)),
-        size(px(frame.width), px(frame.height)),
-    );
-    let title = Bounds::new(bounds.origin, size(bounds.size.width, px(34.)));
-    let seen = screens.iter().any(|screen| {
-        let part = title.intersect(screen);
-        part.size.width >= px(REACH.0) && part.size.height >= px(REACH.1)
-    });
-    // A test or a broken file can hold anything.
-    let sound = frame.width >= 300. && frame.height >= 200.;
-    (seen && sound).then_some(match frame.fills {
-        Fills::Nothing => WindowBounds::Windowed(bounds),
-        Fills::Desktop => WindowBounds::Maximized(bounds),
-        Fills::Screen => WindowBounds::Fullscreen(bounds),
+/// The place for a window that has none of its own.
+pub(super) fn next(cx: &App) -> Option<Frame> {
+    let frame = cx.try_global::<Last>()?.frame?;
+    Some(if receiving::count(cx) == 0 {
+        frame
+    } else {
+        beside(frame)
+    })
+}
+
+/// The place for a small window: over the middle of the one used last.
+pub(super) fn over(size: Size<Pixels>, cx: &App) -> Option<Frame> {
+    let frame = cx.try_global::<Last>()?.frame?;
+    let (width, height) = (f32::from(size.width), f32::from(size.height));
+    Some(Frame {
+        x: frame.x + (frame.width - width) / 2.,
+        y: frame.y + (frame.height - height) / 2.,
+        width,
+        height,
+        fills: Fills::Nothing,
+        ..frame
     })
 }
 
 /// The frame of a window that is opened from this one.
 pub(super) fn beside(frame: Frame) -> Frame {
-    let aside = f32::from(ASIDE);
     Frame {
-        x: frame.x + aside,
-        y: frame.y + aside,
+        x: frame.x + ASIDE,
+        y: frame.y + ASIDE,
         fills: Fills::Nothing,
         ..frame
     }
@@ -69,42 +93,27 @@ mod tests {
     // The glob of GPUI brings a `test` of its own along.
     use std::prelude::v1::test;
 
-    const FRAME: Frame = Frame {
-        x: 100.,
-        y: 50.,
-        width: 1000.,
-        height: 700.,
-        fills: Fills::Nothing,
-    };
-
-    fn screen(x: f32, width: f32) -> Bounds<Pixels> {
-        Bounds::new(point(px(x), px(0.)), size(px(width), px(1080.)))
-    }
-
     #[test]
-    fn a_window_comes_back_where_a_screen_still_is() {
-        let left = [screen(0., 1920.)];
-        let at = |frame: Frame| back(frame, &left).map(|bounds| bounds.get_bounds().origin.x);
-        assert_eq!(at(FRAME), Some(px(100.)));
-        // The second screen is gone, or all but a strip of the window is off.
-        assert_eq!(at(Frame { x: 2500., ..FRAME }), None);
-        assert_eq!(at(Frame { x: 1900., ..FRAME }), None);
-        assert_eq!(at(Frame { y: -300., ..FRAME }), None);
-        assert_eq!(at(Frame { width: 0., ..FRAME }), None);
-        let both = [screen(0., 1920.), screen(1920., 1280.)];
-        assert!(back(Frame { x: 2500., ..FRAME }, &both).is_some());
-    }
-
-    #[test]
-    fn a_filled_screen_is_filled_again_and_a_new_window_stands_aside() {
-        let screens = [screen(0., 1920.)];
-        let filled = Frame {
-            fills: Fills::Desktop,
-            ..FRAME
-        };
-        let bounds = back(filled, &screens);
-        assert!(matches!(bounds, Some(WindowBounds::Maximized(_))));
-        let next = beside(filled);
-        assert_eq!((next.x, next.y, next.fills), (128., 78., Fills::Nothing));
+    fn a_new_window_stands_aside_and_a_small_one_in_the_middle() {
+        let app = TestAppContext::single();
+        app.update(|cx| {
+            assert_eq!(next(cx), None);
+            let last = Frame {
+                x: 100.,
+                y: 50.,
+                width: 1000.,
+                height: 700.,
+                fills: Fills::Desktop,
+                monitor: Some(2),
+            };
+            used(Some(last), cx);
+            used(None, cx);
+            assert_eq!(next(cx), Some(last), "no window is open: the same place");
+            let aside = beside(last);
+            assert_eq!((aside.x, aside.y, aside.fills), (128., 78., Fills::Nothing));
+            let small = over(size(px(600.), px(500.)), cx).unwrap();
+            assert_eq!((small.x, small.y, small.monitor), (300., 150., Some(2)));
+            assert_eq!((small.width, small.fills), (600., Fills::Nothing));
+        });
     }
 }

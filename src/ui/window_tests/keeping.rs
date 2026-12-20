@@ -2,6 +2,7 @@
 //! were not used, searches.
 
 use super::*;
+use crate::window_frame::Opening;
 use gpui_kit::WindowBounds;
 
 impl Window {
@@ -100,8 +101,14 @@ fn a_window_remembers_its_place() {
     assert_eq!((frame.width, frame.height), (1111., 777.));
     window.app.update(|cx| {
         let standard = size(px(1280.), px(820.));
-        let place = super::super::frame::place(Some(frame), standard, cx);
+        let place = Opening::new(Some(frame), standard, cx).bounds;
         assert!(matches!(place, WindowBounds::Windowed(bounds) if bounds.size.width == px(1111.)));
+        // The next window without tabs of its own opens there, too.
+        super::super::frame::install(cx);
+        assert_eq!(
+            super::super::frame::beside(frame),
+            super::super::frame::next(cx).unwrap()
+        );
     });
 }
 

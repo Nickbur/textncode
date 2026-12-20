@@ -4,6 +4,7 @@
 use super::act::Act;
 use super::command::Do;
 use super::controls::{button, drawing, field, file_icon, hint, icon_button, lit, match_style};
+use super::files_view::{SEARCH_HERE, TERMINAL_HERE};
 use super::notices::Offered;
 use super::tabs::Target;
 use super::tabs::reveal_label;
@@ -255,6 +256,7 @@ impl Workbench {
                 .flex()
                 .items_center()
                 .gap(u(6.))
+                .cursor_pointer()
                 .hover(move |style| style.bg(p.hover()))
         };
         match row {
@@ -369,7 +371,8 @@ fn package_menu(path: &Path) -> NativeMenu {
     let act = |act: Act| Box::new(Do(act));
     NativeMenu::new()
         .menu("Open package.json", act(Act::Open(path.to_path_buf())))
-        .menu("Open in terminal", act(Act::Terminal(folder)))
+        .menu(SEARCH_HERE, act(Act::SearchIn(folder.clone())))
+        .menu(TERMINAL_HERE, act(Act::Terminal(folder)))
         .separator()
         .menu("Show in the tree", act(Act::ShowInTree(path.to_path_buf())))
         .menu(reveal_label(), act(Act::Reveal(path.to_path_buf())))

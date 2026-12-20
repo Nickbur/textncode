@@ -31,15 +31,7 @@ impl Folder {
     /// An empty repository here, away from the settings of the machine.
     pub fn repository(name: &str) -> Folder {
         let folder = Folder::new(name);
-        git(&folder.0, &["init", "--quiet", "--initial-branch=main"]);
-        for (key, value) in [
-            ("user.name", "Iryna Kovalenko"),
-            ("user.email", "iryna@example.com"),
-            ("commit.gpgsign", "false"),
-            ("core.autocrlf", "false"),
-        ] {
-            git(&folder.0, &["config", key, value]);
-        }
+        make_repository(&folder.0);
         folder
     }
 
@@ -59,6 +51,19 @@ impl Folder {
 impl Drop for Folder {
     fn drop(&mut self) {
         let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// A repository with an author of its own: the machine may know none.
+pub fn make_repository(folder: &Path) {
+    git(folder, &["init", "--quiet", "--initial-branch=main"]);
+    for (key, value) in [
+        ("user.name", "Iryna Kovalenko"),
+        ("user.email", "iryna@example.com"),
+        ("commit.gpgsign", "false"),
+        ("core.autocrlf", "false"),
+    ] {
+        git(folder, &["config", key, value]);
     }
 }
 

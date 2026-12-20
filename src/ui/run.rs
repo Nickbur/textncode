@@ -358,6 +358,7 @@ impl Workbench {
             return false;
         }
         self.keep_drafts(cx);
+        super::frame::write(cx);
         let last = super::receiving::count(cx) <= 1;
         if last && config::settings(cx).restore_unsaved && self.keeper.is_some() {
             if !self.would_lose(cx).is_empty() {

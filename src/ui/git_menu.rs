@@ -4,6 +4,7 @@ use super::Workbench;
 use super::act::Act;
 use super::command::{Cmd, Do, Run};
 use super::commit::{After, How, Takes};
+use super::files_view::{SEARCH_HERE, TERMINAL_HERE};
 use crate::git::Operation;
 use crate::git::refs::Refs;
 use gpui_kit::component::native_menu::NativeMenu;
@@ -244,7 +245,8 @@ impl Workbench {
             .separator()
             .menu("Git Graph", run(Cmd::History))
             .menu("Reflog", run(Cmd::Reflog))
-            .menu("Open in terminal", act(Act::Terminal(root)))
+            .menu(SEARCH_HERE, act(Act::SearchIn(root.clone())))
+            .menu(TERMINAL_HERE, act(Act::Terminal(root)))
             .separator()
             .menu("Clone a repository...", run(Cmd::Clone))
             .menu("Show git output", run(Cmd::GitOutput))

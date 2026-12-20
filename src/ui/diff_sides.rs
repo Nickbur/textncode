@@ -1,6 +1,7 @@
 //! The two texts of a comparison (spec 8.3): where they are read from, and
 //! what differs. Large files are compared in parts and never held in memory.
 
+use super::diff_map::DiffMap;
 use crate::files::disk::{Stamp, WHOLE};
 use crate::git::diff::{self, Change, aligned};
 use crate::git::{Git, GitError};
@@ -291,8 +292,10 @@ pub(super) struct Found {
     pub files: Vec<DiffFile>,
     pub changes: Vec<Change>,
     /// Both texts, for staging parts of them; empty for large files.
-    pub old: String,
-    pub new: String,
+    pub old: Arc<String>,
+    pub new: Arc<String>,
+    /// How they stand beside each other; large files have none.
+    pub map: Option<Arc<DiffMap>>,
     pub is_binary: bool,
     /// The texts were compared in parts.
     pub is_huge: bool,
@@ -351,11 +354,15 @@ pub(super) fn compare(
         let patch = diff::patch(name, old.as_deref(), new.as_deref(), ALL);
         files = read_patch(&patch, language);
     }
+    let (old, new) = (old.unwrap_or_default(), new.unwrap_or_default());
+    let (old, new) = (Arc::new(old), Arc::new(new));
+    let map = DiffMap::new(old.clone(), new.clone(), &changes);
     Some(Found {
         files,
         changes,
-        old: old.unwrap_or_default(),
-        new: new.unwrap_or_default(),
+        old,
+        new,
+        map: Some(Arc::new(map)),
         ..Found::default()
     })
 }

@@ -90,6 +90,7 @@ fn piece(id: String, name: String, cx: &App) -> Stateful<Div> {
         .flex_none()
         .items_center()
         .gap(u(5.))
+        .cursor_pointer()
         .hover(move |style| style.text_color(hsla(p.text)))
         .child(name)
 }

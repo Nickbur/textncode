@@ -3,8 +3,8 @@
 
 use super::command::{Cmd, Run};
 use super::controls::{
-    button, change_letter, chip, drawing, field, icon_button, lit, main_button, match_style,
-    text_button,
+    button, change_letter, chip, drawing, field, file_icon, icon_button, lit, main_button,
+    match_style, text_button,
 };
 use super::dialogs::Dialog;
 use super::tabs::{Content, Target};
@@ -12,7 +12,7 @@ use super::theme::{hsla, mono, palette, tabular_numbers, u};
 use super::{Section, Workbench, config};
 use crate::files::disk::Kept;
 use crate::files::grouped;
-use crate::files::search::{FileHits, Hit, Open, Plan, Request, Search};
+use crate::files::search::{FileHits, Hit, Open, Plan, Request, Search, within};
 use crate::remembered;
 use crate::text::matcher::Query;
 use gpui_kit::component::input::{InputEvent, InputState};
@@ -21,7 +21,7 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
@@ -181,6 +181,22 @@ impl Workbench {
         }
         self.search.focus(window, cx);
         cx.notify();
+    }
+
+    /// The search with a folder filled in, to look only there.
+    pub(super) fn search_in(&mut self, folder: &Path, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(project) = &self.project else {
+            return;
+        };
+        let place = within(&project.folder, folder);
+        self.search
+            .include
+            .update(cx, |input, cx| input.set_value(place, window, cx));
+        self.section = Section::Search;
+        self.sidebar = true;
+        self.search.focus(window, cx);
+        self.search_soon(Duration::ZERO, cx);
+        self.settle(window, cx);
     }
 
     pub(super) fn search_soon(&mut self, pause: Duration, cx: &mut Context<Self>) {
@@ -504,7 +520,12 @@ impl Workbench {
     fn search_results(&self, cx: &mut Context<Self>) -> Stateful<Div> {
         let p = palette(cx);
         let view = &self.search;
-        let area = div().id("search-results").flex_1().min_h_0().relative();
+        let area = div()
+            .id("search-results")
+            .debug_selector(|| "search-results".into())
+            .flex_1()
+            .min_h_0()
+            .relative();
         let asked = !view.query.read(cx).value().is_empty();
         if self.project.is_none() {
             return area.child(
@@ -564,6 +585,7 @@ impl Workbench {
                 .px(u(14.))
                 .flex()
                 .items_center()
+                .cursor_pointer()
                 .hover(move |style| style.bg(p.hover()))
                 .on_click(cx.listener(move |this, _, window, cx| {
                     this.search_for(wanted.clone(), window, cx);
@@ -643,6 +665,7 @@ impl Workbench {
             .flex()
             .items_center()
             .gap(u(4.))
+            .cursor_pointer()
             .hover(move |style| style.bg(p.hover()))
             .on_click(cx.listener(move |this, _, _, cx| {
                 if !this.search.folded.remove(&path) {
@@ -659,6 +682,7 @@ impl Workbench {
                 14.,
                 hsla(p.muted),
             ))
+            .child(file_icon(name, cx))
             .child(div().flex_none().child(name.to_string()))
             .child(
                 div()
@@ -704,6 +728,7 @@ impl Workbench {
             .gap(u(8.))
             .font_family(mono(cx))
             .text_size(u(11.))
+            .cursor_pointer()
             .hover(move |style| style.bg(p.hover()))
             .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
                 let preview = event.click_count() < 2;

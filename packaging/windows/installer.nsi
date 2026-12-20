@@ -647,10 +647,18 @@ Function un.SkipIfPassive
 FunctionEnd
 
 Section Uninstall
-  ; textncode: quit a running copy the normal way first, as the Install section does.
+  ; textncode: quit a running copy the normal way first, as the Install section
+  ; does. The installer of a new version runs this one without a page, so it
+  ; stops as well when the copy has something that nothing keeps.
   ${If} ${FileExists} "$INSTDIR\${MAINBINARYNAME}.exe"
     ExecWait '"$INSTDIR\${MAINBINARYNAME}.exe" --quit' $0
-    ${If} $0 = 0
+    ${If} $0 <> 0
+      ${If} ${Silent}
+      ${OrIf} $PassiveMode == 1
+        SetErrorLevel 1
+        Abort "$(appRunning)"
+      ${EndIf}
+    ${Else}
       !insertmacro WaitForProcessToEnd
     ${EndIf}
   ${EndIf}

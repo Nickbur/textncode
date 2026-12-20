@@ -172,6 +172,7 @@ pub fn quit(cx: &mut App) -> Quitting {
             this.keep_drafts(cx);
         });
     }
+    super::frame::write(cx);
     cx.quit();
     Quitting::Done
 }
@@ -190,6 +191,7 @@ impl Workbench {
     pub(super) fn came_to_front(&self, window: &Window, cx: &mut Context<Self>) {
         if window.is_window_active() {
             cx.set_global(Front(cx.weak_entity()));
+            super::frame::used(self.frame, cx);
         }
     }
 

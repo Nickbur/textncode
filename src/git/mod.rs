@@ -87,6 +87,10 @@ pub fn version() -> Option<String> {
 /// that doesn't answer would block everything behind it.
 const READ_LIMIT: Duration = Duration::from_secs(120);
 
+/// Names longer than this together go through a pipe: Windows takes 32 767
+/// characters on a command line, the path of git among them.
+const ON_THE_LINE: usize = 16_000;
+
 /// How often a running command looks whether it was stopped.
 const LOOK: Duration = Duration::from_millis(100);
 
@@ -234,6 +238,23 @@ impl Git {
 
     pub fn change_with(&self, args: &[&str], input: Option<&[u8]>) -> Result<String> {
         self.alter(command(&self.root, args), args, input)
+    }
+
+    /// Run a command on files. Their names are taken as they are: git would
+    /// read `[id].vue` as a pattern and change `d.vue` as well.
+    pub fn change_files(&self, args: &[&str], names: &[String]) -> Result<String> {
+        let mut args = args.to_vec();
+        let length: usize = names.iter().map(|name| name.len() + 3).sum();
+        let input = (length > ON_THE_LINE).then(|| names.join("\0"));
+        if input.is_some() {
+            args.extend(["--pathspec-from-file=-", "--pathspec-file-nul"]);
+        } else {
+            args.push("--");
+            args.extend(names.iter().map(String::as_str));
+        }
+        let mut command = command(&self.root, &args);
+        command.env("GIT_LITERAL_PATHSPECS", "1");
+        self.alter(command, &args, input.as_deref().map(str::as_bytes))
     }
 
     /// The same with an editor for git to call, see [`editor::Desk`].
@@ -643,6 +664,43 @@ mod tests {
             repository.change(&[operation.name(), "--abort"]).unwrap();
         }
         assert_eq!(Operation::Revert.name(), "revert");
+    }
+
+    #[test]
+    fn a_name_with_brackets_is_no_pattern() {
+        let folder = Folder::repository("brackets");
+        folder.commit("First", &[("pages/[id].vue", "a"), ("pages/d.vue", "a")]);
+        folder.write("pages/[id].vue", "b");
+        folder.write("pages/d.vue", "b");
+        let repository = Git::discover(&folder.0).unwrap();
+        repository
+            .change_files(&["restore", "--worktree"], &["pages/[id].vue".into()])
+            .unwrap();
+        assert_eq!(folder.read("pages/[id].vue"), "a");
+        assert_eq!(folder.read("pages/d.vue"), "b");
+    }
+
+    #[test]
+    fn more_names_than_a_command_line_takes_go_through() {
+        let folder = Folder::repository("many");
+        let names: Vec<String> = (0..400)
+            .map(|index| format!("pictures/{}-{index}.txt", "harbour".repeat(14)))
+            .collect();
+        for name in &names {
+            folder.write(name, "a");
+        }
+        folder.write("pictures/other.txt", "a");
+        let repository = Git::discover(&folder.0).unwrap();
+        let staged = || {
+            let listed = git(&folder.0, &["ls-files", "--cached"]);
+            listed.lines().count()
+        };
+        repository.change_files(&["add"], &names).unwrap();
+        assert_eq!(staged(), names.len());
+        repository
+            .change_files(&["rm", "--cached", "--quiet"], &names)
+            .unwrap();
+        assert_eq!(staged(), 0);
     }
 
     #[test]

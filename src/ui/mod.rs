@@ -14,6 +14,7 @@ mod commit;
 pub mod config;
 mod controls;
 mod dialogs;
+mod diff_map;
 mod diff_sides;
 mod diff_tab;
 mod editing;
@@ -69,7 +70,8 @@ mod window_tests;
 mod working;
 
 use crate::keeping::Keeper;
-use crate::session::{Frame, Session, Store};
+use crate::session::{Session, Store};
+use crate::window_frame::{Frame, Opening};
 use command::{Do, Run};
 use gpui_kit::component::input::InputState;
 use gpui_kit::prelude::FluentBuilder as _;
@@ -113,6 +115,8 @@ enum Drag {
     /// The edge between the versions of a file and their comparison.
     Versions,
     Minimap,
+    /// The map of a comparison, by the number of its tab.
+    DiffMap(u64),
 }
 
 pub(crate) struct Workbench {
@@ -188,10 +192,8 @@ impl Workbench {
                 this.focus_active(window, cx);
             }
         });
-        let moved = cx.observe_window_bounds(window, |this, window, cx| {
-            this.frame = Some(frame::frame_of(window));
-            this.settle(window, cx);
-        });
+        let moved = cx.observe_window_bounds(window, Self::window_moved);
+        let monitor = cx.observe_window_display(window, Self::window_moved);
         let used = cx.observe_window_activation(window, |this, window, cx| {
             this.came_to_front(window, cx);
         });
@@ -213,7 +215,7 @@ impl Workbench {
             columns: None,
             keeper: store.map(Keeper::new),
             // A window nobody moves comes back as well.
-            frame: Some(frame::frame_of(window)),
+            frame: Frame::of(window, cx),
             project: None,
             git_missing: crate::git::version().is_none(),
             section: Section::default(),
@@ -248,7 +250,7 @@ impl Workbench {
             drag: None,
             #[cfg(test)]
             started: Vec::new(),
-            _subscriptions: vec![appearance, settings, lost, moved, used],
+            _subscriptions: vec![appearance, settings, lost, moved, monitor, used],
         };
         this.tell_repairs(cx);
         this.keep_watching(window, cx);
@@ -297,6 +299,13 @@ impl Workbench {
         });
     }
 
+    /// The window has another place, size, state or monitor.
+    fn window_moved(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.frame = Frame::of(window, cx).or(self.frame);
+        frame::used(self.frame, cx);
+        self.settle(window, cx);
+    }
+
     /// Wait for the typing to pause, then write the session and count the
     /// marks of the changed file.
     fn settle(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -314,6 +323,7 @@ impl Workbench {
                 this.refresh_symbols(cx);
                 this.keep_session(cx);
                 this.keep_drafts(cx);
+                frame::write(cx);
             });
         })
         .detach();
@@ -326,7 +336,7 @@ pub fn open_window(paths: Vec<PathBuf>, cx: &mut App) {
     let store = Store::new(&sessions)
         .inspect_err(|e| log::error!("the tabs of this window can't be kept: {e}"))
         .ok();
-    let frame = front_frame(cx).map(frame::beside);
+    let frame = frame::next(cx);
     show_window(store, frame, cx, move |workbench, window, cx| {
         workbench.begin(paths, window, cx);
     });
@@ -403,14 +413,6 @@ pub(super) fn clear_kept(cx: &mut App) {
     }
 }
 
-/// The place of the window in front, for one that is opened from it.
-fn front_frame(cx: &mut App) -> Option<Frame> {
-    let front = cx.active_window()?;
-    front
-        .update(cx, |_, window, _| frame::frame_of(window))
-        .ok()
-}
-
 /// Open a window and hand its workbench to `begin`.
 pub fn show_window(
     store: Option<Store>,
@@ -419,9 +421,10 @@ pub fn show_window(
     begin: impl FnOnce(&mut Workbench, &mut Window, &mut Context<Workbench>) + 'static,
 ) {
     let scale = config::settings(cx).scale;
-    let bounds = frame::place(frame, size(px(1280. * scale), px(820. * scale)), cx);
+    let opening = Opening::new(frame, size(px(1280. * scale), px(820. * scale)), cx);
     let options = WindowOptions {
-        window_bounds: Some(bounds),
+        window_bounds: Some(opening.bounds),
+        display_id: opening.display,
         window_min_size: Some(size(px(720.), px(420.))),
         // The title bar is drawn by the app (spec 2.1); the title still names
         // the window to the taskbar.

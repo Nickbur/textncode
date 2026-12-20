@@ -42,9 +42,13 @@ pub enum Act {
     NewFolder(PathBuf),
     Rename(PathBuf),
     Delete(PathBuf),
+    /// Past the bin, which didn't take it.
+    DeleteForGood(PathBuf),
     Move(PathBuf, PathBuf),
     Reveal(PathBuf),
     Terminal(PathBuf),
+    /// Open the search with this folder filled in.
+    SearchIn(PathBuf),
     /// The folder of a `package.json` and one of its scripts.
     RunScript(PathBuf, String),
     /// A Markdown file as it reads; `true` beside its text.
@@ -183,14 +187,27 @@ impl Workbench {
                     )
                 })
             }
-            Act::Discard(names) if settings.confirm_discard => Some(Question {
-                items: names.clone(),
-                ..ask(
-                    "Discard changes",
-                    "These files go back to how they were staged or committed. Undo discard brings them back until the window is closed.".into(),
-                    "Discard",
-                )
-            }),
+            Act::Discard(names) if settings.confirm_discard => {
+                let untracked = self.untracked();
+                let only_new = names.iter().all(|name| untracked.contains(name.as_str()));
+                let question = if only_new {
+                    ask(
+                        "Delete files",
+                        "git has no copy of these files. Undo brings them back until the window is closed.".into(),
+                        "Delete",
+                    )
+                } else {
+                    ask(
+                        "Discard changes",
+                        "These files go back to how they were staged or committed. Undo brings them back until the window is closed.".into(),
+                        "Discard",
+                    )
+                };
+                Some(Question {
+                    items: names.clone(),
+                    ..question
+                })
+            }
             Act::Reset(hash, Reset::Hard) => {
                 let ahead = self.commits_after(hash);
                 let branch = self.status().and_then(|status| status.branch.clone());
@@ -201,7 +218,10 @@ impl Workbench {
                     count => format!("{count} commits"),
                 };
                 let text = if ahead.is_empty() {
-                    format!("{named} moves to {}. Uncommitted changes are lost.", short(hash))
+                    format!(
+                        "{named} moves to {}. Uncommitted changes are lost.",
+                        short(hash)
+                    )
                 } else {
                     format!(
                         "{named} moves back to {} past {count}. Uncommitted changes are lost; the commits stay reachable from the reflog.",
@@ -228,7 +248,9 @@ impl Workbench {
             }
             Act::RemoveRemote(name) => Some(ask(
                 "Remove remote",
-                format!("{name} and its branches disappear from here. The server keeps everything."),
+                format!(
+                    "{name} and its branches disappear from here. The server keeps everything."
+                ),
                 "Remove",
             )),
             Act::RestoreVersion(rev, name) => Some(Question {
@@ -256,7 +278,10 @@ impl Workbench {
                 })
             }
             Act::DeleteBranch(name) => Some(Question {
-                tick: Some(("Even if its commits are nowhere else", settings.force_branch)),
+                tick: Some((
+                    "Even if its commits are nowhere else",
+                    settings.force_branch,
+                )),
                 ..ask(
                     "Delete branch",
                     format!("{name} is deleted here; a copy on the remote stays."),
@@ -265,7 +290,9 @@ impl Workbench {
             }),
             Act::ForceDeleteBranch(name) => Some(ask(
                 "Delete unmerged branch",
-                format!("{name} has commits no other branch has. They stay reachable only from the reflog."),
+                format!(
+                    "{name} has commits no other branch has. They stay reachable only from the reflog."
+                ),
                 "Delete anyway",
             )),
             Act::DeleteTag(name) => Some(ask(
@@ -284,7 +311,9 @@ impl Workbench {
                     "Rebase",
                     format!(
                         "The commits of {} are written again on top of {}.",
-                        self.status().map(crate::git::status::Status::head).unwrap_or_default(),
+                        self.status()
+                            .map(crate::git::status::Status::head)
+                            .unwrap_or_default(),
                         short(name)
                     ),
                     "Rebase",
@@ -313,9 +342,11 @@ impl Workbench {
             Act::NewFile(folder) => self.name_new(folder, false, window, cx),
             Act::NewFolder(folder) => self.name_new(folder, true, window, cx),
             Act::Rename(path) => self.rename(path, window, cx),
-            Act::Delete(path) => self.delete(&path, cx),
+            Act::Delete(path) => self.delete(path, cx),
+            Act::DeleteForGood(path) => self.delete_for_good(path, cx),
             Act::Move(path, to) => self.move_path(&path, &to, cx),
             Act::Terminal(folder) => self.open_terminal(&folder, None, cx),
+            Act::SearchIn(folder) => self.search_in(&folder, window, cx),
             Act::RunScript(folder, name) => self.run_script(&folder, &name, cx),
             Act::Preview(path, aside) => self.show_preview(&path, aside, window, cx),
             Act::Reveal(path) => cx.reveal_path(&path),

@@ -526,6 +526,7 @@ impl Workbench {
                         .flex()
                         .items_center()
                         .gap(u(8.))
+                        .cursor_pointer()
                         .on_click(cx.listener(|this, _, _, cx| this.tick_dialog(cx)))
                         .child(tick(on, cx))
                         .child(label),
@@ -546,23 +547,28 @@ impl Workbench {
 /// The files or commits a question is about; a long list scrolls.
 pub(super) fn item_list(items: &[String], cx: &App) -> Div {
     let p = palette(cx);
+    let row = |item: &String| {
+        let named = item.clone();
+        div()
+            .debug_selector(move || format!("item.{named}"))
+            .py(u(2.))
+            .child(item.clone())
+    };
     div()
-        .max_h(u(180.))
         .rounded(super::theme::CONTROL)
         .border_1()
         .border_color(hsla(p.line))
         .bg(hsla(p.bg))
-        .flex()
         .child(
             div()
                 .id("items")
-                .flex_1()
-                .min_w_0()
+                // Here and not around it: this is what scrolls.
+                .max_h(u(180.))
                 .px(u(10.))
                 .py(u(6.))
                 .font_family(mono(cx))
                 .text_size(u(11.))
-                .children(items.iter().map(|item| div().py(u(2.)).child(item.clone())))
+                .children(items.iter().map(row))
                 .overflow_y_scrollbar(),
         )
 }

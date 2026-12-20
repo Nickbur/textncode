@@ -4,11 +4,12 @@
 use super::act::Act;
 use super::changes::{Fold, List, Row};
 use super::command::{Cmd, Do};
-use super::commit::{How, Offers, offers, too_long, ways};
+use super::commit::{How, Offers, offers, sync_hint, too_long};
 use super::controls::{
     button, change_letter, drawing, file_icon, folder_icon, hint, icon_button, inactive,
     text_button,
 };
+use super::files_view::{SEARCH_HERE, TERMINAL_HERE};
 use super::project::{Repository, under};
 use super::tabs::{Content, reveal_label};
 use super::theme::{CONTROL, hsla, palette, tabular_numbers, u};
@@ -32,6 +33,57 @@ struct Folder<'a> {
     label: &'a str,
     depth: usize,
     open: bool,
+}
+
+/// The commits to pull and to push, each with its arrow: "2 down / 1 up".
+pub(super) fn distance(behind: usize, ahead: usize, ink: Hsla) -> Option<Div> {
+    let way = |count: usize, icon: &'static str| {
+        let row = div().flex().items_center().child(count.to_string());
+        row.debug_selector(move || format!("way.{icon}"))
+            .child(drawing(icon, 11., ink))
+    };
+    let down = (behind > 0).then(|| way(behind, "down"));
+    let up = (ahead > 0).then(|| way(ahead, "up"));
+    (behind + ahead > 0).then(|| {
+        div()
+            .flex()
+            .flex_none()
+            .items_center()
+            .gap(u(3.))
+            .font_features(tabular_numbers())
+            .children(down)
+            .when(behind > 0 && ahead > 0, |row| row.child("/"))
+            .children(up)
+    })
+}
+
+/// What the menu of a folder offers for the files of a list in it.
+fn folder_acts(list: List, path: &str, names: &[String]) -> Vec<(&'static str, Act)> {
+    let all = |act: fn(Vec<String>) -> Act| act(names.to_vec());
+    match list {
+        List::Conflicts => vec![
+            ("Keep ours", all(Act::ResolveOurs)),
+            ("Take theirs", all(Act::ResolveTheirs)),
+            ("Mark as resolved", all(Act::Stage)),
+        ],
+        List::Staged => vec![("Unstage", all(Act::Unstage))],
+        List::Changed => vec![("Stage", all(Act::Stage)), ("Discard", all(Act::Discard))],
+        List::Untracked => vec![
+            ("Stage", all(Act::Stage)),
+            ("Delete", all(Act::Discard)),
+            ("Add to .gitignore", Act::Ignore(format!("{path}/"))),
+        ],
+    }
+}
+
+/// The files of a list that lie in a folder.
+fn names_in(list: List, path: &str, status: &Status) -> Vec<String> {
+    let inside = format!("{path}/");
+    let entries = list.of(status).iter();
+    entries
+        .filter(|entry| entry.name.starts_with(&inside))
+        .map(|entry| entry.name.clone())
+        .collect()
 }
 
 pub(super) fn arrow(open: bool) -> &'static str {
@@ -130,7 +182,8 @@ impl Workbench {
         div()
             .id(SharedString::from(selector.clone()))
             .debug_selector(move || selector)
-            .min_w(u(40.))
+            // Only the drawing where a narrow panel has no room for the name.
+            .min_w(u(20.))
             .max_w(u(110.))
             .px(u(4.))
             .h(u(20.))
@@ -142,6 +195,7 @@ impl Workbench {
             .text_size(u(11.))
             .hover(move |style| style.bg(p.hover()))
             .tooltip(hint("Switch branch"))
+            .cursor_pointer()
             .on_click(cx.listener(move |this, _, window, cx| {
                 cx.stop_propagation();
                 this.aim(index, cx);
@@ -162,13 +216,12 @@ impl Workbench {
         if repository.refs.remotes.is_empty() {
             return None;
         }
-        let (icon, tip) = if status.upstream.is_some() {
-            ("sync", "Pull and push")
+        let icon = if status.upstream.is_some() {
+            "sync"
         } else {
-            ("cloud", "Publish the branch")
+            "cloud"
         };
         let p = palette(cx);
-        let far = ways(status.behind, status.ahead);
         let selector = format!("sync.{place}.{}", repository.name);
         Some(
             div()
@@ -182,17 +235,17 @@ impl Workbench {
                 .gap(u(3.))
                 .rounded(CONTROL)
                 .text_size(u(11.))
-                .font_features(tabular_numbers())
                 .text_color(hsla(p.muted))
                 .hover(move |style| style.bg(p.hover()))
-                .tooltip(hint(tip))
+                .tooltip(hint(sync_hint(status)))
+                .cursor_pointer()
                 .on_click(cx.listener(move |this, _, window, cx| {
                     cx.stop_propagation();
                     this.aim(index, cx);
                     this.act(Act::Sync, window, cx);
                 }))
                 .child(drawing(icon, 14., hsla(p.muted)))
-                .when(!far.is_empty(), |row| row.child(far)),
+                .children(distance(status.behind, status.ahead, hsla(p.muted))),
         )
     }
 
@@ -229,6 +282,7 @@ impl Workbench {
             .items_center()
             .gap(u(3.))
             .when(several && current, |row| row.bg(p.hover()))
+            .cursor_pointer()
             .on_click(cx.listener(move |this, _, _, cx| {
                 this.aim(index, cx);
                 this.fold(fold.clone(), cx);
@@ -245,7 +299,7 @@ impl Workbench {
             .child(
                 div()
                     .flex_1()
-                    .min_w(u(44.))
+                    .min_w(u(34.))
                     .truncate()
                     .font_weight(FontWeight::MEDIUM)
                     .child(name),
@@ -282,13 +336,11 @@ impl Workbench {
         let p = palette(cx);
         let offer = offers(status, !repository.refs.remotes.is_empty());
         let (label, icon, ready) = match &offer {
-            Offers::Commit { ready } => ("Commit".to_string(), "check", *ready),
-            Offers::Sync { behind, ahead } => {
-                let label = format!("Sync changes, {}", ways(*behind, *ahead));
-                (label, "sync", true)
-            }
-            Offers::Publish => ("Publish branch".to_string(), "cloud", true),
+            Offers::Commit { ready } => ("Commit", "check", *ready),
+            Offers::Sync => ("Sync changes", "sync", true),
+            Offers::Publish => ("Publish branch", "cloud", true),
         };
+        let is_sync = offer == Offers::Sync;
         let name = repository.name.clone();
         let ink = hsla(if ready { p.button_fg } else { p.muted });
         let selector = format!("git.button.{name}");
@@ -304,6 +356,7 @@ impl Workbench {
             .gap(u(6.))
             .when(ready, |button| {
                 button
+                    .cursor_pointer()
                     .hover(move |style| style.bg(p.hover()))
                     .active(|style| style.opacity(0.8))
             })
@@ -311,11 +364,14 @@ impl Workbench {
                 this.aim(index, cx);
                 match offer {
                     Offers::Commit { .. } => this.commit(How::default(), cx),
-                    Offers::Sync { .. } | Offers::Publish => this.act(Act::Sync, window, cx),
+                    Offers::Sync | Offers::Publish => this.act(Act::Sync, window, cx),
                 }
             }))
             .child(drawing(icon, 14., ink))
-            .child(label);
+            .child(label)
+            .when(is_sync, |button| {
+                button.children(distance(status.behind, status.ahead, ink))
+            });
         let selector = format!("git.ways.{name}");
         let more = div()
             .id("git-ways")
@@ -330,6 +386,7 @@ impl Workbench {
             .border_color(hsla(p.panel))
             .hover(move |style| style.bg(p.hover()))
             .tooltip(hint("Other ways to commit"))
+            .cursor_pointer()
             .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
                 this.aim(index, cx);
                 super::git_menu::commit_ways().show(event.position(), window, cx);
@@ -525,6 +582,7 @@ impl Workbench {
             .items_center()
             .gap(u(4.))
             .hover(move |style| style.bg(p.hover()))
+            .cursor_pointer()
             .on_click(cx.listener(move |this, _, _, cx| this.fold(fold.clone(), cx)))
             .child(drawing(arrow(open), 14., hsla(p.muted)))
             .child(div().flex_1().min_w_0().truncate().child(list.title()))
@@ -553,13 +611,7 @@ impl Workbench {
         let Folder {
             list, path, open, ..
         } = *folder;
-        let inside = format!("{path}/");
-        let names = list
-            .of(status)
-            .iter()
-            .filter(|entry| entry.name.starts_with(&inside))
-            .map(|entry| entry.name.clone())
-            .collect();
+        let names = names_in(list, path, status);
         let key = format!("{}.{path}", list.title());
         let group = SharedString::from(format!("folder.{}.{key}", repository.name));
         let selector = format!("folder.{key}");
@@ -580,7 +632,16 @@ impl Workbench {
             .items_center()
             .gap(u(4.))
             .hover(move |style| style.bg(p.hover()))
+            .cursor_pointer()
             .on_click(cx.listener(move |this, _, _, cx| this.fold(fold.clone(), cx)))
+            .on_mouse_down(MouseButton::Right, {
+                let path = path.to_string();
+                cx.listener(move |this, event: &MouseDownEvent, window, cx| {
+                    cx.stop_propagation();
+                    this.aim(index, cx);
+                    this.changed_folder_menu(list, &path, event.position, window, cx);
+                })
+            })
             .child(drawing(arrow(open), 14., hsla(p.muted)))
             .child(folder_icon(&name_of(Path::new(path)), open, cx))
             .child(
@@ -652,6 +713,7 @@ impl Workbench {
             .when(shown, |row| row.bg(p.chosen()))
             .when(!shown, |row| row.hover(move |style| style.bg(p.hover())))
             .tooltip(hint(tip))
+            .cursor_pointer()
             .on_click(cx.listener({
                 let name = name.clone();
                 move |this, event: &ClickEvent, window, cx| {
@@ -691,6 +753,45 @@ impl Workbench {
             )
             .child(buttons)
             .child(change_letter(entry.change, cx))
+    }
+
+    /// Everything about a folder of changed files.
+    fn changed_folder_menu(
+        &self,
+        list: List,
+        path: &str,
+        at: Point<Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let (Some(status), Some(folder)) = (self.status(), self.path_in_repository(path)) else {
+            return;
+        };
+        let act = |act: Act| Box::new(Do(act));
+        let names = names_in(list, path, status);
+        let mut menu = folder_acts(list, path, &names)
+            .into_iter()
+            .fold(NativeMenu::new(), |menu, (label, what)| {
+                menu.menu(label, act(what))
+            })
+            .separator();
+        // It is gone when all of its files were deleted.
+        let is_there = folder.is_dir();
+        if is_there {
+            menu = menu
+                .menu(SEARCH_HERE, act(Act::SearchIn(folder.clone())))
+                .menu(TERMINAL_HERE, act(Act::Terminal(folder.clone())));
+        }
+        menu = menu.menu(
+            "History of this folder",
+            act(Act::FolderHistory(folder.clone())),
+        );
+        if is_there {
+            menu = menu
+                .menu("Show in the tree", act(Act::ShowInTree(folder.clone())))
+                .menu(reveal_label(), act(Act::Reveal(folder)));
+        }
+        menu.show(at, window, cx);
     }
 
     fn change_menu(
@@ -768,4 +869,46 @@ fn message_row(repository: &Repository, window: &Window, cx: &App) -> Div {
                 .text_color(hsla(if far { p.remove } else { p.change }))
                 .child(said)
         }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    // The glob of GPUI brings a `test` of its own along.
+    use std::prelude::v1::test;
+
+    #[test]
+    fn a_folder_offers_what_its_files_do() {
+        let entry = |name: &str| Entry {
+            name: name.into(),
+            old_name: None,
+            change: Change::Untracked,
+        };
+        let status = Status {
+            untracked: ["src/a.rs", "src/ui/b.rs", "src-old/c.rs"]
+                .map(entry)
+                .into(),
+            ..Status::default()
+        };
+        let names = names_in(List::Untracked, "src", &status);
+        assert_eq!(names, ["src/a.rs", "src/ui/b.rs"]);
+        assert!(names_in(List::Changed, "src", &status).is_empty());
+        let offered = |list| folder_acts(list, "src", &names);
+        let labels =
+            |list| -> Vec<&str> { offered(list).iter().map(|(label, _)| *label).collect() };
+        assert_eq!(labels(List::Staged), ["Unstage"]);
+        assert_eq!(labels(List::Changed), ["Stage", "Discard"]);
+        assert_eq!(
+            labels(List::Conflicts),
+            ["Keep ours", "Take theirs", "Mark as resolved"]
+        );
+        assert!(
+            offered(List::Untracked)
+                == [
+                    ("Stage", Act::Stage(names.clone())),
+                    ("Delete", Act::Discard(names.clone())),
+                    ("Add to .gitignore", Act::Ignore("src/".into())),
+                ]
+        );
+    }
 }

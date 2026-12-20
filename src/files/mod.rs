@@ -6,6 +6,7 @@ pub mod disk;
 pub mod folders;
 pub mod icons;
 pub mod nesting;
+pub mod removal;
 pub mod search;
 pub mod symbols;
 pub mod tree;

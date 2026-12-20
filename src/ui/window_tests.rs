@@ -14,13 +14,13 @@ use super::{Section, Workbench, config, files, settings_window};
 use crate::scenario::{self, Stage};
 use crate::session::Store;
 use crate::settings::Settings;
-use crate::testing::{Folder, git};
+use crate::testing::{Folder, git, make_repository};
 use crate::text::encoding::{Charset, LineEnding};
 use crate::text::lines::LineCommand;
 use gpui_kit::base::Root;
 use gpui_kit::{
     AppContext as _, Bounds, Context, Entity, Modifiers, MouseButton, MouseMoveEvent, Pixels,
-    Point, TestAppContext, VisualTestContext, point, px, size,
+    Point, ScrollDelta, ScrollEvent, TestAppContext, VisualTestContext, point, px, size,
 };
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -240,9 +240,33 @@ impl Window {
         self.cx.debug_bounds(selector).is_some()
     }
 
+    /// What the pointer looks like over a place: an arrow when nobody says.
+    fn pointer(&mut self, selector: &'static str) -> String {
+        let at = self.place(selector).center();
+        self.cx.simulate_mouse_move(at, None, Modifiers::none());
+        self.settle();
+        let state = self.app.read(gpui_kit::App::debug_state);
+        state["windows"][0]["cursor_style"]
+            .as_str()
+            .unwrap_or("Arrow")
+            .to_string()
+    }
+
     fn click(&mut self, selector: &'static str) {
         let at = self.place(selector).center();
         self.cx.simulate_click(at, Modifiers::none());
+        self.settle();
+    }
+
+    /// Turn the wheel down by ten lines.
+    fn wheel(&mut self, at: Point<Pixels>, modifiers: Modifiers) {
+        self.cx.simulate_mouse_move(at, None, modifiers);
+        self.cx.simulate_event(ScrollEvent {
+            position: at,
+            delta: ScrollDelta::Lines(point(0., -10.)),
+            modifiers,
+            ..Default::default()
+        });
         self.settle();
     }
 
@@ -939,6 +963,118 @@ fn the_search_finds_replaces_and_takes_it_back() {
 }
 
 #[test]
+fn what_the_bin_does_not_take_is_deleted_for_good_after_a_question() {
+    use crate::files::removal::Kept;
+    let files = [("ladybird/.git/HEAD", "ref"), ("ladybird/README.md", "")];
+    let mut window = Window::plain("for-good", &files);
+    let folder = window.path("ladybird");
+    let refuse = |window: &mut Window, why: Kept| {
+        let folder = window.path("ladybird");
+        window.update(|this, _, cx| this.not_in_the_bin(folder, why, cx));
+    };
+    refuse(&mut window, Kept::Forbidden);
+    assert_eq!(
+        window.notice(),
+        "Couldn't delete ladybird: you have no rights to it"
+    );
+    assert!(!window.is_drawn("dialog"));
+    refuse(&mut window, Kept::TooLarge);
+    assert!(!window.is_drawn("Try again"), "it will not get smaller");
+    window.click("Cancel");
+    assert!(folder.exists());
+    refuse(&mut window, Kept::InUse);
+    assert!(window.is_drawn("Try again"));
+    window.click("Delete for good");
+    assert!(!folder.exists());
+    assert!(!window.is_drawn("dialog") && !window.is_drawn("tree.ladybird"));
+    window.act(Act::DeleteForGood(folder));
+    window.wait(2000);
+    assert!(window.notice().starts_with("Couldn't delete ladybird: "));
+}
+
+#[test]
+fn the_rail_goes_from_the_search_to_the_scripts() {
+    let mut window = Window::project("web/package.json");
+    let tops =
+        ["rail.Search", "rail.Files", "rail.Git", "rail.npm"].map(|item| window.place(item).top());
+    assert!(tops.is_sorted(), "{tops:?}");
+}
+
+#[test]
+fn the_pointer_is_a_hand_over_what_can_be_pressed() {
+    const HAND: &str = "PointingHand";
+    let mut window = Window::project(STORE);
+    for place in [
+        "rail.Search",
+        "rail.Settings",
+        "tree.collapse",
+        "tree.src",
+        "tree.README.md",
+        "tab.store.rs",
+        "path.store.rs",
+        "status.position",
+        "status.branch",
+    ] {
+        assert_eq!(window.pointer(place), HAND, "{place}");
+    }
+    // macOS draws these two itself.
+    if !cfg!(target_os = "macos") {
+        assert_eq!(window.pointer("menu"), HAND);
+        assert_eq!(window.pointer("window.close"), "Arrow");
+    }
+    assert_eq!(window.pointer("strip-free.0"), "Arrow");
+    assert_eq!(window.pointer("sidebar-grip"), "ResizeColumn");
+
+    window.keys("ctrl-3");
+    assert_eq!(window.pointer("git.ways.harbor"), HAND);
+    assert_eq!(window.pointer("git.button.harbor"), HAND);
+
+    window.keys("ctrl-shift-f");
+    window.type_in("impl Store");
+    window.wait(300);
+    window.wait(100);
+    assert_eq!(window.pointer("search.case"), HAND);
+    assert_eq!(window.pointer("found.src/ledger/store.rs"), HAND);
+    window.keys("ctrl-shift-p");
+    assert_eq!(window.pointer("palette.1"), HAND);
+
+    let mut window = Window::scenario("conflict");
+    for waits in ["git.button.harbor", "Mark as resolved"] {
+        assert_eq!(
+            window.pointer(waits),
+            "Arrow",
+            "{waits} waits for an answer"
+        );
+    }
+}
+
+#[test]
+fn a_folder_of_the_tree_is_searched_on_its_own() {
+    let files = [
+        ("src/a.rs", "port"),
+        ("src/deep/b.rs", "port"),
+        ("web/src/c.rs", "port"),
+    ];
+    let mut window = Window::plain("search-in", &files);
+    let found = |window: &mut Window| {
+        window.wait(300);
+        window.wait(100);
+        window.read(|this| {
+            let names = this.search.found.iter().map(|file| file.name.clone());
+            names.collect::<Vec<_>>()
+        })
+    };
+    window.act(Act::SearchIn(window.path("src")));
+    assert!(window.is_drawn("search-results"));
+    window.type_in("port");
+    assert_eq!(found(&mut window), ["src/a.rs", "src/deep/b.rs"]);
+    window.act(Act::SearchIn(window.path("web")));
+    assert_eq!(found(&mut window), ["web/src/c.rs"], "the query stays");
+    window.act(Act::SearchIn(window.folder.clone()));
+    assert_eq!(found(&mut window).len(), 3, "the project is all of it");
+}
+
+#[test]
 fn a_search_that_finds_nothing_offers_a_way_on() {
     let mut window = Window::plain("search-nothing", &[("a.rs", "Port\n")]);
     window.keys("ctrl-shift-f");
@@ -1034,6 +1170,55 @@ fn discarded_files_come_back() {
     assert_eq!(window.tab(|tab, _| tab.trouble.clone()), None);
 }
 
+#[test]
+fn a_folder_git_does_not_know_goes_and_comes_back_as_a_whole() {
+    let mut window = Window::project("notes/todo.md");
+    std::fs::create_dir_all(window.path("notes/old")).unwrap();
+    std::fs::write(window.path("notes/old/[1].md"), "one").unwrap();
+    window.update(|this, _, cx| this.look(cx));
+    let names = window.names(|status| &status.untracked);
+    assert_eq!(names, ["notes/old/[1].md", "notes/todo.md"]);
+    window.act(Act::Stage(names.clone()));
+    assert!(window.names(|status| &status.untracked).is_empty());
+    window.act(Act::Unstage(names.clone()));
+    window.act(Act::Discard(names.clone()));
+    window.click("Delete");
+    assert_eq!(window.notice(), "Deleted 2 files");
+    assert!(!window.path("notes").exists());
+    window.click("Undo");
+    assert_eq!(window.file("notes/old/[1].md"), "one");
+    assert_eq!(window.names(|status| &status.untracked), names);
+    window.act(Act::Ignore("notes/".into()));
+    assert!(window.file(".gitignore").ends_with("\n/notes/\n"));
+    assert!(window.names(|status| &status.untracked).is_empty());
+}
+
+#[test]
+fn a_long_list_in_a_question_scrolls() {
+    let mut window = Window::project("notes/todo.md");
+    for index in 10..60 {
+        std::fs::write(window.path(&format!("notes/{index}.md")), "a").unwrap();
+    }
+    window.update(|this, _, cx| this.look(cx));
+    let names = window.names(|status| &status.untracked);
+    window.act(Act::Discard(names));
+    let first = window.place("item.notes/10.md");
+    window.wheel(first.center(), Modifiers::none());
+    assert!(window.place("item.notes/10.md").top() < first.top());
+    let size = window.cx.read(|cx| super::config::settings(cx).font_size);
+    let secondary = window.cx.read(Modifiers::secondary_key);
+    window.wheel(first.center(), secondary);
+    let zoomed = |window: &mut Window| {
+        let now = window.cx.read(|cx| super::config::settings(cx).font_size);
+        now != size
+    };
+    assert!(!zoomed(&mut window), "the text lies below the question");
+    window.click("Cancel");
+    assert!(window.path("notes/10.md").exists());
+    window.wheel(first.center(), secondary);
+    assert!(zoomed(&mut window));
+}
+
 fn diff<R>(window: &mut Window, read: impl FnOnce(&super::diff_tab::DiffTab) -> R) -> R {
     window.read(|this| match &this.active_tab().unwrap().content {
         Content::Diff(diff) => read(diff),
@@ -1108,6 +1293,69 @@ fn a_closed_file_is_reverted_on_the_disk_and_comes_back() {
             .names(|status| &status.staged)
             .contains(&"notes/todo.md".to_string())
     );
+}
+
+#[test]
+fn the_map_of_a_diff_leads_to_its_changes() {
+    let old: String = (0..400).map(|line| format!("line {line}\n")).collect();
+    let mut window = Window::plain("diff-map", &[("long.txt", &old)]);
+    make_repository(&window.folder);
+    window.git(&["add", "."]);
+    window.git(&["commit", "--quiet", "--message", "Long"]);
+    let new = old
+        .replace("line 20\n", "line twenty\nand one more\n")
+        .replace("line 380\n", "");
+    std::fs::write(window.path("long.txt"), &new).unwrap();
+    window.update(|this, _, cx| this.find_repositories(cx));
+    window.wait(500);
+    window.act(Act::ShowChange("long.txt".into()));
+    let top = |window: &mut Window| {
+        use gpui_kit::component::diff::DiffSide;
+        window.workbench.read_with(&window.cx, |this, cx| {
+            let Content::Diff(diff) = &this.active_tab().unwrap().content else {
+                panic!("no diff is open");
+            };
+            let line = diff.state.read(cx).top_visible_line(DiffSide::Modified);
+            line.map_or(0, |line| line.line())
+        })
+    };
+    window.click("diff.whole");
+    assert_eq!(top(&mut window), 1);
+    let map = window.place("diff.map");
+    let press = |window: &mut Window, part: f32| {
+        let at = point(map.center().x, map.top() + map.size.height * part);
+        window.cx.simulate_click(at, Modifiers::none());
+        window.settle();
+        top(window)
+    };
+    let near = press(&mut window, 0.95);
+    assert!(near > 340, "{near}");
+    let middle = press(&mut window, 0.5);
+    assert!((150..250).contains(&middle), "{middle}");
+    // The comparison is done again all the time; that moves nothing, and a
+    // change elsewhere in the file doesn't either.
+    window.keys("ctrl-3");
+    window.wait(500);
+    assert_eq!(top(&mut window), middle);
+    std::fs::write(window.path("long.txt"), format!("{new}the end\n")).unwrap();
+    window.update(|this, window, cx| this.refresh_diffs(window, cx));
+    assert_eq!(diff(&mut window, |diff| diff.changes.len()), 3);
+    assert_eq!(top(&mut window), middle);
+    // Dragged on, the way back to the top.
+    let (from, to) = (map.center(), point(map.center().x, map.top()));
+    window.drag(from, to);
+    assert!(top(&mut window) < 5);
+    // Both changes fit on the screen once the lines between them are folded,
+    // and a press on those doesn't open them.
+    window.click("diff.whole");
+    let first = press(&mut window, 0.8);
+    assert_eq!(first, 18, "three lines above the first change");
+    window.keys("pagedown");
+    assert_eq!(top(&mut window), first, "there is nowhere to go");
+    window.click("diff.inline");
+    assert!(window.is_drawn("diff.map"));
+    window.run(Cmd::Minimap);
+    assert!(!window.is_drawn("diff.map"), "the setting is for both maps");
 }
 
 #[test]
@@ -1370,6 +1618,33 @@ fn a_repository_without_a_remote_says_so() {
     assert!(window.notice().contains("no remote"));
     window.run(Cmd::History);
     assert!(history(&mut window, |history| history.commits.is_empty()));
+}
+
+#[test]
+fn a_clean_repository_has_no_field_for_a_message() {
+    let mut window = Window::project(STORE);
+    window.keys("ctrl-3");
+    assert!(window.is_drawn("git.message.harbor") && window.is_drawn("git.button.harbor"));
+    window.run(Cmd::StageAll);
+    window.click("git.message.harbor");
+    window.type_in("Search the ledger");
+    window.keys("ctrl-enter");
+    assert!(window.read(|this| this.status().unwrap().is_clean()));
+    assert!(!window.is_drawn("git.message.harbor"));
+    assert!(
+        window.is_drawn("git.button.harbor"),
+        "the commits wait for their way to the server"
+    );
+    window.click("git.button.harbor");
+    assert_eq!(window.notice(), "Synced");
+    assert!(!window.is_drawn("git.button.harbor") && window.is_drawn("git.head.harbor"));
+    // The field is gone, and the keys go on working.
+    window.keys("ctrl-shift-p");
+    assert!(window.is_drawn("palette.1"));
+    window.keys("escape");
+    std::fs::write(window.path("README.md"), "# Harbor\n").unwrap();
+    window.update(|this, _, cx| this.look_all(cx));
+    assert!(window.is_drawn("git.message.harbor"));
 }
 
 #[test]

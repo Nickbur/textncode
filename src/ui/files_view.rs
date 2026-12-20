@@ -19,6 +19,11 @@ use gpui_kit::*;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
+/// What every menu of a folder has: that of the tree, of a repository and of a
+/// package.
+pub(super) const SEARCH_HERE: &str = "Search in this folder";
+pub(super) const TERMINAL_HERE: &str = "Open terminal in this folder";
+
 #[derive(Default)]
 pub(super) struct TreeView {
     scroll: UniformListScrollHandle,
@@ -282,6 +287,7 @@ impl Workbench {
             .when_some(link, |view, link| view.tooltip(hint(link)))
             .when(active, |view| view.bg(p.chosen()))
             .when(!active, |view| view.hover(move |style| style.bg(p.hover())))
+            .cursor_pointer()
             .on_click(cx.listener({
                 let path = path.clone();
                 move |this, event: &ClickEvent, window, cx| {
@@ -370,6 +376,9 @@ impl Workbench {
             .menu("New file...", act(Act::NewFile(folder.clone())))
             .menu("New folder...", act(Act::NewFolder(folder.clone())))
             .separator()
+            .menu(SEARCH_HERE, act(Act::SearchIn(folder.clone())))
+            .menu(TERMINAL_HERE, act(Act::Terminal(folder.clone())))
+            .separator()
             .menu(
                 "Open in a new window",
                 act(Act::OpenFolderAside(folder.clone())),
@@ -379,7 +388,6 @@ impl Workbench {
                 act(Act::Copy(folder.to_string_lossy().into_owned())),
             )
             .menu(reveal_label(), act(Act::Reveal(folder.clone())))
-            .menu("Open in terminal", act(Act::Terminal(folder.clone())))
             .menu(
                 "History of this folder",
                 act(Act::FolderHistory(folder.clone())),

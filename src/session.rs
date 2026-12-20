@@ -6,32 +6,11 @@
 
 use crate::journal::{self, Base, Entry};
 use crate::text::encoding::LineEnding;
+use crate::window_frame::Frame;
 use serde::{Deserialize, Serialize};
 use std::fs::File;
 use std::io::{BufWriter, Write as _};
 use std::path::{Path, PathBuf};
-
-/// What a window covers, besides its own frame.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub enum Fills {
-    #[default]
-    Nothing,
-    /// Maximized.
-    Desktop,
-    /// Without a title bar and a taskbar.
-    Screen,
-}
-
-/// Where a window stands when it fills nothing.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
-#[serde(default)]
-pub struct Frame {
-    pub x: f32,
-    pub y: f32,
-    pub width: f32,
-    pub height: f32,
-    pub fills: Fills,
-}
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -327,7 +306,10 @@ mod tests {
         std::fs::write(store.path("1.text"), TEXT_1_0).unwrap();
         std::fs::write(store.path("1.log"), JOURNAL_1_0).unwrap();
         let session = store.load().unwrap();
-        assert_eq!(session.frame.unwrap().fills, Fills::Desktop);
+        assert_eq!(
+            session.frame.unwrap().fills,
+            crate::window_frame::Fills::Desktop
+        );
         assert_eq!(session.folder.as_deref(), Some(Path::new("harbor")));
         assert_eq!(session.section, 2);
         let tab = &session.groups[0][0];

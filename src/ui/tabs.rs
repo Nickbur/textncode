@@ -1077,6 +1077,7 @@ impl Workbench {
                 )
             })
             .tooltip(hint(tip))
+            .cursor_pointer()
             .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
                 if event.click_count() > 1 {
                     this.keep_tab(id, cx);

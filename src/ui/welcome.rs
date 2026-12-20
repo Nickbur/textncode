@@ -140,6 +140,7 @@ impl Workbench {
                             .text_color(hsla(p.muted))
                             .child(parent),
                     )
+                    .cursor_pointer()
                     .on_click(cx.listener(move |this, _, window, cx| {
                         this.open_recent(&path, folders, window, cx);
                     }))

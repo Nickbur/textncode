@@ -6,8 +6,7 @@
 
 <p align="center">
   A text and code editor for Windows and macOS with git review built in.<br>
-  Tabs and unsaved text are still there after a crash, and what changed in all the repositories of a folder is read side
-  by side next to the files.
+  It keeps unsaved text through a crash and shows the changes of every repository in a folder.
 </p>
 
 <p align="center">
@@ -19,94 +18,70 @@
   <img src="docs/screenshots/editor.jpg" width="900" alt="The editor with a Rust file, and the changes of five repositories in the sidebar">
 </p>
 
+Open a folder, and the sidebar shows its files. One section further are the changes of every git repository in it, each
+with its branch, a message field and a commit button. A new text needs neither a name nor a folder: type, close the window,
+and it is there the next time. text\ncode is free and open source, and it has no account.
+
 ## What it does
 
-- **Tabs that stay.** Unsaved text, the caret and the scroll position come back after quitting, a crash or
-  `End task`. Nothing is written to your files until you save.
-- **A window for every folder.** Any number of them is open at once, each with its own tabs and git. After a restart all of
-  them are back.
-- **Editing** with several cursors and blocks of columns, commands for lines and comments, folding, a minimap, linked HTML
-  tags, and colors for 50 languages. A color in the code shows what it looks like. The encoding, the line endings and the
-  indentation of a file are kept, and `.editorconfig` is followed.
-- **Search** in a file and in the whole project: words, case, regular expressions, folders to look in or to leave out.
-  Unsaved text is searched too. Replacing in many files lists them first and can be undone. `Ctrl+T` finds a function or a
-  class anywhere in the project.
-- **git for every repository of the folder.** A list shows their branches and how far they are from the server; each one
-  has its changes, a message and a commit button. The last commit can be taken back, with its files staged and its
-  message in the field. A push or a fetch tells how far it is and can be stopped.
-- **Changes side by side.** One change or only the selected lines are staged, unstaged or reverted. The comparison
-  follows what you type, saved or not.
-- **Git Graph** of all branches. Any two commits can be compared, and a commit is picked, reverted, tagged, branched from
-  or reset to from its menu. The graph is narrowed by branch, author, days and path.
-- **Interactive rebase.** The list of commits opens as a tab with buttons for pick, reword, edit, squash, fixup and drop,
-  and so do the messages git asks for.
-- **History** of a file, a folder or a few lines, with the comparison beside it. The author of the current line stands
-  behind it.
-- **Conflicts** open in an editor with both sides above and the result below.
-- **Markdown** as it reads, in a tab or beside the text, with the pictures and the HTML that READMEs use. The two scroll
+### Files and text
+
+- Brings unsaved text, the caret and the scroll position back after quitting, a crash or `End task`. Nothing is written to
+  your files until you save.
+- Opens any number of windows, each with its own folder, tabs and git. After a restart all of them are back.
+- Edits with several cursors and blocks of columns, has commands for lines and comments, folding, a minimap and linked HTML
+  tags, and colors 53 languages and file types. A color in the code shows what it looks like.
+- Keeps the encoding, the line endings and the indentation of a file, and follows `.editorconfig`.
+- Searches a file and the whole project: words, case, regular expressions, folders to look in or to leave out, unsaved text
+  included. Replacing in many files lists them first and can be undone. `Ctrl+T` finds a function or a class anywhere in
+  the project.
+- Shows Markdown as it reads, in a tab or beside the text, with the pictures and the HTML that READMEs use. The two scroll
   together.
-- **npm scripts** start from `package.json`, from the sidebar or from the palette, in the terminal you choose in
-  Settings.
+- Starts npm scripts from `package.json`, the sidebar or the palette, in the terminal you choose in Settings.
+
+### git
 
 <p align="center">
   <img src="docs/screenshots/changes.jpg" width="900" alt="The changes of a file side by side, with buttons that stage or revert one of them">
 </p>
 
+- Lists every repository of the folder with its branch and how far it is from the server. The last commit can be taken
+  back, with its files staged and its message in the field. A push or a fetch tells how far it is and can be stopped.
+- Compares side by side. One change or only the selected lines are staged, unstaged or reverted, and the comparison follows
+  what you type, saved or not.
+- Opens the list of an interactive rebase as a tab with buttons for pick, reword, edit, squash, fixup and drop, and so the
+  messages git asks for.
+- Shows the history of a file, a folder or a few lines with the comparison beside it, and the author behind the current
+  line.
+
 <p align="center">
   <img src="docs/screenshots/git-graph.jpg" width="900" alt="Git Graph: the commits of all branches with their authors and dates">
 </p>
+
+Git Graph draws all branches. Any two commits can be compared, and a commit is picked, reverted, tagged, branched from or
+reset to from its menu. Branch, author, days and path narrow the graph.
 
 <p align="center">
   <img src="docs/screenshots/conflict.jpg" width="900" alt="A conflict in the light theme: both sides above, the result below">
 </p>
 
-git itself does the work, the one you have installed: your configuration, hooks and credentials apply.
-
-## What it isn't
-
-There are no plugins, no completion, no debugger and no terminal of its own. Linux is not supported.
+A conflict opens with both sides above and the result below. git itself does the work, the one you have installed: your
+configuration, hooks and credentials apply.
 
 ## Large files
 
-Up to 32 MB they open with everything on. "Simplify large files" in Settings leaves out the colors above 4 MB.
+Up to 32 MB files open with everything on. "Simplify large files" in Settings leaves out the colors above 4 MB.
 
-Larger files are read in parts: the text stays on the disk, and only what is on the screen is read. On the developer's
-computer a log of 2 GB is there in 0.4 s, a typed letter takes less than a millisecond, and the program needs no more
-memory than with an empty window. Editing with several cursors, undo, regular expressions, replacing, every encoding,
-saving and the comparison with git work as in other files. Colors, folding, the minimap and blame don't.
+Larger files are read in parts: the text stays on the disk, and only what is on the screen is read. On my computer a log of
+2 GB is there in 0.4 s, a typed letter takes less than a millisecond, and text\ncode needs no more memory than with an empty
+window. Editing with several cursors, undo, regular expressions, replacing, every encoding, saving and the comparison with
+git work as in other files. Colors, folding, the minimap and blame don't.
 
 - Saving writes a new file beside the old one and puts it in its place at the end. For that moment the disk needs room
   for both.
 - A log that another program writes to grows in its tab.
 - Unsaved changes outlive a crash here, too. They are kept as changes and not as a copy, so they need their file: when
   another program has overwritten it in the meantime, you get what you typed in a tab of its own.
-
-## Install
-
-Each release on the [Releases page](https://github.com/Nickbur/textncode/releases) has:
-
-- `textncode-win-x64.exe`, the installer. It needs no administrator rights and puts the program into
-  `%LOCALAPPDATA%\Programs\textncode`. Explorer gets "Open in text\ncode" for files and folders, and text files list it in
-  "Open with"; your default programs stay as they are. The uninstaller takes all of it away, and your settings and unsaved
-  text only if you tick that;
-- `textncode-win-x64-portable.zip`, the program without an installer. It registers nothing;
-- `textncode-mac-arm64.dmg` for Apple Silicon and `textncode-mac-x64.dmg` for Intel Macs, signed and notarized;
-- `SHA256SUMS.txt` with the checksum of every file.
-
-Package managers get each release too:
-
-```bash
-winget install burakov.textncode
-scoop bucket add burakov https://github.com/Nickbur/scoop-bucket && scoop install textncode
-brew install --cask nickbur/tap/textncode
-```
-
-Windows may show "Windows protected your PC" when you run the installer of a release that isn't signed: click "More info",
-then "Run anyway". The checksum tells you that the file is the one published here.
-
-git has to be installed for everything about repositories. Without it the rest works.
-
-To build it yourself, follow [BUILD.md](BUILD.md).
 
 ## From the command line
 
@@ -117,27 +92,80 @@ textncode --new-window .      # always a new window
 textncode                     # one more empty window
 ```
 
-A terminal that was open during the installation doesn't know the name yet; open a new one.
+On Windows the installer makes the name known to your terminal. One that was open during the installation has to be opened
+again.
+
+## What it doesn't do
+
+There are no plugins, no completion, no debugger and no terminal of its own. Linux is not supported.
 
 ## Your data
 
-There is no account and no telemetry. The program goes online in three cases:
+- text\ncode has no account, no telemetry and no crash reports. It goes online through git, when you fetch, pull or push
+  and for an automatic fetch every three minutes; for the pictures of a Markdown preview that lie on the web; and once a day
+  to ask GitHub for a newer version. Settings turns the automatic fetch and the daily question off.
+- An update installs only when you press the button, and only after the download was checked against the signing key of
+  text\ncode.
+- The settings and the copies of unsaved text are in your user data folder: `%APPDATA%\burakov\textncode\data` on Windows,
+  `~/Library/Application Support/net.burakov.textncode` on macOS. About in Settings opens it.
+- `textncode.log` in the same folder says what went wrong. It has no names of your files in it and is rotated at 1 MB.
 
-- through git, when you fetch, pull or push, and every three minutes for an automatic fetch, which Settings turns off;
-- once a day to ask GitHub for a newer version, which Settings turns off as well. Only the version number is sent. A new
-  version is installed when you press the button, and only if it is signed with the key of this project;
-- for the pictures of a Markdown preview that lie on the web.
+## Install
 
-The settings and the copies of unsaved text are in your user data folder: `%APPDATA%\burakov\textncode` on
-Windows, `~/Library/Application Support/net.burakov.textncode` on macOS. `textncode.log` beside them says what went wrong;
-it has no names of your files in it.
+Each release on the [Releases page](https://github.com/Nickbur/textncode/releases) has:
+
+- `textncode-win-x64.exe`, an installer for Windows 10 and 11 that puts text\ncode into
+  `%LOCALAPPDATA%\Programs\textncode` for your account, without administrator rights. Explorer gets "Open in text\ncode"
+  for files and folders, and text files list it in "Open with"; your default programs stay as they are. The uninstaller
+  takes all of it away, and your settings and unsaved text only if you tick that.
+- `textncode-win-x64-portable.zip`, the same files without an installer. It registers nothing.
+- `textncode-mac-arm64.dmg` for Apple Silicon and `textncode-mac-x64.dmg` for Intel Macs, signed and notarized.
+- `SHA256SUMS.txt` with the checksum of every file.
+
+Package managers get each release too:
+
+```bash
+winget install burakov.textncode
+scoop bucket add burakov https://github.com/Nickbur/scoop-bucket && scoop install textncode
+brew install --cask nickbur/tap/textncode
+```
+
+Until the first release is published, build text\ncode yourself: the commands are under [Development](#development).
+
+Windows may show "Windows protected your PC" for an installer that isn't signed: click "More info", then "Run anyway". The
+checksum tells you that the file is the one published here.
+
+Everything about repositories needs git on your computer. The rest works without it.
 
 ## Development
 
-A native Rust application on [GPUI Kit](https://crates.io/crates/gpui-kit) 0.13, with the libraries of ripgrep for the
-search and [syntect](https://crates.io/crates/syntect) for the colors. [BUILD.md](BUILD.md) has the commands.
+text\ncode is a native Rust application: [GPUI Kit](https://crates.io/crates/gpui-kit) 0.13 for the interface, the
+libraries of ripgrep for the search and [syntect](https://crates.io/crates/syntect) for the colors. It needs Rust 1.100 or
+newer and a C compiler; [BUILD.md](BUILD.md) has the toolchain, the tests and the packaging.
+
+```bash
+git clone https://github.com/Nickbur/textncode.git
+cd textncode
+cargo run --release
+```
+
+Issues and pull requests are welcome; [CONTRIBUTING.md](CONTRIBUTING.md) says how, and [SECURITY.md](SECURITY.md) how to
+report a security issue. Before you send a change, run `npm install` once and then `npm run build`: it checks the
+formatting, the wording, Clippy's warnings, the licenses of the dependencies and the coverage of the tests, and builds a
+release binary. A debug build (`cargo run`) is a separate app, textncode-dev, with its own data folder, so it never
+touches an installed text\ncode.
 
 ## License
 
-MIT or Apache-2.0, at your option. The file icons are those of
-[Material Icon Theme](https://github.com/material-extensions/vscode-material-icon-theme), MIT.
+text\ncode is dual-licensed under [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE), at your option.
+
+Every package carries three notice files, and About links to them:
+
+- [`THIRD-PARTY-NOTICES`](THIRD-PARTY-NOTICES): the Rust crates compiled into text\ncode;
+- [`grammars.LICENSE`](assets/grammars.LICENSE): the grammars that color the languages;
+- [`file-icons.LICENSE`](assets/file-icons.LICENSE): the file icons, from
+  [Material Icon Theme](https://github.com/material-extensions/vscode-material-icon-theme).
+
+<p align="center">
+  <sub>Made by <a href="https://burakov.net">burakov</a> / <a href="https://docs.burakov.net/textncode">User guide</a> / <a href="https://github.com/Nickbur/textncode/issues">Issues</a></sub>
+</p>

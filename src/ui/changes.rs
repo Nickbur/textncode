@@ -4,8 +4,9 @@
 
 use super::change_rows::{ROW, arrow};
 use super::command::{Cmd, Run};
-use super::commit::How;
+use super::commit::{How, Offers, is_idle, offers};
 use super::controls::{button, drawing, icon_button, text_button};
+use super::project::Repository;
 use super::theme::{hsla, palette, u};
 use super::{Section, Workbench, config};
 use crate::files::folders::{self, Node};
@@ -241,6 +242,11 @@ fn difference(old: &[Row], new: &[Row]) -> (Range<usize>, usize) {
     (front..old.len() - back, new.len() - back - front)
 }
 
+fn has_message(repository: &Repository) -> bool {
+    let status = repository.status.as_ref();
+    status.is_some_and(|status| !is_idle(status))
+}
+
 impl Workbench {
     fn rows_of_changes(&self, cx: &App) -> Vec<Row> {
         let Some(project) = &self.project else {
@@ -264,9 +270,18 @@ impl Workbench {
             if status.operation.is_some() {
                 rows.push(Row::Operation(index));
             }
-            rows.extend([Row::Message(index), Row::Button(index)]);
-            if status.is_clean() && status.operation.is_none() && !several {
-                rows.push(Row::Nothing(index));
+            if is_idle(status) {
+                // There is nothing to write a message for. The button stays
+                // while commits wait for their way to the server or back.
+                let offer = offers(status, !repository.refs.remotes.is_empty());
+                if !matches!(offer, Offers::Commit { .. }) {
+                    rows.push(Row::Button(index));
+                }
+                if !several {
+                    rows.push(Row::Nothing(index));
+                }
+            } else {
+                rows.extend([Row::Message(index), Row::Button(index)]);
             }
             for list in List::ALL {
                 self.add_list(index, root, list, list.of(status), as_tree, &mut rows);
@@ -328,10 +343,24 @@ impl Workbench {
         }));
     }
 
-    /// Put the keys into the message of the current repository.
+    /// Put the keys into the message of the current repository, if it has one
+    /// to write.
     pub(super) fn focus_message(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(message) = self.here().map(|here| here.form.message.clone()) {
+        let message = self.here().filter(|here| has_message(here));
+        if let Some(message) = message.map(|here| here.form.message.clone()) {
             message.update(cx, |message, cx| message.focus(window, cx));
+        }
+    }
+
+    /// A commit takes the last change away, and the field it was written in
+    /// goes with it. The keys must not go to a field that is not there.
+    pub(super) fn leave_messages(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let is_left = self.repositories().iter().any(|repository| {
+            let message = repository.form.message.read(cx);
+            !has_message(repository) && message.focus_handle(cx).is_focused(window)
+        });
+        if is_left {
+            self.focus_active(window, cx);
         }
     }
 
@@ -466,7 +495,8 @@ impl Workbench {
             .gap(u(4.))
             .font_weight(FontWeight::MEDIUM)
             .when_some(fold, |row, fold| {
-                row.on_click(cx.listener(move |this, _, _, cx| this.fold(fold.clone(), cx)))
+                row.cursor_pointer()
+                    .on_click(cx.listener(move |this, _, _, cx| this.fold(fold.clone(), cx)))
                     .child(drawing(arrow(!folded), 14., hsla(p.muted)))
             })
             .child(title)
@@ -544,6 +574,7 @@ impl Workbench {
             .gap(u(6.))
             .when(chosen, |row| row.bg(p.chosen()))
             .when(!chosen, |row| row.hover(move |style| style.bg(p.hover())))
+            .cursor_pointer()
             .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
                 this.choose_repository(index, event.modifiers(), cx);
                 this.settle(window, cx);

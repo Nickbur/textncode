@@ -64,12 +64,12 @@ impl Workbench {
         let root = self.repository().map(|git| git.root.clone());
         // Nothing is lost by closing it: the text goes along.
         self.close_now(&[id], window, cx);
-        let place = frame::beside(frame::frame_of(window));
+        let place = self.frame.map(frame::beside);
         let sessions = crate::config::sessions_dir(&super::config::shared(cx).read(cx).data);
         let store = Store::new(&sessions)
             .inspect_err(|e| log::error!("the tabs of this window can't be kept: {e}"))
             .ok();
-        show_window(store, Some(place), cx, move |workbench, window, cx| {
+        show_window(store, place, cx, move |workbench, window, cx| {
             if let Some(folder) = folder {
                 workbench.open_folder(folder, window, cx);
             }

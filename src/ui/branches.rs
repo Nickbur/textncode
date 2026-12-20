@@ -180,12 +180,13 @@ impl Workbench {
             None,
             move |git| {
                 for name in &names {
+                    let name = std::slice::from_ref(name);
                     // Deleted on the side that was chosen: there is nothing to
                     // take.
-                    if git.change(&["checkout", side, "--", name]).is_err() {
-                        git.change(&["rm", "--quiet", "--", name])?;
+                    if git.change_files(&["checkout", side], name).is_err() {
+                        git.change_files(&["rm", "--quiet"], name)?;
                     } else {
-                        git.change(&["add", "--", name])?;
+                        git.change_files(&["add"], name)?;
                     }
                 }
                 Ok(String::new())

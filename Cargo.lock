@@ -7632,6 +7632,7 @@ dependencies = [
  "log",
  "memchr",
  "notify",
+ "raw-window-handle",
  "regex",
  "rfd",
  "serde",
