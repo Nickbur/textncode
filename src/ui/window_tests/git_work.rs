@@ -105,7 +105,7 @@ fn the_graph_is_narrowed_by_author_days_and_path() {
     };
     let all = shown(&mut window);
     window.act(Act::ChooseAuthor);
-    let first = window.read(|this| this.palette.as_ref().unwrap().items[0].clone());
+    let first = window.read(|this| this.offered(0).expect("an author"));
     assert!(first.note.contains("commit"), "{}", first.note);
     window.keys("enter");
     let of_author = shown(&mut window);

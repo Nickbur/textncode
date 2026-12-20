@@ -1,7 +1,7 @@
 //! The project tree (spec 7.2): folders are read when they are opened, and the
 //! rows on the screen are made from what was read.
 
-use super::nesting::Nesting;
+use super::nesting::{Nested, Nesting};
 use super::{name_of, relative};
 use crate::settings::TreeOrder;
 use ignore::WalkBuilder;
@@ -30,6 +30,8 @@ pub struct Row {
     pub open: bool,
     pub ignored: bool,
     pub link: Option<PathBuf>,
+    /// The files out of sight under this one.
+    pub hidden: Vec<PathBuf>,
 }
 
 #[derive(Clone, Debug)]
@@ -86,6 +88,21 @@ impl Tree {
         }
     }
 
+    /// Open a folder with all above it.
+    pub fn show_inside(&mut self, folder: &Path) {
+        self.reveal(folder);
+        if folder != self.root && !self.open.contains(folder) {
+            self.open(folder);
+        }
+    }
+
+    /// What was open in an earlier run is open again, and nothing else: a
+    /// closed folder stays closed over the open ones in it.
+    pub fn reopen(&mut self, paths: Vec<PathBuf>) {
+        self.open.extend(paths);
+        self.refresh();
+    }
+
     /// Open the folders above `path`, so its row is shown.
     pub fn reveal(&mut self, path: &Path) {
         let Ok(inside) = path.strip_prefix(&self.root) else {
@@ -107,12 +124,12 @@ impl Tree {
     fn parent_file(&self, folder: &Path, path: &Path) -> Option<PathBuf> {
         let entries = self.read.get(folder)?;
         let index = entries.iter().position(|entry| entry.path == path)?;
-        let parent = *self.parents(entries).get(&index)?;
+        let parent = self.nested(entries).parent(index)?;
         Some(entries[parent].path.clone())
     }
 
     /// Which entries hide under which. Folders stay out of it.
-    fn parents(&self, entries: &[Entry]) -> HashMap<usize, usize> {
+    fn nested(&self, entries: &[Entry]) -> Nested {
         let names: Vec<String> = entries
             .iter()
             .map(|entry| {
@@ -123,7 +140,7 @@ impl Tree {
                 }
             })
             .collect();
-        self.nesting.parents(&names)
+        self.nesting.nested(&names)
     }
 
     pub fn collapse(&mut self) {
@@ -144,7 +161,7 @@ impl Tree {
         let Some(entries) = self.read.get(folder) else {
             return;
         };
-        let parents = self.parents(entries);
+        let nested = self.nested(entries);
         let row = |entry: &Entry, depth: usize, opens: bool, open: bool| Row {
             path: entry.path.clone(),
             name: name_of(&entry.path),
@@ -154,25 +171,25 @@ impl Tree {
             open,
             ignored: entry.ignored,
             link: entry.link.clone(),
+            hidden: Vec::new(),
         };
         for (index, entry) in entries.iter().enumerate() {
-            if parents.contains_key(&index) {
+            if nested.parent(index).is_some() {
                 continue;
             }
-            let opens = entry.folder || parents.values().any(|parent| *parent == index);
+            let children = nested.children(index).iter().map(|child| &entries[*child]);
+            let opens = entry.folder || children.len() > 0;
             let open = opens && self.open.contains(&entry.path);
-            rows.push(row(entry, depth, opens, open));
-            if !open {
-                continue;
+            let mut own = row(entry, depth, opens, open);
+            if open {
+                rows.push(own);
+                rows.extend(children.map(|child| row(child, depth + 1, false, false)));
+            } else {
+                own.hidden = children.map(|child| child.path.clone()).collect();
+                rows.push(own);
             }
-            if entry.folder {
+            if open && entry.folder {
                 self.add_rows(&entry.path, depth + 1, rows);
-                continue;
-            }
-            for (child, entry) in entries.iter().enumerate() {
-                if parents.get(&child) == Some(&index) {
-                    rows.push(row(entry, depth + 1, false, false));
-                }
             }
         }
     }
@@ -437,12 +454,14 @@ mod tests {
         for file in ["package.json", "package-lock.json", "a.txt", "package/x"] {
             folder.write(file, "");
         }
-        let rules = Nesting::new("package.json: package-lock.json, package");
+        let rules = Nesting::new("package.json: package-lock.json, package", false);
         let mut tree = Tree::new(folder.0.clone(), false, rules, TreeOrder::Name);
         assert_eq!(shown(&tree), ["package", "a.txt", "package.json"]);
         let parent = tree.rows().pop().unwrap();
         assert!(parent.opens && !parent.folder && !parent.open);
+        assert_eq!(parent.hidden, [folder.0.join("package-lock.json")]);
         tree.toggle(&parent.path);
+        assert!(tree.rows().iter().all(|row| row.hidden.is_empty()));
         assert_eq!(
             shown(&tree),
             ["package", "a.txt", "package.json", "  package-lock.json"]
@@ -452,6 +471,26 @@ mod tests {
         tree.collapse();
         tree.reveal(&folder.0.join("package-lock.json"));
         assert_eq!(tree.rows().len(), 4);
+    }
+
+    #[test]
+    fn a_test_hangs_under_its_file_however_the_tree_is_sorted() {
+        let folder = Folder::new("tree-tests");
+        for file in ["app.test.ts", "app.ts", "app.sync.test.ts", "app_test/x"] {
+            folder.write(file, "");
+        }
+        for order in TreeOrder::ALL {
+            let rules = Nesting::new("", true);
+            let mut tree = Tree::new(folder.0.clone(), false, rules, order);
+            assert_eq!(shown(&tree), ["app_test", "app.ts"]);
+            tree.reveal(&folder.0.join("app.test.ts"));
+            let mut names = shown(&tree);
+            names[2..].sort();
+            assert_eq!(
+                names,
+                ["app_test", "app.ts", "  app.sync.test.ts", "  app.test.ts"]
+            );
+        }
     }
 
     #[test]

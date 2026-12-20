@@ -2,6 +2,9 @@
 //! search. Nothing here knows a window; slow work is run off the main thread
 //! by the caller.
 
+pub mod choice;
+pub mod clipboard;
+pub mod copying;
 pub mod disk;
 pub mod folders;
 pub mod icons;
@@ -75,6 +78,41 @@ pub fn counted(number: usize, one: &str, many: &str) -> String {
     format!("{} {word}", grouped(number))
 }
 
+/// Some files and folders by their kind: "3 files", "2 folders", "5 items".
+pub fn counted_paths(paths: &[PathBuf]) -> String {
+    let folders = paths.iter().filter(|path| path.is_dir()).count();
+    if folders == 0 {
+        counted(paths.len(), "file", "files")
+    } else if folders == paths.len() {
+        counted(folders, "folder", "folders")
+    } else {
+        counted(paths.len(), "item", "items")
+    }
+}
+
+/// One by its name, several by their number.
+pub fn named(paths: &[PathBuf]) -> String {
+    match paths {
+        [path] => name_of(path),
+        paths => counted_paths(paths),
+    }
+}
+
+/// By their names as long as they are few: "a.rs, b.rs and 7 more".
+pub fn listed(paths: &[PathBuf]) -> String {
+    const MOST: usize = 4;
+    let names: Vec<String> = paths.iter().map(|path| name_of(path)).collect();
+    match names.as_slice() {
+        [] => String::new(),
+        [name] => name.clone(),
+        [names @ .., last] if names.len() < MOST => format!("{} and {last}", names.join(", ")),
+        names => {
+            let (first, rest) = names.split_at(MOST - 1);
+            format!("{} and {} more", first.join(", "), grouped(rest.len()))
+        }
+    }
+}
+
 /// 1234567 as "1 234 567".
 pub fn grouped(number: usize) -> String {
     let digits = number.to_string();
@@ -102,6 +140,30 @@ mod tests {
         assert_eq!(plain(Path::new(r"\\?\C:\work")), Path::new(r"C:\work"));
         let share = Path::new(r"\\?\UNC\server\share");
         assert_eq!(plain(share), share);
+    }
+
+    #[test]
+    fn several_files_are_told_in_a_few_words() {
+        let folder = crate::testing::Folder::new("told");
+        folder.write("docs/a.md", "");
+        folder.write("b.rs", "");
+        folder.write("c.rs", "");
+        let at = |names: &[&str]| -> Vec<PathBuf> {
+            names.iter().map(|name| folder.0.join(name)).collect()
+        };
+        assert_eq!(counted_paths(&at(&["b.rs", "c.rs"])), "2 files");
+        assert_eq!(counted_paths(&at(&["docs"])), "1 folder");
+        assert_eq!(counted_paths(&at(&["docs", "b.rs"])), "2 items");
+        assert_eq!(named(&at(&["docs"])), "docs");
+        assert_eq!(named(&at(&["docs", "b.rs", "c.rs"])), "3 items");
+        assert_eq!(listed(&[]), "");
+        assert_eq!(listed(&at(&["a"])), "a");
+        assert_eq!(listed(&at(&["a", "b"])), "a and b");
+        assert_eq!(listed(&at(&["a", "b", "c", "d"])), "a, b, c and d");
+        assert_eq!(
+            listed(&at(&["a", "b", "c", "d", "e"])),
+            "a, b, c and 2 more"
+        );
     }
 
     #[test]

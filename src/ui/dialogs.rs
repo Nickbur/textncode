@@ -156,6 +156,7 @@ impl Workbench {
     }
 
     fn focus_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.tree.keys_before = self.tree_has_keys(window);
         match &self.dialog {
             Some(Dialog::Name(naming)) => naming.input.update(cx, |input, cx| {
                 input.focus(window, cx);
@@ -176,9 +177,19 @@ impl Workbench {
         }
     }
 
+    /// The keys go back where they were before the question: to the tree, or
+    /// to the open file.
+    fn focus_back(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if std::mem::take(&mut self.tree.keys_before) {
+            self.give_keys_to_tree(window, cx);
+        } else {
+            self.focus_active(window, cx);
+        }
+    }
+
     pub(super) fn close_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.dialog = None;
-        self.focus_active(window, cx);
+        self.focus_back(window, cx);
         cx.notify();
     }
 
@@ -198,7 +209,7 @@ impl Workbench {
                 self.dialog = Some(Dialog::Ask(question));
             }
             Some(Dialog::Ask(question)) => {
-                self.focus_active(window, cx);
+                self.focus_back(window, cx);
                 let then = match (question.then, question.tick) {
                     (Act::DeleteBranch(name), Some((_, true))) => Act::ForceDeleteBranch(name),
                     (then, _) => then,
@@ -211,7 +222,7 @@ impl Workbench {
                 if judge(&naming.purpose, &name, &note).is_err() {
                     self.dialog = Some(Dialog::Name(naming));
                 } else {
-                    self.focus_active(window, cx);
+                    self.focus_back(window, cx);
                     self.named(naming.purpose, name, &note, window, cx);
                 }
             }
@@ -220,7 +231,7 @@ impl Workbench {
                 close,
                 leave,
             }) => {
-                self.focus_active(window, cx);
+                self.focus_back(window, cx);
                 self.closing = Some((close, leave));
                 for id in dirty {
                     if self.save_any(id, window, cx) == Saving::Failed {
@@ -231,10 +242,10 @@ impl Workbench {
                 self.close_what_is_saved(window, cx);
             }
             Some(Dialog::ReplaceInFiles { .. }) => {
-                self.focus_active(window, cx);
+                self.focus_back(window, cx);
                 self.replace_in_files(window, cx);
             }
-            Some(Dialog::Failure(_)) => self.focus_active(window, cx),
+            Some(Dialog::Failure(_)) => self.focus_back(window, cx),
         }
         cx.notify();
     }

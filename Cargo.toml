@@ -117,5 +117,7 @@ winresource = "0.1"
 # telling Explorer and the terminals that they changed, and where a window stands.
 [target.'cfg(windows)'.dependencies]
 raw-window-handle = "0.6"
+# Files on the clipboard with the mark Explorer reads for cut ones.
+clipboard-win = { version = "5.5.0", features = ["std"] }
 windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
 winreg = "0.56.0"

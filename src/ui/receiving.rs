@@ -192,6 +192,7 @@ impl Workbench {
         if window.is_window_active() {
             cx.set_global(Front(cx.weak_entity()));
             super::frame::used(self.frame, cx);
+            self.check_cut(cx);
         }
     }
 

@@ -1,20 +1,22 @@
 //! The history graph (spec 8.6): lanes, names, messages; the details of the
-//! chosen commit below. And the reflog, the way back after a reset.
+//! chosen commit below or beside them. And the reflog, the way back after a
+//! reset.
 
 use super::act::{Act, Reset, short};
 use super::command::{Cmd, Do};
-use super::controls::{button, field, text_button};
+use super::controls::{button, field, icon_button, text_button};
 use super::diff_sides::Source;
 use super::history_filter::{Narrow, chooser};
+use super::palette::Offer;
 use super::tabs::Content;
 use super::theme::{hsla, mono, palette, tabular_numbers, u};
-use super::{Drag, Workbench};
+use super::{Drag, Workbench, config};
 use crate::files::grouped;
 use crate::git::Git;
 use crate::git::graph::{Lanes, Line, Row};
 use crate::git::log::{self, Commit, Filter, PAGE, Ref, RefKind, Touched};
 use crate::git::refs::{self, Point as Moment};
-use crate::git::status::Status;
+use crate::settings::CommitPanel;
 use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::component::native_menu::NativeMenu;
 use gpui_kit::component::scroll::ScrollableElement as _;
@@ -30,6 +32,17 @@ const DOT: f32 = 4.;
 /// Lanes past this one are drawn over each other; the messages keep their
 /// place.
 const MOST_LANES: usize = 14;
+
+/// More branches than this stand in a list to choose from and not in a menu.
+const MOST_BRANCHES: usize = 25;
+
+/// What the details leave of the commits while there is room for both: a few
+/// rows, or the columns with some words of the message.
+const LEAST_ROWS: f32 = 120.;
+const LEAST_COLUMNS: f32 = 440.;
+/// Below this the message takes from the author, and gets shorter itself only
+/// when the author is gone. The date and the hash stay whole.
+const SHORT_MESSAGE: f32 = 150.;
 
 /// The next page is read when this many rows are left below the screen.
 const AHEAD: usize = 100;
@@ -56,7 +69,8 @@ pub(crate) struct HistoryTab {
     /// A second commit to compare the first one with.
     pub other: Option<String>,
     pub details: Option<Details>,
-    height: f32,
+    /// The commits and the details of one, as they were drawn.
+    area: Bounds<Pixels>,
     pub words: Entity<InputState>,
     scroll: UniformListScrollHandle,
     wrong: Option<String>,
@@ -139,7 +153,7 @@ impl Workbench {
             selected: None,
             other: None,
             details: None,
-            height: 230.,
+            area: Bounds::default(),
             words,
             scroll: UniformListScrollHandle::new(),
             wrong: None,
@@ -448,12 +462,82 @@ impl Workbench {
         cx.notify();
     }
 
-    pub(super) fn drag_details(&mut self, at: gpui_kit::Point<Pixels>, _: &mut Context<Self>) {
-        let bottom = self.main.bottom();
-        let most = f32::from(self.main.size.height) * 0.75;
-        if let Some((_, history)) = self.active_history() {
-            history.height = f32::from(bottom - at.y).clamp(120., most.max(121.));
+    /// Where the details of a commit stand and how large they are.
+    fn commit_panel(&self, cx: &App) -> CommitPanel {
+        self.held_panel.unwrap_or(config::settings(cx).commit_panel)
+    }
+
+    /// Put the details beside the commits or below them. The chosen commit
+    /// stays in sight.
+    fn turn_details(&mut self, id: u64, cx: &mut Context<Self>) {
+        config::update(cx, |settings| {
+            settings.commit_panel.aside = !settings.commit_panel.aside;
+        });
+        let Some(Content::History(history)) = self.tab(id).map(|tab| &tab.content) else {
+            return;
+        };
+        let chosen = history.selected.as_ref();
+        let place = chosen.and_then(|hash| {
+            let mut commits = history.commits.iter();
+            commits.position(|known| known.hash == *hash)
+        });
+        if let Some(place) = place {
+            let row = place + usize::from(self.waiting_above(history).is_some());
+            history.scroll.scroll_to_item(row, ScrollStrategy::Nearest);
         }
+        cx.notify();
+    }
+
+    pub(super) fn drag_details(
+        &mut self,
+        id: u64,
+        at: gpui_kit::Point<Pixels>,
+        cx: &mut Context<Self>,
+    ) {
+        let mut panel = self.commit_panel(cx);
+        let scale = config::settings(cx).scale;
+        let Some(history) = self.history_mut(id) else {
+            return;
+        };
+        let area = history.area;
+        let size = |length: Pixels| f32::from(length) / scale;
+        if panel.aside {
+            let most = (size(area.size.width) - LEAST_COLUMNS).max(CommitPanel::LEAST_WIDTH);
+            panel.width = size(area.right() - at.x).clamp(CommitPanel::LEAST_WIDTH, most);
+        } else {
+            let most = (size(area.size.height) - LEAST_ROWS).max(CommitPanel::LEAST_HEIGHT);
+            panel.height = size(area.bottom() - at.y).clamp(CommitPanel::LEAST_HEIGHT, most);
+        }
+        self.held_panel = Some(panel);
+    }
+
+    /// The edge between the message of a commit and its files.
+    pub(super) fn drag_about(
+        &mut self,
+        id: u64,
+        at: gpui_kit::Point<Pixels>,
+        cx: &mut Context<Self>,
+    ) {
+        let mut panel = self.commit_panel(cx);
+        let Some(history) = self.history_mut(id) else {
+            return;
+        };
+        let area = history.area;
+        panel.set_about(if panel.aside {
+            (at.y - area.top()) / area.size.height
+        } else {
+            (at.x - area.left()) / area.size.width
+        });
+        self.held_panel = Some(panel);
+    }
+
+    /// How many files wait to be committed, when their row stands above the
+    /// newest commit.
+    fn waiting_above(&self, history: &HistoryTab) -> Option<usize> {
+        let filter = &history.filter;
+        let whole = !filter.has_gaps() && filter.rev.is_none() && filter.time.is_none();
+        let status = self.repository_at(&history.root)?.status.as_ref()?;
+        Some(status.count()).filter(|count| whole && *count > 0)
     }
 
     // Drawing
@@ -469,7 +553,7 @@ impl Workbench {
         };
         let p = palette(cx);
         let view = div().flex_1().min_h_0().flex().flex_col();
-        let bar = self.history_bar(history, window, cx);
+        let bar = self.history_bar(id, history, window, cx);
         if let Some(wrong) = &history.wrong {
             return view.child(bar).child(empty(wrong.clone(), cx));
         }
@@ -483,14 +567,8 @@ impl Workbench {
                     })),
                 ));
         }
-        let gaps = history.filter.has_gaps();
-        // What isn't committed yet stands above the newest commit.
-        let waiting = self
-            .repository_at(&history.root)
-            .and_then(|repository| repository.status.as_ref())
-            .map_or(0, Status::count);
-        let whole = !gaps && history.filter.rev.is_none() && history.filter.time.is_none();
-        let above = usize::from(waiting > 0 && whole);
+        let waiting = self.waiting_above(history);
+        let above = usize::from(waiting.is_some());
         let count = history.commits.len() + above;
         let widest = history.rows.iter().map(Row::width).max().unwrap_or(1);
         let lanes = widest.clamp(1, MOST_LANES) as f32 * LANE + 14.;
@@ -501,7 +579,7 @@ impl Workbench {
                 let end = range.end;
                 let rows: Vec<AnyElement> = range
                     .filter_map(|index| {
-                        if index < above {
+                        if let Some(waiting) = waiting.filter(|_| index == 0) {
                             return Some(this.waiting_row(waiting, lanes, cx).into_any_element());
                         }
                         let Some(Content::History(history)) = this.tab(id).map(|tab| &tab.content)
@@ -524,34 +602,67 @@ impl Workbench {
         )
         .track_scroll(&history.scroll)
         .size_full();
+        let panel = self.commit_panel(cx);
         let details = history
             .selected
             .as_ref()
-            .map(|_| self.details_view(history, cx));
-        view.child(bar)
-            .child(
-                div()
-                    .id("history-area")
-                    .flex_1()
-                    .min_h_0()
-                    .relative()
-                    .child(list)
-                    .vertical_scrollbar(&history.scroll),
-            )
-            .when_some(details, |view, details| {
-                view.child(
-                    div()
-                        .h(px(1.))
-                        .w_full()
-                        .flex_none()
-                        .bg(hsla(p.line))
-                        .child(self.grip("details-grip", true, Drag::Details, cx)),
-                )
-                .child(details)
+            .map(|_| self.details_view(id, history, panel, cx));
+        let this = cx.weak_entity();
+        let measure = canvas(
+            move |bounds, _, cx| {
+                let _ = this.update(cx, |this, _| {
+                    if let Some(history) = this.history_mut(id) {
+                        history.area = bounds;
+                    }
+                });
+            },
+            |_, _, _, _| {},
+        )
+        .absolute()
+        .size_full();
+        let commits = div()
+            .id("history-area")
+            .debug_selector(|| "history.commits".into())
+            .flex_grow(1.)
+            .flex_basis(u(if panel.aside {
+                LEAST_COLUMNS
+            } else {
+                LEAST_ROWS
+            }))
+            .relative()
+            .map(|commits| {
+                if panel.aside {
+                    commits.h_full().min_w_0()
+                } else {
+                    commits.w_full().min_h_0()
+                }
             })
+            .child(list)
+            .vertical_scrollbar(&history.scroll);
+        let edge = self.grip("details-grip", !panel.aside, Drag::Details(id), cx);
+        let body = div()
+            .relative()
+            .flex_1()
+            .min_h_0()
+            .w_full()
+            .flex()
+            .when(!panel.aside, Styled::flex_col)
+            .child(measure)
+            .child(commits)
+            .when_some(details, |body, details| {
+                body.child(edge_line(!panel.aside, p).child(edge))
+                    .child(details)
+            });
+        view.child(bar).child(body)
     }
 
-    fn history_bar(&self, history: &HistoryTab, window: &Window, cx: &mut Context<Self>) -> Div {
+    fn history_bar(
+        &self,
+        id: u64,
+        history: &HistoryTab,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> Div {
         let p = palette(cx);
         let rev = history.filter.rev.clone();
         let shown = rev.unwrap_or_else(|| "All branches".into());
@@ -576,6 +687,16 @@ impl Workbench {
             .on_click(cx.listener(|this, _, window, cx| this.run(Cmd::Repositories, window, cx)))
         });
         let filters = self.filters_bar(history, cx);
+        // Two buttons in one place: the hint of one never shows on the other.
+        let (turn, icon, tip) = if self.commit_panel(cx).aside {
+            ("history.below", "panel-below", "Show the commit below")
+        } else {
+            (
+                "history.aside",
+                "panel-right",
+                "Show the commit on the right",
+            )
+        };
         div()
             .min_h(u(38.))
             .px(u(12.))
@@ -592,7 +713,7 @@ impl Workbench {
                 chooser("history.refs", shown, "Choose a branch", cx)
                     .flex_none()
                     .on_click(cx.listener(|this, event: &ClickEvent, window, cx| {
-                        this.refs_menu(event.position(), window, cx);
+                        this.choose_refs(event.position(), window, cx);
                     })),
             )
             .children(filters)
@@ -608,20 +729,32 @@ impl Workbench {
                     .w(u(240.))
                     .child(field(&history.words, false, window, cx)),
             )
+            .child(
+                icon_button(turn, icon, tip, cx)
+                    .on_click(cx.listener(move |this, _, _, cx| this.turn_details(id, cx))),
+            )
     }
 
-    fn refs_menu(&self, at: gpui_kit::Point<Pixels>, window: &mut Window, cx: &mut Context<Self>) {
+    /// The branches in a menu, or in a list when there are too many for one.
+    fn choose_refs(
+        &mut self,
+        at: gpui_kit::Point<Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self
+            .refs()
+            .is_some_and(|refs| refs.branches.len() > MOST_BRANCHES)
+        {
+            self.offer(Offer::HistoryBranches, window, cx);
+            return;
+        }
         let act = |rev: Option<String>| Box::new(Do(Act::Narrow(Narrow::Branch(rev))));
         let mut menu = NativeMenu::new()
             .menu("All branches", act(None))
             .menu("Current branch", act(Some("HEAD".into())))
             .separator();
-        for branch in self
-            .refs()
-            .into_iter()
-            .flat_map(|refs| &refs.branches)
-            .take(40)
-        {
+        for branch in self.refs().into_iter().flat_map(|refs| &refs.branches) {
             menu = menu.menu(branch.name.clone(), act(Some(branch.name.clone())));
         }
         menu.show(at, window, cx);
@@ -674,6 +807,8 @@ impl Workbench {
             .any(|known| *known == hash);
         let muted = |width: f32| div().w(u(width)).flex_none().text_color(hsla(p.muted));
         let selector = format!("commit.{}", commit.subject);
+        let message = format!("message.{}", commit.subject);
+        let hash_name = format!("hash.{}", commit.subject);
         div()
             .id(SharedString::from(hash.clone()))
             .debug_selector(move || selector)
@@ -707,7 +842,10 @@ impl Workbench {
             })
             .child(
                 div()
-                    .flex_1()
+                    .debug_selector(move || message)
+                    .flex_grow(1.)
+                    .flex_shrink(1.)
+                    .flex_basis(u(SHORT_MESSAGE))
                     .min_w_0()
                     .overflow_hidden()
                     .flex()
@@ -724,6 +862,8 @@ impl Workbench {
             )
             .child(
                 muted(140.)
+                    .flex_shrink(1000.)
+                    .min_w_0()
                     .pl(u(12.))
                     .truncate()
                     .child(commit.author.clone()),
@@ -736,6 +876,7 @@ impl Workbench {
             )
             .child(
                 muted(72.)
+                    .debug_selector(move || hash_name)
                     .text_right()
                     .font_family(mono(cx))
                     .text_size(u(11.))
@@ -899,16 +1040,36 @@ impl Workbench {
             .show(at, window, cx);
     }
 
-    fn details_view(&self, history: &HistoryTab, cx: &mut Context<Self>) -> Stateful<Div> {
+    fn details_view(
+        &self,
+        id: u64,
+        history: &HistoryTab,
+        place: CommitPanel,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
         let p = palette(cx);
         let panel = div()
             .id("details")
             .debug_selector(|| "details".into())
-            .h(px(history.height))
-            .w_full()
+            // A small window takes from the details down to their least size,
+            // and only then from the commits.
+            .flex_shrink(1000.)
             .flex()
-            .flex_none()
-            .bg(hsla(p.panel));
+            .bg(hsla(p.panel))
+            .map(|panel| {
+                if place.aside {
+                    panel
+                        .flex_col()
+                        .h_full()
+                        .w(u(place.width))
+                        .min_w(u(CommitPanel::LEAST_WIDTH))
+                } else {
+                    panel
+                        .w_full()
+                        .h(u(place.height))
+                        .min_h(u(CommitPanel::LEAST_HEIGHT))
+                }
+            });
         let (Some(details), Some(commit)) = (
             &history.details,
             history
@@ -992,30 +1153,45 @@ impl Workbench {
                 });
             };
         let files = self.committed_files(&details.files, None, "", choose, cx);
-        panel
+        let part = relative(place.about());
+        let about = div()
+            .debug_selector(|| "details.about".into())
+            .flex_none()
+            .map(|view| {
+                if place.aside {
+                    view.w_full().h(part)
+                } else {
+                    view.h_full().w(part)
+                }
+            })
             .child(
                 div()
                     .id("details-about")
-                    .flex_1()
-                    .min_w_0()
-                    .h_full()
+                    .size_full()
                     .px(u(14.))
                     .py(u(12.))
                     .child(about)
                     .overflow_y_scrollbar(),
-            )
-            .child(div().w(px(1.)).h_full().flex_none().bg(hsla(p.line)))
+            );
+        let files = div()
+            .debug_selector(|| "details.files".into())
+            .flex_1()
+            .min_w_0()
+            .min_h_0()
             .child(
                 div()
                     .id("details-files")
-                    .flex_1()
-                    .min_w_0()
-                    .h_full()
+                    .size_full()
                     .px(u(6.))
                     .py(u(8.))
                     .children(files)
                     .overflow_y_scrollbar(),
-            )
+            );
+        let edge = self.grip("about-grip", place.aside, Drag::About(id), cx);
+        panel
+            .child(about)
+            .child(edge_line(place.aside, p).child(edge))
+            .child(files)
     }
 
     // The reflog
@@ -1178,6 +1354,16 @@ fn describe(history: &HistoryTab, hash: &str) -> String {
     match history.commit(hash) {
         Some(commit) => format!("{} {}", commit.short(), commit.subject),
         None => short(hash).to_string(),
+    }
+}
+
+/// The thin line between two parts, across or down.
+fn edge_line(across: bool, p: super::theme::Palette) -> Div {
+    let line = div().flex_none().bg(hsla(p.line));
+    if across {
+        line.w_full().h(px(1.))
+    } else {
+        line.h_full().w(px(1.))
     }
 }
 

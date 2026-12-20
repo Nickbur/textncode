@@ -64,7 +64,7 @@ impl Workbench {
                 rev: Some("HEAD".into()),
                 ..Filter::default()
             };
-            let commits = log::read(git, &filter, 0).unwrap_or_default();
+            let commits = log::read_whole(git, &filter).unwrap_or_default();
             let item = |commit: log::Commit| {
                 let note = format!("{}, {}", commit.short(), log::age(commit.time));
                 let act = Act::RebaseFrom(commit.hash);

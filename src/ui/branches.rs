@@ -217,16 +217,19 @@ impl Workbench {
 
     /// A remote branch is switched to by making a local one that follows it.
     fn switch_arguments(&self, name: &str) -> (Vec<String>, String) {
-        let (mut remote, mut tag) = (false, false);
+        let (mut remote, mut tag, mut own) = (false, false, None);
         if let Some(refs) = self.refs() {
             let branches = &refs.branches;
             remote = branches.iter().any(|b| b.remote && b.name == name);
+            own = refs.here_as(name).filter(|_| remote);
             tag = !branches.iter().any(|b| b.name == name)
                 && refs.tags.iter().any(|tag| tag.name == name);
         }
         let local = name.split_once('/').map_or(name, |(_, local)| local);
         let words = |words: &[&str]| words.iter().map(ToString::to_string).collect();
-        if remote {
+        if let Some(own) = own {
+            (words(&["switch", &own.name]), format!("On {}", own.name))
+        } else if remote {
             let args = ["switch", "--create", local, "--track", name];
             (words(&args), format!("On {local}"))
         } else if tag {

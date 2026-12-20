@@ -113,6 +113,12 @@ impl DiffTab {
         }
     }
 
+    /// The text of the new side, as a test reads it.
+    #[cfg(test)]
+    pub fn new_text(&self) -> String {
+        self.new.to_string()
+    }
+
     pub fn title(&self) -> String {
         let name = name_of(Path::new(&self.name));
         match &self.source {
@@ -120,6 +126,7 @@ impl DiffTab {
             Source::Staged => format!("{name} (staged)"),
             Source::Commits { to, .. } => format!("{name} ({})", short(to)),
             Source::Disk { .. } => format!("{name} (disk)"),
+            Source::Files { old, new } => format!("{} - {}", name_of(old), name_of(new)),
         }
     }
 
@@ -133,7 +140,7 @@ impl DiffTab {
         self.name == name && self.source == source
     }
 
-    fn said(&self) -> String {
+    pub(super) fn said(&self) -> String {
         let commit = |hash: &str| {
             if hash == EMPTY_TREE {
                 "nothing".to_string()
@@ -146,6 +153,10 @@ impl DiffTab {
             Source::Staged => "last commit against the index".into(),
             Source::Commits { from, to } => format!("{} against {}", commit(from), commit(to)),
             Source::Disk { .. } => "the disk against this tab".into(),
+            Source::Files { old, new } => {
+                let name = |path: &PathBuf| crate::files::relative(&self.root, path);
+                format!("{} against {}", name(old), name(new))
+            }
         }
     }
 }
@@ -190,6 +201,18 @@ impl Workbench {
         self.show_change(&name, staged, false, window, cx);
     }
 
+    /// Two files of the tree against each other.
+    pub(super) fn compare_files(
+        &mut self,
+        old: PathBuf,
+        new: PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let name = name_of(&new);
+        self.show_diff(&name, None, Source::Files { old, new }, false, window, cx);
+    }
+
     pub(super) fn compare_with_disk(
         &mut self,
         id: u64,
@@ -212,7 +235,12 @@ impl Workbench {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let root = self.root();
+        // Two files of the tree are named from the project, with or without git.
+        let folder = self.project.as_ref().map(|project| project.folder.clone());
+        let root = match (&source, folder) {
+            (Source::Files { .. }, Some(folder)) => folder,
+            _ => self.root(),
+        };
         let known = self.tabs().find_map(|tab| match &tab.content {
             Content::Diff(diff)
                 if diff.root == root && diff.name == name && diff.source == source =>
@@ -280,6 +308,7 @@ impl Workbench {
                 .tab(*tab)
                 .and_then(|tab| tab.path())
                 .map(Path::to_path_buf),
+            Source::Files { new, .. } => Some(new.clone()),
             _ => Some(super::project::under(&root, &name)),
         };
         let git = self
@@ -287,14 +316,22 @@ impl Workbench {
             .map(|repository| repository.git.clone());
         let always = matches!(source, Source::Disk { .. });
         let live = self.live_side(path.as_deref(), always, cx);
+        let old_typed = match &source {
+            Source::Files { old, .. } => self.live_side(Some(old), false, cx),
+            _ => Side::Nothing,
+        };
         let types = config::settings(cx).file_types.clone();
         self.show_slow_work(format!("Comparing {}", name_of(Path::new(&name))), &job, cx);
         let reading = cx.background_spawn({
             let job = job.clone();
             async move {
                 let names = (name.as_str(), old_name.as_str());
-                let sides =
-                    Sides::read(git.as_ref(), &source, names, path.as_deref(), live, &known);
+                let sides = match (&source, path.as_deref()) {
+                    (Source::Files { old, .. }, Some(new)) => {
+                        Sides::of_files(old, new, (old_typed, live), &known)
+                    }
+                    _ => Sides::read(git.as_ref(), &source, names, path.as_deref(), live, &known),
+                };
                 let compared = sides.name();
                 if compared.is_some() && compared == before {
                     return None;
@@ -683,7 +720,9 @@ impl Workbench {
                     )
                     .child(
                         div()
-                            .flex_none()
+                            .min_w_0()
+                            .truncate()
+                            .debug_selector(|| "diff.said".into())
                             .text_color(hsla(p.muted))
                             .child(diff.said()),
                     ),
@@ -737,7 +776,7 @@ impl Workbench {
         let open = text_button("Open file", cx)
             .on_click(cx.listener(move |this, _, window, cx| this.open_at_change(id, window, cx)));
         match diff.source {
-            Source::Disk { .. } => bar,
+            Source::Disk { .. } | Source::Files { .. } => bar,
             _ if diff.is_huge => bar.child(open),
             Source::Working => bar
                 .child(

@@ -43,6 +43,8 @@ icons![
     "new-file",
     "new-folder",
     "open-file",
+    "panel-below",
+    "panel-right",
     "person",
     "play",
     "plus",

@@ -38,6 +38,7 @@ mod open_files;
 mod overlay;
 mod paint;
 mod palette;
+mod pasting;
 mod path_line;
 mod pictures;
 mod preview;
@@ -61,6 +62,7 @@ mod text_tab;
 pub mod theme;
 mod title;
 mod title_bar;
+mod tree_keys;
 pub mod updates;
 mod versions;
 mod watch;
@@ -71,6 +73,7 @@ mod working;
 
 use crate::keeping::Keeper;
 use crate::session::{Session, Store};
+use crate::settings::CommitPanel;
 use crate::window_frame::{Frame, Opening};
 use command::{Do, Run};
 use gpui_kit::component::input::InputState;
@@ -110,8 +113,11 @@ impl Section {
 enum Drag {
     Sidebar,
     Split,
-    /// The line above the details of a commit.
-    Details,
+    /// The edge between the commits and the details of one, by the number of
+    /// the tab.
+    Details(u64),
+    /// The edge between the message of a commit and its files.
+    About(u64),
     /// The edge between the versions of a file and their comparison.
     Versions,
     Minimap,
@@ -133,6 +139,9 @@ pub(crate) struct Workbench {
     pub(crate) section: Section,
     pub(crate) sidebar: bool,
     sidebar_width: f32,
+    /// The sizes of the details of a commit while one of their edges is
+    /// dragged.
+    held_panel: Option<CommitPanel>,
     tree: files_view::TreeView,
     pub(crate) search: search_view::SearchView,
     changes: changes::ChangesView,
@@ -141,8 +150,9 @@ pub(crate) struct Workbench {
     look: theme::Look,
 
     pub(crate) groups: Vec<tabs::Group>,
-    /// Folders of committed files that are closed, by their names.
-    folded_commits: std::collections::HashSet<String>,
+    /// Folders of committed files that were closed, and files that were opened
+    /// to show what hides under them, by their names.
+    turned_commits: std::collections::HashSet<String>,
     pub(crate) group: usize,
     /// The second group stands below the first.
     stacked: bool,
@@ -221,13 +231,14 @@ impl Workbench {
             section: Section::default(),
             sidebar: true,
             sidebar_width,
-            tree: files_view::TreeView::default(),
+            held_panel: None,
+            tree: files_view::TreeView::new(cx),
             search,
             changes,
             scripts,
             look: theme::look(),
             groups: vec![tabs::Group::default()],
-            folded_commits: std::collections::HashSet::new(),
+            turned_commits: std::collections::HashSet::new(),
             group: 0,
             stacked: false,
             ratio: 0.5,

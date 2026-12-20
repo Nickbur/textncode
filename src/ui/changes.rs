@@ -9,7 +9,8 @@ use super::controls::{button, drawing, icon_button, text_button};
 use super::project::Repository;
 use super::theme::{hsla, palette, u};
 use super::{Section, Workbench, config};
-use crate::files::folders::{self, Node};
+use crate::files::folders::{self, Node, Place};
+use crate::files::nesting::Nesting;
 use crate::git::status::{Entry, Status};
 use gpui_kit::component::input::{InputEvent, TextareaState};
 use gpui_kit::component::scroll::ScrollableElement as _;
@@ -163,6 +164,8 @@ pub(super) enum Row {
         list: List,
         name: String,
         depth: usize,
+        /// Whether the files under it show; `None` when there are none.
+        open: Option<bool>,
     },
 }
 
@@ -187,12 +190,22 @@ pub(super) enum Fold {
     Repository(PathBuf),
     List(PathBuf, List),
     Folder(PathBuf, List, String),
+    /// The files under another one, such as its tests.
+    File(PathBuf, List, String),
+}
+
+impl Fold {
+    /// What hides under a file does so from the start, the rest shows.
+    fn starts_folded(&self) -> bool {
+        matches!(self, Fold::File(..))
+    }
 }
 
 pub(crate) struct ChangesView {
     rows: Vec<Row>,
     list: ListState,
-    folded: HashSet<Fold>,
+    /// What is not as it was at the start.
+    turned: HashSet<Fold>,
     repositories: UniformListScrollHandle,
     /// The repository chosen last, where a choice with Shift begins.
     anchor: usize,
@@ -203,7 +216,7 @@ impl ChangesView {
         ChangesView {
             rows: Vec::new(),
             list: ListState::new(0, ListAlignment::Top, px(400.)),
-            folded: HashSet::new(),
+            turned: HashSet::new(),
             repositories: UniformListScrollHandle::new(),
             anchor: 0,
         }
@@ -219,12 +232,12 @@ impl ChangesView {
     }
 
     pub fn is_folded(&self, fold: &Fold) -> bool {
-        self.folded.contains(fold)
+        self.turned.contains(fold) != fold.starts_folded()
     }
 
     fn toggle(&mut self, fold: Fold) {
-        if !self.folded.remove(&fold) {
-            self.folded.insert(fold);
+        if !self.turned.remove(&fold) {
+            self.turned.insert(fold);
         }
     }
 }
@@ -252,7 +265,9 @@ impl Workbench {
         let Some(project) = &self.project else {
             return Vec::new();
         };
-        let as_tree = config::settings(cx).changes_tree;
+        let settings = config::settings(cx);
+        let as_tree = settings.changes_tree;
+        let nesting = super::project::nesting(settings);
         let several = project.repositories.len() > 1;
         let mut rows = Vec::new();
         for (index, repository) in project.repositories.iter().enumerate() {
@@ -284,7 +299,8 @@ impl Workbench {
                 rows.extend([Row::Message(index), Row::Button(index)]);
             }
             for list in List::ALL {
-                self.add_list(index, root, list, list.of(status), as_tree, &mut rows);
+                let entries = list.of(status);
+                self.add_list(index, root, list, entries, (as_tree, &nesting), &mut rows);
             }
         }
         rows
@@ -296,7 +312,7 @@ impl Workbench {
         root: &Path,
         list: List,
         entries: &[Entry],
-        as_tree: bool,
+        (as_tree, nesting): (bool, &Nesting),
         rows: &mut Vec<Row>,
     ) {
         if entries.is_empty() {
@@ -309,24 +325,37 @@ impl Workbench {
         {
             return;
         }
-        let file = |entry: &Entry, depth: usize| Row::File {
-            repository: index,
-            list,
-            name: entry.name.clone(),
-            depth,
-        };
-        if !as_tree {
-            rows.extend(entries.iter().map(|entry| file(entry, 0)));
-            return;
-        }
         let names: Vec<&str> = entries.iter().map(|entry| entry.name.as_str()).collect();
-        let is_open = |path: &str| {
-            let fold = Fold::Folder(root.to_path_buf(), list, path.to_string());
-            !self.changes.is_folded(&fold)
+        let is_open = |place: Place| {
+            let root = root.to_path_buf();
+            !self.changes.is_folded(&match place {
+                Place::Folder(path) => Fold::Folder(root, list, path.to_string()),
+                Place::File(name) => Fold::File(root, list, name.to_string()),
+            })
         };
-        let nodes = folders::tree(&names, is_open).into_iter();
-        rows.extend(nodes.map(|node| match node {
-            Node::File { index, depth } => file(&entries[index], depth),
+        // Each conflict waits for an answer, so none is out of sight.
+        let nesting = if list == List::Conflicts {
+            &Nesting::default()
+        } else {
+            nesting
+        };
+        let nodes = if as_tree {
+            folders::tree(&names, nesting, is_open)
+        } else {
+            folders::list(&names, nesting, is_open)
+        };
+        rows.extend(nodes.into_iter().map(|node| match node {
+            Node::File {
+                index: at,
+                depth,
+                open,
+            } => Row::File {
+                repository: index,
+                list,
+                name: entries[at].name.clone(),
+                depth,
+                open,
+            },
             Node::Folder {
                 path,
                 label,
@@ -542,7 +571,8 @@ impl Workbench {
             }),
         )
         .track_scroll(&self.changes.repositories)
-        .h(u(ROW * count.min(SHOWN) as f32));
+        // Half a row more says that the list goes on.
+        .h(u(ROW * (count as f32).min(SHOWN as f32 + 0.5)));
         column.child(
             div()
                 .id("repositories-area")
@@ -692,6 +722,10 @@ mod tests {
         view.toggle(Fold::Repositories);
         assert!(view.is_folded(&Fold::Repositories));
         view.toggle(Fold::Repositories);
-        assert!(view.folded.is_empty());
+        assert!(view.turned.is_empty());
+        let tests = Fold::File("project".into(), List::Changed, "app.ts".into());
+        assert!(view.is_folded(&tests));
+        view.toggle(tests.clone());
+        assert!(!view.is_folded(&tests));
     }
 }

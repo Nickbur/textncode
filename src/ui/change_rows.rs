@@ -35,6 +35,13 @@ struct Folder<'a> {
     open: bool,
 }
 
+/// Where the row of a file stands, and whether what is under it shows.
+#[derive(Clone, Copy)]
+struct Stand {
+    depth: usize,
+    open: Option<bool>,
+}
+
 /// The commits to pull and to push, each with its arrow: "2 down / 1 up".
 pub(super) fn distance(behind: usize, ahead: usize, ink: Hsla) -> Option<Div> {
     let way = |count: usize, icon: &'static str| {
@@ -91,6 +98,20 @@ pub(super) fn arrow(open: bool) -> &'static str {
         "chevron-down"
     } else {
         "chevron-right"
+    }
+}
+
+/// The place in front of a file or a folder, with an arrow when something
+/// hangs under it.
+pub(super) fn arrow_place(open: Option<bool>, selector: String, cx: &App) -> Stateful<Div> {
+    let place = div().id("arrow").size(u(14.)).flex_none();
+    match open {
+        Some(open) => place.debug_selector(move || selector).child(drawing(
+            arrow(open),
+            14.,
+            hsla(palette(cx).muted),
+        )),
+        None => place,
     }
 }
 
@@ -151,11 +172,13 @@ impl Workbench {
                 list,
                 name,
                 depth,
+                open,
             } => {
+                let stand = Stand { depth, open };
                 let entry = list.of(&status).iter().find(|entry| entry.name == name);
                 match entry {
                     Some(entry) => self
-                        .file_row(at, repository, list, entry, depth, cx)
+                        .file_row(at, repository, list, entry, stand, cx)
                         .into_any_element(),
                     None => div().h(u(ROW)).into_any_element(),
                 }
@@ -660,7 +683,7 @@ impl Workbench {
         repository: &Repository,
         list: List,
         entry: &Entry,
-        depth: usize,
+        stand: Stand,
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
         let p = palette(cx);
@@ -694,18 +717,22 @@ impl Workbench {
             .group_hover(group.clone(), |style| style.opacity(1.))
             .when(entry.change != Change::Deleted, |row| row.child(open))
             .child(self.row_buttons(index, list, &name, vec![name.clone()], cx));
-        let left = if as_tree {
-            48. + INDENT * depth as f32
-        } else {
-            36.
-        };
+        let left = if as_tree { 29. } else { 17. };
+        let fold = Fold::File(root.clone(), list, name.clone());
+        let arrow = arrow_place(stand.open, format!("arrow.{key}"), cx);
+        let arrow = arrow.when(stand.open.is_some(), |arrow| {
+            arrow.on_click(cx.listener(move |this, _, _, cx| {
+                cx.stop_propagation();
+                this.fold(fold.clone(), cx);
+            }))
+        });
         div()
             .id(group.clone())
             .debug_selector(move || key)
             .group(group)
             .h(u(ROW))
             .w_full()
-            .pl(u(left))
+            .pl(u(left + INDENT * stand.depth as f32))
             .pr(u(10.))
             .flex()
             .items_center()
@@ -734,6 +761,7 @@ impl Workbench {
                     this.change_menu(list, &name, event.position, window, cx);
                 }),
             )
+            .child(arrow)
             .child(file_icon(file, cx))
             .child(
                 div()
@@ -779,7 +807,7 @@ impl Workbench {
         let is_there = folder.is_dir();
         if is_there {
             menu = menu
-                .menu(SEARCH_HERE, act(Act::SearchIn(folder.clone())))
+                .menu(SEARCH_HERE, act(Act::SearchIn(vec![folder.clone()])))
                 .menu(TERMINAL_HERE, act(Act::Terminal(folder.clone())));
         }
         menu = menu.menu(

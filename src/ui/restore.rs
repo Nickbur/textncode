@@ -93,9 +93,7 @@ impl Workbench {
         if let Some(folder) = session.folder.filter(|folder| folder.is_dir()) {
             self.open_folder(folder, window, cx);
             if let Some(project) = &mut self.project {
-                for folder in session.open_folders {
-                    project.tree.reveal(&folder.join("."));
-                }
+                project.tree.reopen(session.open_folders);
                 project.chosen = session.repositories.into_iter().collect();
             }
         }

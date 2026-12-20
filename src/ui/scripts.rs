@@ -371,7 +371,7 @@ fn package_menu(path: &Path) -> NativeMenu {
     let act = |act: Act| Box::new(Do(act));
     NativeMenu::new()
         .menu("Open package.json", act(Act::Open(path.to_path_buf())))
-        .menu(SEARCH_HERE, act(Act::SearchIn(folder.clone())))
+        .menu(SEARCH_HERE, act(Act::SearchIn(vec![folder.clone()])))
         .menu(TERMINAL_HERE, act(Act::Terminal(folder)))
         .separator()
         .menu("Show in the tree", act(Act::ShowInTree(path.to_path_buf())))

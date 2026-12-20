@@ -10,12 +10,13 @@ use super::{Workbench, config};
 use crate::files::disk::{self, SaveError};
 use crate::files::removal::{self, Kept};
 use crate::files::tree::{NameError, check_name};
-use crate::files::{logged, name_of};
+use crate::files::{counted_paths, listed, logged, name_of, named};
 use crate::git::job::Job;
 use crate::text::encoding::{Charset, Format, LineEnding};
 use crate::text::{language, lines};
 use gpui_kit::*;
 use std::cell::RefCell;
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -522,70 +523,112 @@ impl Workbench {
             );
             return;
         }
-        let moved: Vec<(u64, PathBuf)> = self
+        self.after_renaming(&[(old.to_path_buf(), new.to_path_buf())], cx);
+    }
+
+    /// Nothing is ever written over: what has its name taken in the folder
+    /// stays where it is, and the rest goes. What lies on another drive is
+    /// copied there and then deleted, beside the window. The new places of
+    /// what went at once come back.
+    pub(super) fn move_all(
+        &mut self,
+        paths: Vec<PathBuf>,
+        folder: &Path,
+        cx: &mut Context<Self>,
+    ) -> Vec<PathBuf> {
+        let (mut moved, mut taken, mut refused) = (Vec::new(), Vec::new(), Vec::new());
+        let mut far = Vec::new();
+        for path in paths {
+            let to = folder.join(name_of(&path));
+            if std::fs::symlink_metadata(&to).is_ok() {
+                taken.push(path);
+                continue;
+            }
+            match std::fs::rename(&path, &to) {
+                Ok(()) => moved.push((path, to)),
+                Err(e) if e.kind() == std::io::ErrorKind::CrossesDevices => far.push(path),
+                Err(e) => refused.push((path, disk::reason(&e))),
+            }
+        }
+        self.carry(far, Some(folder.to_path_buf()), true, cx);
+        if !taken.is_empty() {
+            let verb = if taken.len() == 1 { "is" } else { "are" };
+            self.notify(format!("{} {verb} already there", listed(&taken)), None, cx);
+        }
+        self.tell_refused("move", refused, cx);
+        if !moved.is_empty() {
+            self.after_renaming(&moved, cx);
+        }
+        moved.into_iter().map(|(_, to)| to).collect()
+    }
+
+    /// The tabs and the tree follow files that have another place or name.
+    pub(super) fn after_renaming(&mut self, moved: &[(PathBuf, PathBuf)], cx: &mut Context<Self>) {
+        self.remember_done(super::tree_keys::Done::Moved(moved.to_vec()));
+        let renamed: Vec<(u64, PathBuf)> = self
             .tabs()
             .filter_map(|tab| {
-                let inside = tab.path()?.strip_prefix(old).ok()?;
+                let path = tab.path()?;
+                let (old, new) = moved.iter().find(|(old, _)| path.starts_with(old))?;
+                let inside = path.strip_prefix(old).ok()?;
                 let path = if inside.as_os_str().is_empty() {
-                    new.to_path_buf()
+                    new.clone()
                 } else {
                     new.join(inside)
                 };
                 Some((tab.id, path))
             })
             .collect();
-        for (id, path) in moved {
+        for (id, path) in renamed {
             self.name_tab(id, path, cx);
+        }
+        for (old, new) in moved {
+            self.tree.choice.moved(old, new);
         }
         if let Some(project) = &mut self.project {
             project.tree.refresh();
-            project.tree.reveal(new);
+            for (_, new) in moved {
+                project.tree.reveal(new);
+            }
         }
         self.read_bases(cx);
         self.look(cx);
         cx.notify();
     }
 
-    /// Nothing is ever written over: a name that is taken stops it.
-    pub(super) fn move_path(&mut self, path: &Path, to: &Path, cx: &mut Context<Self>) {
-        if to.exists() {
-            let name = name_of(to);
-            self.notify(format!("{name} is already there"), None, cx);
-            return;
-        }
-        self.rename_to(path, to, cx);
-    }
-
     /// To the bin. What it doesn't take can be deleted for good, after a
     /// question.
-    pub(super) fn delete(&mut self, path: PathBuf, cx: &mut Context<Self>) {
-        let trying = removing(path.clone(), removal::to_bin, |why| *why == Kept::InUse, cx);
-        self.after_removing(path, trying, Self::not_in_the_bin, cx);
+    pub(super) fn delete(&mut self, paths: Vec<PathBuf>, cx: &mut Context<Self>) {
+        let label = format!("Deleting {}", named(&paths));
+        let trying = removing(paths, removal::to_bin, |why| *why == Kept::InUse, cx);
+        self.after_removing(label, trying, Self::not_in_the_bin, cx);
     }
 
-    pub(super) fn delete_for_good(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+    pub(super) fn delete_for_good(&mut self, paths: Vec<PathBuf>, cx: &mut Context<Self>) {
+        let label = format!("Deleting {}", named(&paths));
         let delete = |path: &Path| removal::for_good(path).map_err(|e| disk::reason(&e));
-        let trying = removing(path.clone(), delete, |_| true, cx);
-        self.after_removing(path, trying, Self::not_deleted, cx);
+        let trying = removing(paths, delete, |_| true, cx);
+        let failed = |this: &mut Self, refused, cx: &mut Context<Self>| {
+            this.tell_refused("delete", refused, cx)
+        };
+        self.after_removing(label, trying, failed, cx);
     }
 
-    /// Show the work if it takes a while, and then the tree without the file.
+    /// Show the work if it takes a while, and then the tree without the files.
     fn after_removing<E: 'static>(
         &mut self,
-        path: PathBuf,
-        trying: Task<Result<(), E>>,
-        failed: impl FnOnce(&mut Self, PathBuf, E, &mut Context<Self>) + 'static,
+        label: String,
+        trying: Task<Vec<(PathBuf, E)>>,
+        failed: impl FnOnce(&mut Self, Vec<(PathBuf, E)>, &mut Context<Self>) + 'static,
         cx: &mut Context<Self>,
     ) {
         let job = Arc::new(Job::default());
-        self.show_slow_work(format!("Deleting {}", name_of(&path)), &job, cx);
+        self.show_slow_work(label, &job, cx);
         cx.spawn(async move |this, cx| {
-            let gone = trying.await;
+            let refused = trying.await;
             let _ = this.update(cx, |this, cx| {
                 this.done_working(&job, cx);
-                if let Err(why) = gone {
-                    failed(this, path, why, cx);
-                }
+                failed(this, refused, cx);
                 // A folder that couldn't go whole may have lost some files.
                 if let Some(project) = &mut this.project {
                     project.tree.refresh();
@@ -598,20 +641,36 @@ impl Workbench {
         .detach();
     }
 
-    pub(super) fn not_in_the_bin(&mut self, path: PathBuf, why: Kept, cx: &mut Context<Self>) {
-        if why == Kept::Forbidden {
-            return self.not_deleted(path, "you have no rights to it".into(), cx);
+    pub(super) fn not_in_the_bin(&mut self, kept: Vec<(PathBuf, Kept)>, cx: &mut Context<Self>) {
+        let (forbidden, kept): (Vec<_>, Vec<_>) = kept
+            .into_iter()
+            .partition(|(_, why)| *why == Kept::Forbidden);
+        let whose = if forbidden.len() == 1 { "it" } else { "them" };
+        let forbidden = forbidden
+            .into_iter()
+            .map(|(path, _)| (path, format!("you have no rights to {whose}")));
+        self.tell_refused("delete", forbidden.collect(), cx);
+        if !kept.is_empty() {
+            let question = question_for_good(kept);
+            self.show_dialog(Dialog::Ask(Box::new(question)), cx);
         }
-        let question = question_for_good(path, why);
-        self.show_dialog(Dialog::Ask(Box::new(question)), cx);
     }
 
-    fn not_deleted(&mut self, path: PathBuf, why: String, cx: &mut Context<Self>) {
-        self.notify(
-            format!("Couldn't delete {}: {why}", name_of(&path)),
-            None,
-            cx,
-        );
+    /// One message for all files the system refused for the same reason.
+    pub(super) fn tell_refused(
+        &mut self,
+        what: &str,
+        refused: Vec<(PathBuf, String)>,
+        cx: &mut Context<Self>,
+    ) {
+        let mut reasons: BTreeMap<String, Vec<PathBuf>> = BTreeMap::new();
+        for (path, why) in refused {
+            reasons.entry(why).or_default().push(path);
+        }
+        for (why, paths) in reasons {
+            let names = listed(&paths);
+            self.notify(format!("Couldn't {what} {names}: {why}"), None, cx);
+        }
     }
 }
 
@@ -620,39 +679,86 @@ const TRIES: usize = 4;
 const AGAIN: Duration = Duration::from_millis(300);
 
 /// Delete beside the window, some times over while `passes` says that the
-/// reason may be gone in a moment.
+/// reason may be gone in a moment. What stays comes back with its reason.
 fn removing<E: Send + 'static>(
-    path: PathBuf,
+    paths: Vec<PathBuf>,
     delete: impl Fn(&Path) -> Result<(), E> + Copy + Send + 'static,
     passes: impl Fn(&E) -> bool + 'static,
     cx: &App,
-) -> Task<Result<(), E>> {
+) -> Task<Vec<(PathBuf, E)>> {
     cx.spawn(async move |cx| {
+        let (mut left, mut stays) = (paths, Vec::new());
         for _ in 1..TRIES {
-            match cx.background_spawn(alone(path.clone(), delete)).await {
-                Err(why) if passes(&why) => {}
-                done => return done,
+            let refused = cx.background_spawn(alone(left, delete)).await;
+            let (again, kept): (Vec<_>, Vec<_>) =
+                refused.into_iter().partition(|(_, why)| passes(why));
+            stays.extend(kept);
+            if again.is_empty() {
+                return stays;
             }
+            left = again.into_iter().map(|(path, _)| path).collect();
             cx.background_executor().timer(AGAIN).await;
         }
-        cx.background_spawn(alone(path, delete)).await
+        stays.extend(cx.background_spawn(alone(left, delete)).await);
+        stays
     })
 }
 
 /// On a thread that ends with it: the Recycle Bin is asked through COM, which
 /// settles on the thread it is first used on.
 async fn alone<E: Send + 'static>(
-    path: PathBuf,
+    paths: Vec<PathBuf>,
     delete: impl Fn(&Path) -> Result<(), E> + Send + 'static,
-) -> Result<(), E> {
-    std::thread::spawn(move || delete(&path))
+) -> Vec<(PathBuf, E)> {
+    let each = move |path: PathBuf| delete(&path).err().map(|why| (path, why));
+    std::thread::spawn(move || paths.into_iter().filter_map(each).collect())
         .join()
         .expect("deleting doesn't panic")
 }
 
-fn question_for_good(path: PathBuf, why: Kept) -> Question {
-    let (name, bin) = (name_of(&path), super::act::trash_name());
-    let in_use = why == Kept::InUse;
+fn question_for_good(kept: Vec<(PathBuf, Kept)>) -> Question {
+    let in_use = kept.iter().any(|(_, why)| *why == Kept::InUse);
+    let (text, items) = match kept.as_slice() {
+        [(path, why)] => why_not_in_the_bin(&name_of(path), why),
+        several => why_several_stay(several),
+    };
+    let paths: Vec<PathBuf> = kept.into_iter().map(|(path, _)| path).collect();
+    Question {
+        title: "Delete for good".into(),
+        text: format!("{text} What is deleted for good doesn't come back."),
+        items,
+        accept: "Delete for good",
+        typed: None,
+        danger: true,
+        tick: None,
+        other: in_use.then(|| ("Try again", Act::Delete(paths.clone()))),
+        then: Act::DeleteForGood(paths),
+    }
+}
+
+/// The reasons stand in a list, each beside its file.
+fn why_several_stay(kept: &[(PathBuf, Kept)]) -> (String, Vec<String>) {
+    let bin = super::act::trash_name();
+    let reason = |why: &Kept| match why {
+        Kept::InUse => "another program has something in it open".to_string(),
+        Kept::TooLarge => "too large".into(),
+        Kept::NoBin => format!("no {bin} on this drive, or it is turned off"),
+        Kept::Forbidden => "no rights".into(),
+        Kept::Other(said) => said.clone(),
+    };
+    let items = kept
+        .iter()
+        .map(|(path, why)| format!("{}: {}", name_of(path), reason(why)))
+        .collect();
+    let paths: Vec<PathBuf> = kept.iter().map(|(path, _)| path.clone()).collect();
+    (
+        format!("{} can't go to the {bin}.", counted_paths(&paths)),
+        items,
+    )
+}
+
+fn why_not_in_the_bin(name: &str, why: &Kept) -> (String, Vec<String>) {
+    let bin = super::act::trash_name();
     let text = match why {
         Kept::InUse => format!(
             "{name} can't go to the {bin}: another program has something in it open, an editor that watches it or a terminal. Close it there and try again, or delete {name} for good."
@@ -664,20 +770,10 @@ fn question_for_good(path: PathBuf, why: Kept) -> Question {
         Kept::Forbidden | Kept::Other(_) => format!("{name} can't go to the {bin}."),
     };
     let items = match why {
-        Kept::Other(said) => vec![said],
+        Kept::Other(said) => vec![said.clone()],
         _ => Vec::new(),
     };
-    Question {
-        title: "Delete for good".into(),
-        text: format!("{text} What is deleted for good doesn't come back."),
-        items,
-        accept: "Delete for good",
-        typed: None,
-        danger: true,
-        tick: None,
-        other: in_use.then(|| ("Try again", Act::Delete(path.clone()))),
-        then: Act::DeleteForGood(path),
-    }
+    (text, items)
 }
 
 /// What is wrong with a name typed in a dialog, in words.

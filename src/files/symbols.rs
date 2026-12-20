@@ -64,6 +64,9 @@ struct Read {
 #[derive(Debug, Default)]
 pub struct Index {
     files: HashMap<String, Read>,
+    /// The files in their order, each with the place of its first symbol among
+    /// all of them.
+    order: Vec<(String, usize)>,
 }
 
 impl Index {
@@ -82,9 +85,19 @@ impl Index {
                 .map(|work| work.join().unwrap_or_default())
                 .collect::<Vec<_>>()
         });
-        Index {
-            files: parts.into_iter().flatten().collect(),
-        }
+        let files: HashMap<String, Read> = parts.into_iter().flatten().collect();
+        let mut names: Vec<&String> = files.keys().collect();
+        names.sort_unstable();
+        let mut count = 0;
+        let order = names
+            .into_iter()
+            .map(|name| {
+                let start = count;
+                count += files[name].symbols.len();
+                (name.clone(), start)
+            })
+            .collect();
+        Index { files, order }
     }
 
     fn read(&self, folder: &Path, names: &[String]) -> Vec<(String, Read)> {
@@ -129,17 +142,22 @@ impl Index {
 
     /// Every symbol with the name of its file, in the order of the files.
     pub fn all(&self) -> Vec<(&str, &Symbol)> {
-        let mut files: Vec<_> = self.files.iter().collect();
-        files.sort_unstable_by_key(|(name, _)| name.as_str());
-        files
-            .into_iter()
-            .flat_map(|(name, read)| {
-                read.symbols
-                    .iter()
-                    .map(move |symbol| (name.as_str(), symbol))
+        self.order
+            .iter()
+            .flat_map(|(name, _)| {
+                let symbols = self.files[name].symbols.iter();
+                symbols.map(move |symbol| (name.as_str(), symbol))
             })
             .take(MOST)
             .collect()
+    }
+
+    /// The one at a place of `all`.
+    pub fn at(&self, place: usize) -> Option<(&str, &Symbol)> {
+        let after = self.order.partition_point(|(_, start)| *start <= place);
+        let (name, start) = &self.order[after.checked_sub(1)?];
+        let symbol = self.files[name].symbols.get(place - start)?;
+        Some((name.as_str(), symbol))
     }
 }
 
@@ -210,6 +228,13 @@ mod tests {
             told(&second)[2..],
             ["class Window web/app.ts:0", "class App web/app.ts:1"]
         );
-        assert!(second.refreshed(&folder.0, &[]).all().is_empty());
+        // README.md and the data define nothing and take no place.
+        let all = second.all();
+        for (place, expected) in all.iter().enumerate() {
+            assert_eq!(second.at(place).as_ref(), Some(expected));
+        }
+        assert_eq!(second.at(all.len()), None);
+        let nothing = second.refreshed(&folder.0, &[]);
+        assert!(nothing.all().is_empty() && nothing.at(0).is_none());
     }
 }

@@ -274,6 +274,7 @@ const SETTINGS: &[Setting] = &[
     row(Page::Files, "Language by name", "A pattern and the name of a language", Control::Text(|s| &mut s.file_types)),
     row(Page::Files, "Nest related files", "package-lock.json under package.json", Control::Switch(|s| &mut s.nest)),
     row(Page::Files, "What is nested", "$1 is what the star stands for", Control::Text(|s| &mut s.nesting)),
+    row(Page::Files, "Nest tests", "app.test.ts under app.ts, in any language", Control::Switch(|s| &mut s.nest_tests)),
     row(Page::Files, "Sort the tree by", "Folders always stand first", Control::Choice(Choice::Order)),
     row(Page::Files, "List of open files", "Below the tree, folded at first", Control::Switch(|s| &mut s.open_files)),
     row(Page::Files, "Show ignored files", "Faded, when git leaves them out", Control::Switch(|s| &mut s.show_ignored)),

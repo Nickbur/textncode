@@ -5,6 +5,7 @@ use super::Workbench;
 use super::act::Act;
 use super::command::{Cmd, Do, Run};
 use super::controls::{drawing, file_icon};
+use super::palette::{Choice, Item, Offer};
 use super::text_tab::{Symbols, TextTab};
 use super::theme::{hsla, palette, u};
 use crate::files::{name_of, tree};
@@ -17,8 +18,8 @@ use gpui_kit::*;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
-/// A menu longer than this can't be read.
-const MOST: usize = 60;
+/// More files than this stand in a list to choose from and not in a menu.
+const MOST: usize = 25;
 /// Symbols around the caret that are shown.
 const DEEPEST: usize = 3;
 
@@ -58,9 +59,9 @@ impl Workbench {
             line = line.child(
                 piece(format!("path.{name}"), name, cx)
                     .children(icon)
-                    .on_click(move |event, window, cx| {
-                        neighbours(&part).show(event.position(), window, cx);
-                    }),
+                    .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
+                        this.choose_neighbour(&part, event.position(), window, cx);
+                    })),
             );
         }
         for symbol in symbols {
@@ -75,6 +76,45 @@ impl Workbench {
                 );
         }
         line
+    }
+
+    /// What stands beside a file or a folder: in a menu, or in a list when
+    /// there is too much for one.
+    fn choose_neighbour(
+        &mut self,
+        path: &Path,
+        at: Point<Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let folder = path.parent().unwrap_or(path);
+        let entries = tree::entries(folder, false, TreeOrder::Name);
+        let act = |entry: &tree::Entry| {
+            if entry.folder {
+                Act::ShowInTree(entry.path.clone())
+            } else {
+                Act::Open(entry.path.clone())
+            }
+        };
+        if entries.len() > MOST {
+            let chosen = entries.iter().position(|entry| entry.path == path);
+            let items = entries.iter().map(|entry| {
+                let item = Item::new(name_of(&entry.path), Choice::Do(act(entry)));
+                if entry.folder {
+                    item.icon("folder")
+                } else {
+                    item.of_file()
+                }
+            });
+            let items = items.collect();
+            self.offer_items(Offer::Neighbours, items, chosen.unwrap_or(0), window, cx);
+            return;
+        }
+        let menu = entries.iter().fold(NativeMenu::new(), |menu, entry| {
+            let name = name_of(&entry.path);
+            menu.menu_with_check(name, entry.path == path, Box::new(Do(act(entry))))
+        });
+        menu.show(at, window, cx);
     }
 }
 
@@ -105,23 +145,6 @@ fn steps(root: Option<&Path>, path: &Path) -> Vec<PathBuf> {
         .collect();
     steps.reverse();
     steps
-}
-
-/// What stands beside a file or a folder.
-fn neighbours(path: &Path) -> NativeMenu {
-    let folder = path.parent().unwrap_or(path);
-    tree::entries(folder, false, TreeOrder::Name)
-        .into_iter()
-        .take(MOST)
-        .fold(NativeMenu::new(), |menu, entry| {
-            let act = if entry.folder {
-                Act::ShowInTree(entry.path.clone())
-            } else {
-                Act::Open(entry.path.clone())
-            };
-            let name = name_of(&entry.path);
-            menu.menu_with_check(name, entry.path == path, Box::new(Do(act)))
-        })
 }
 
 /// The symbols a line is in, the outer ones first. How deep a symbol goes is

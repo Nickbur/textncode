@@ -2,7 +2,7 @@
 //! letters of the query in order, the better the closer together.
 
 /// How well a candidate fits and which of its bytes were matched.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Fit {
     pub score: i32,
     pub at: Vec<usize>,
@@ -94,12 +94,8 @@ fn run(letters: &[char], candidate: &str) -> Option<Fit> {
         .max_by_key(|fit| fit.score)
 }
 
-/// The best `cap` candidates, the best first; equal ones keep their order.
-pub fn rank<'a>(
-    query: &str,
-    candidates: impl Iterator<Item = &'a str>,
-    cap: usize,
-) -> Vec<(usize, Fit)> {
+/// The candidates that fit, the best first; equal ones keep their order.
+pub fn rank<'a>(query: &str, candidates: impl Iterator<Item = &'a str>) -> Vec<(usize, Fit)> {
     /// Fewer than these are done before a thread has started.
     const SHARE: usize = 8_000;
     let letters = letters_of(query);
@@ -128,7 +124,6 @@ pub fn rank<'a>(
         })
     };
     fits.sort_by_key(|(_, fit)| std::cmp::Reverse(fit.score));
-    fits.truncate(cap);
     fits
 }
 
@@ -137,7 +132,7 @@ mod tests {
     use super::*;
 
     fn best<'a>(query: &str, paths: &[&'a str]) -> Option<&'a str> {
-        rank(query, paths.iter().copied(), 10)
+        rank(query, paths.iter().copied())
             .first()
             .map(|(index, _)| paths[*index])
     }
@@ -175,21 +170,22 @@ mod tests {
 
     #[test]
     fn an_empty_query_keeps_everything_in_order() {
-        let order: Vec<usize> = rank("  ", ["b", "a", "c"].into_iter(), 2)
+        let order: Vec<usize> = rank("  ", ["b", "a", "c"].into_iter())
             .into_iter()
             .map(|(index, _)| index)
             .collect();
-        assert_eq!(order, [0, 1]);
+        assert_eq!(order, [0, 1, 2]);
     }
 
     #[test]
     fn a_long_list_is_ranked_as_a_short_one() {
         let names: Vec<String> = (0..30_000).map(|number| format!("berth{number}")).collect();
-        let found = rank("berth29999", names.iter().map(String::as_str), 5);
+        let found = rank("berth29999", names.iter().map(String::as_str));
         assert_eq!(found.len(), 1);
         assert_eq!(found[0].0, 29_999);
-        let all = rank("b", names.iter().map(String::as_str), 3);
-        let order: Vec<usize> = all.iter().map(|(index, _)| *index).collect();
+        let all = rank("b", names.iter().map(String::as_str));
+        assert_eq!(all.len(), names.len(), "nothing is left out");
+        let order: Vec<usize> = all.iter().take(3).map(|(index, _)| *index).collect();
         assert_eq!(order, [0, 1, 2], "equal ones keep their order");
     }
 }

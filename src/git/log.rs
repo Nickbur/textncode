@@ -9,6 +9,9 @@ use jiff::{Timestamp, ToSpan as _};
 /// How many commits are read at once.
 pub const PAGE: usize = 500;
 
+/// What is read at once takes seconds and memory, so it ends somewhere.
+const MOST: usize = 100_000;
+
 const FIELDS: &str = "--format=%H%x00%P%x00%an%x00%ae%x00%at%x00%D%x00%s";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -224,8 +227,17 @@ pub fn authors(git: &Git) -> Result<Vec<Author>> {
 
 /// Page number `page` of the history, the first one is 0.
 pub fn read(git: &Git, filter: &Filter, page: usize) -> Result<Vec<Commit>> {
-    let skip = format!("--skip={}", page * PAGE);
-    let count = format!("--max-count={PAGE}");
+    read_part(git, filter, page * PAGE, PAGE)
+}
+
+/// The history at once, for a list to choose from.
+pub fn read_whole(git: &Git, filter: &Filter) -> Result<Vec<Commit>> {
+    read_part(git, filter, 0, MOST)
+}
+
+fn read_part(git: &Git, filter: &Filter, skip: usize, count: usize) -> Result<Vec<Commit>> {
+    let skip = format!("--skip={skip}");
+    let count = format!("--max-count={count}");
     let text = filter.text.trim();
     let (grep, by_name) = (format!("--grep={text}"), format!("--author={text}"));
     let zone = TimeZone::system();

@@ -60,6 +60,9 @@ impl Workbench {
             | Cmd::GoToProjectSymbol
             | Cmd::CopyRelativePath
             | Cmd::RevealInTree => self.project.is_some(),
+            Cmd::DeleteFiles | Cmd::DeleteFilesForGood | Cmd::RenameInTree => {
+                !self.tree_targets().is_empty()
+            }
             Cmd::ReopenTab => !self.closed.is_empty(),
             Cmd::Blame | Cmd::LineHistory => text && repository,
             Cmd::DiffFile | Cmd::FileHistory | Cmd::NextChange | Cmd::PreviousChange => {
@@ -96,6 +99,18 @@ impl Workbench {
     }
 
     pub(crate) fn run(&mut self, cmd: Cmd, window: &mut Window, cx: &mut Context<Self>) {
+        // The same keys are about files while the tree has them.
+        let shared = matches!(
+            cmd,
+            Cmd::Cut | Cmd::Copy | Cmd::Paste | Cmd::Undo | Cmd::SelectAll
+        );
+        let own = matches!(
+            cmd,
+            Cmd::Tree(_) | Cmd::DeleteFiles | Cmd::DeleteFilesForGood | Cmd::RenameInTree
+        );
+        if own || shared && self.tree_has_keys(window) {
+            return self.tree_command(cmd, window, cx);
+        }
         match cmd {
             Cmd::Cancel => return self.cancel(window, cx),
             Cmd::Up | Cmd::Down if self.palette.is_none() => {
@@ -103,6 +118,8 @@ impl Workbench {
             }
             Cmd::Up => return self.move_in_palette(false, window, cx),
             Cmd::Down => return self.move_in_palette(true, window, cx),
+            Cmd::NextKind => return self.turn_kind(true, window, cx),
+            Cmd::PreviousKind => return self.turn_kind(false, window, cx),
             Cmd::Accept => return self.accept_in_palette(window, cx),
             _ => {}
         }
@@ -326,6 +343,10 @@ impl Workbench {
             self.close_palette(window, cx);
         } else if self.find.open {
             self.close_find(window, cx);
+        } else if self.shows_choice() {
+            self.tree.choice.end();
+            cx.notify();
+        } else if self.forget_cut(window, cx) {
         } else if self
             .text()
             .is_some_and(|text| text.editor.read(cx).focus_handle(cx).is_focused(window))

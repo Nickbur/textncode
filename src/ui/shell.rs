@@ -267,7 +267,8 @@ impl Workbench {
                 };
                 self.ratio = along.clamp(0.2, 0.8);
             }
-            Drag::Details => self.drag_details(at, cx),
+            Drag::Details(id) => self.drag_details(id, at, cx),
+            Drag::About(id) => self.drag_about(id, at, cx),
             Drag::Versions => self.drag_versions(at, config::settings(cx).scale),
             Drag::Minimap => self.drag_minimap(at, cx),
             Drag::DiffMap(id) => self.drag_diff_map(id, at, window, cx),
@@ -281,6 +282,11 @@ impl Workbench {
             Some(Drag::Sidebar) => {
                 let width = self.sidebar_width;
                 config::update(cx, |settings| settings.sidebar_width = width);
+            }
+            Some(Drag::Details(_) | Drag::About(_)) => {
+                if let Some(panel) = self.held_panel.take() {
+                    config::update(cx, |settings| settings.commit_panel = panel);
+                }
             }
             Some(_) => {}
         }

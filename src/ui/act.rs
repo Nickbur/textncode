@@ -36,19 +36,30 @@ impl Reset {
 pub enum Act {
     // Files
     Open(PathBuf),
+    OpenAll(Vec<PathBuf>),
     OpenAside(PathBuf),
     OpenFolderAside(PathBuf),
     NewFile(PathBuf),
     NewFolder(PathBuf),
     Rename(PathBuf),
-    Delete(PathBuf),
+    /// Onto the clipboard of the system.
+    CutFiles(Vec<PathBuf>),
+    CopyFiles(Vec<PathBuf>),
+    /// Into a folder, or into the folder of a file.
+    PasteInto(PathBuf),
+    /// A copy beside each.
+    Duplicate(Vec<PathBuf>),
+    /// The first file against the second.
+    CompareFiles(PathBuf, PathBuf),
+    Delete(Vec<PathBuf>),
     /// Past the bin, which didn't take it.
-    DeleteForGood(PathBuf),
-    Move(PathBuf, PathBuf),
+    DeleteForGood(Vec<PathBuf>),
+    /// Into a folder.
+    Move(Vec<PathBuf>, PathBuf),
     Reveal(PathBuf),
     Terminal(PathBuf),
-    /// Open the search with this folder filled in.
-    SearchIn(PathBuf),
+    /// Open the search with these folders and files filled in.
+    SearchIn(Vec<PathBuf>),
     /// The folder of a `package.json` and one of its scripts.
     RunScript(PathBuf, String),
     /// A Markdown file as it reads; `true` beside its text.
@@ -128,6 +139,8 @@ pub enum Act {
     ChooseAuthor,
     ChooseDays,
     ChoosePath,
+    /// Open a list to choose from.
+    Offer(Offer),
     ShowInGraph(String),
     /// What a commit did to a file.
     ShowCommitted(String, String),
@@ -164,29 +177,23 @@ impl Workbench {
             then: act.clone(),
         };
         match act {
-            Act::Delete(path) if settings.confirm_delete => {
-                let name = crate::files::name_of(path);
-                Some(ask(
+            Act::Delete(paths) if settings.confirm_delete => Some(Question {
+                items: self.several(paths),
+                ..ask(
                     "Delete",
-                    format!("{name} goes to the {}.", trash_name()),
+                    format!("{} to the {}.", going(paths), trash_name()),
                     "Delete",
-                ))
-            }
-            Act::Move(path, to) if settings.confirm_move => {
-                let folder = to.parent().map(crate::files::name_of);
-                Some(Question {
-                    danger: false,
-                    ..ask(
-                        "Move",
-                        format!(
-                            "{} goes to {}.",
-                            crate::files::name_of(path),
-                            folder.unwrap_or_default()
-                        ),
-                        "Move",
-                    )
-                })
-            }
+                )
+            }),
+            Act::Move(paths, folder) if settings.confirm_move => Some(Question {
+                danger: false,
+                items: self.several(paths),
+                ..ask(
+                    "Move",
+                    format!("{} to {}.", going(paths), crate::files::name_of(folder)),
+                    "Move",
+                )
+            }),
             Act::Discard(names) if settings.confirm_discard => {
                 let untracked = self.untracked();
                 let only_new = names.iter().all(|name| untracked.contains(name.as_str()));
@@ -334,19 +341,38 @@ impl Workbench {
         }
     }
 
+    /// The names below a question about several files; one is in its text.
+    pub(super) fn several(&self, paths: &[PathBuf]) -> Vec<String> {
+        if paths.len() < 2 {
+            return Vec::new();
+        }
+        let root = self.project.as_ref().map(|project| &project.folder);
+        let name = |path: &PathBuf| match root {
+            Some(root) => crate::files::relative(root, path),
+            None => crate::files::name_of(path),
+        };
+        paths.iter().map(name).collect()
+    }
+
     pub(super) fn act_now(&mut self, act: Act, window: &mut Window, cx: &mut Context<Self>) {
         match act {
             Act::Open(path) => self.open(&path, false, window, cx),
+            Act::OpenAll(paths) => self.open_all(&paths, window, cx),
             Act::OpenAside(path) => self.open_aside(&path, window, cx),
             Act::OpenFolderAside(folder) => super::open_window(vec![folder], cx),
             Act::NewFile(folder) => self.name_new(folder, false, window, cx),
             Act::NewFolder(folder) => self.name_new(folder, true, window, cx),
             Act::Rename(path) => self.rename(path, window, cx),
-            Act::Delete(path) => self.delete(path, cx),
-            Act::DeleteForGood(path) => self.delete_for_good(path, cx),
-            Act::Move(path, to) => self.move_path(&path, &to, cx),
+            Act::CutFiles(paths) => self.put_on_clipboard(paths, true, window, cx),
+            Act::CopyFiles(paths) => self.put_on_clipboard(paths, false, window, cx),
+            Act::PasteInto(place) => self.paste_into(&place, window, cx),
+            Act::Duplicate(paths) => self.carry(paths, None, false, cx),
+            Act::CompareFiles(old, new) => self.compare_files(old, new, window, cx),
+            Act::Delete(paths) => self.delete(paths, cx),
+            Act::DeleteForGood(paths) => self.delete_for_good(paths, cx),
+            Act::Move(paths, folder) => drop(self.move_all(paths, &folder, cx)),
             Act::Terminal(folder) => self.open_terminal(&folder, None, cx),
-            Act::SearchIn(folder) => self.search_in(&folder, window, cx),
+            Act::SearchIn(places) => self.search_in(&places, window, cx),
             Act::RunScript(folder, name) => self.run_script(&folder, &name, cx),
             Act::Preview(path, aside) => self.show_preview(&path, aside, window, cx),
             Act::Reveal(path) => cx.reveal_path(&path),
@@ -374,6 +400,7 @@ impl Workbench {
             Act::ChooseAuthor => self.choose_author(window, cx),
             Act::ChooseDays => self.name_days(window, cx),
             Act::ChoosePath => self.offer(Offer::HistoryPaths, window, cx),
+            Act::Offer(offer) => self.offer(offer, window, cx),
             Act::ShowCommitted(hash, name) => {
                 let source = Source::Commits {
                     from: format!("{hash}^"),
@@ -415,6 +442,12 @@ pub(super) fn trash_name() -> &'static str {
     } else {
         "Trash"
     }
+}
+
+/// How a sentence about files on their way begins: "a.rs goes", "3 files go".
+pub(super) fn going(paths: &[PathBuf]) -> String {
+    let verb = if paths.len() == 1 { "goes" } else { "go" };
+    format!("{} {verb}", crate::files::named(paths))
 }
 
 /// A commit as people name it; a branch stays as it is.
