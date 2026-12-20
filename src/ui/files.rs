@@ -1,19 +1,24 @@
 //! Saving, and the files of the tree: new ones, renaming, deleting (spec 3.4
 //! and 7.3).
 
-use super::dialogs::{Dialog, Naming, Purpose};
+use super::act::Act;
+use super::dialogs::{Dialog, Naming, Purpose, Question};
 use super::editing::Fix;
 use super::tabs::Content;
 use super::text_tab::Trouble;
 use super::{Workbench, config};
 use crate::files::disk::{self, SaveError};
+use crate::files::removal::{self, Kept};
 use crate::files::tree::{NameError, check_name};
 use crate::files::{logged, name_of};
+use crate::git::job::Job;
 use crate::text::encoding::{Charset, Format, LineEnding};
 use crate::text::{language, lines};
 use gpui_kit::*;
 use std::cell::RefCell;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Duration;
 
 thread_local! {
     static ANSWER: RefCell<Option<PathBuf>> = const { RefCell::new(None) };
@@ -551,25 +556,127 @@ impl Workbench {
         self.rename_to(path, to, cx);
     }
 
-    pub(super) fn delete(&mut self, path: &Path, cx: &mut Context<Self>) {
-        // A test must not fill the owner's Recycle Bin.
-        let gone = if cfg!(test) {
-            std::fs::remove_file(path)
-                .or_else(|_| std::fs::remove_dir_all(path))
-                .map_err(|e| disk::reason(&e))
-        } else {
-            trash::delete(path).map_err(|e| e.to_string())
-        };
-        if let Err(why) = gone {
-            self.notify(format!("Couldn't delete it: {why}"), None, cx);
-            return;
+    /// To the bin. What it doesn't take can be deleted for good, after a
+    /// question.
+    pub(super) fn delete(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        let trying = removing(path.clone(), removal::to_bin, |why| *why == Kept::InUse, cx);
+        self.after_removing(path, trying, Self::not_in_the_bin, cx);
+    }
+
+    pub(super) fn delete_for_good(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        let delete = |path: &Path| removal::for_good(path).map_err(|e| disk::reason(&e));
+        let trying = removing(path.clone(), delete, |_| true, cx);
+        self.after_removing(path, trying, Self::not_deleted, cx);
+    }
+
+    /// Show the work if it takes a while, and then the tree without the file.
+    fn after_removing<E: 'static>(
+        &mut self,
+        path: PathBuf,
+        trying: Task<Result<(), E>>,
+        failed: impl FnOnce(&mut Self, PathBuf, E, &mut Context<Self>) + 'static,
+        cx: &mut Context<Self>,
+    ) {
+        let job = Arc::new(Job::default());
+        self.show_slow_work(format!("Deleting {}", name_of(&path)), &job, cx);
+        cx.spawn(async move |this, cx| {
+            let gone = trying.await;
+            let _ = this.update(cx, |this, cx| {
+                this.done_working(&job, cx);
+                if let Err(why) = gone {
+                    failed(this, path, why, cx);
+                }
+                // A folder that couldn't go whole may have lost some files.
+                if let Some(project) = &mut this.project {
+                    project.tree.refresh();
+                }
+                this.reread_files(cx);
+                this.look(cx);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub(super) fn not_in_the_bin(&mut self, path: PathBuf, why: Kept, cx: &mut Context<Self>) {
+        if why == Kept::Forbidden {
+            return self.not_deleted(path, "you have no rights to it".into(), cx);
         }
-        if let Some(project) = &mut self.project {
-            project.tree.refresh();
+        let question = question_for_good(path, why);
+        self.show_dialog(Dialog::Ask(Box::new(question)), cx);
+    }
+
+    fn not_deleted(&mut self, path: PathBuf, why: String, cx: &mut Context<Self>) {
+        self.notify(
+            format!("Couldn't delete {}: {why}", name_of(&path)),
+            None,
+            cx,
+        );
+    }
+}
+
+/// A command of git, this window's own too, has files open for a moment.
+const TRIES: usize = 4;
+const AGAIN: Duration = Duration::from_millis(300);
+
+/// Delete beside the window, some times over while `passes` says that the
+/// reason may be gone in a moment.
+fn removing<E: Send + 'static>(
+    path: PathBuf,
+    delete: impl Fn(&Path) -> Result<(), E> + Copy + Send + 'static,
+    passes: impl Fn(&E) -> bool + 'static,
+    cx: &App,
+) -> Task<Result<(), E>> {
+    cx.spawn(async move |cx| {
+        for _ in 1..TRIES {
+            match cx.background_spawn(alone(path.clone(), delete)).await {
+                Err(why) if passes(&why) => {}
+                done => return done,
+            }
+            cx.background_executor().timer(AGAIN).await;
         }
-        self.reread_files(cx);
-        self.look(cx);
-        cx.notify();
+        cx.background_spawn(alone(path, delete)).await
+    })
+}
+
+/// On a thread that ends with it: the Recycle Bin is asked through COM, which
+/// settles on the thread it is first used on.
+async fn alone<E: Send + 'static>(
+    path: PathBuf,
+    delete: impl Fn(&Path) -> Result<(), E> + Send + 'static,
+) -> Result<(), E> {
+    std::thread::spawn(move || delete(&path))
+        .join()
+        .expect("deleting doesn't panic")
+}
+
+fn question_for_good(path: PathBuf, why: Kept) -> Question {
+    let (name, bin) = (name_of(&path), super::act::trash_name());
+    let in_use = why == Kept::InUse;
+    let text = match why {
+        Kept::InUse => format!(
+            "{name} can't go to the {bin}: another program has something in it open, an editor that watches it or a terminal. Close it there and try again, or delete {name} for good."
+        ),
+        Kept::TooLarge => format!("{name} is too large for the {bin}."),
+        Kept::NoBin => {
+            format!("{name} can't go to the {bin}: this drive has none, or it is turned off.")
+        }
+        Kept::Forbidden | Kept::Other(_) => format!("{name} can't go to the {bin}."),
+    };
+    let items = match why {
+        Kept::Other(said) => vec![said],
+        _ => Vec::new(),
+    };
+    Question {
+        title: "Delete for good".into(),
+        text: format!("{text} What is deleted for good doesn't come back."),
+        items,
+        accept: "Delete for good",
+        typed: None,
+        danger: true,
+        tick: None,
+        other: in_use.then(|| ("Try again", Act::Delete(path.clone()))),
+        then: Act::DeleteForGood(path),
     }
 }
 

@@ -27,7 +27,6 @@ impl Workbench {
             .bg(hsla(p.deep))
             .border_r_1()
             .border_color(hsla(p.line))
-            .child(self.rail_item(Cmd::ShowFiles, "files", "Files", shown(Section::Files), cx))
             .child(self.rail_item(
                 Cmd::ShowSearch,
                 "search",
@@ -35,6 +34,7 @@ impl Workbench {
                 shown(Section::Search),
                 cx,
             ))
+            .child(self.rail_item(Cmd::ShowFiles, "files", "Files", shown(Section::Files), cx))
             .child(
                 self.rail_item(
                     Cmd::ShowChanges,
@@ -103,6 +103,7 @@ impl Workbench {
             .gap(u(4.))
             .rounded(CONTROL)
             .text_color(colour)
+            .cursor_pointer()
             .when(active, |item| item.bg(p.chosen()))
             .when(!active, |item| item.hover(move |style| style.bg(p.hover())))
             .tooltip(hint(cmd.hint()))
@@ -269,6 +270,7 @@ impl Workbench {
             Drag::Details => self.drag_details(at, cx),
             Drag::Versions => self.drag_versions(at, config::settings(cx).scale),
             Drag::Minimap => self.drag_minimap(at, cx),
+            Drag::DiffMap(id) => self.drag_diff_map(id, at, window, cx),
         }
         cx.notify();
     }

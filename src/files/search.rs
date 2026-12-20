@@ -120,13 +120,50 @@ impl Search {
     }
 }
 
+/// One folder of the project and all it holds, as a list of patterns takes it.
+/// The project itself needs none.
+pub fn within(root: &Path, folder: &Path) -> String {
+    let name = relative(root, folder);
+    if name.is_empty() || folder.strip_prefix(root).is_err() {
+        return String::new();
+    }
+    // A comma would end the pattern.
+    format!("./{}", globset::escape(&name).replace(',', "[,]"))
+}
+
+/// A list at its commas, but not at those in brackets: `*.{js,ts}`, `[,]`.
+fn parts(list: &str) -> impl Iterator<Item = &str> {
+    let mut braces = 0_usize;
+    // How many characters of a class were read: the first one is never its end.
+    let mut class = None;
+    list.split(move |c| {
+        match (class, c) {
+            (Some(1..), ']') => class = None,
+            (Some(read), _) => class = Some(read + 1),
+            (None, '[') => class = Some(0),
+            (None, '{') => braces += 1,
+            (None, '}') => braces = braces.saturating_sub(1),
+            (None, ',') => return braces == 0,
+            (None, _) => {}
+        }
+        false
+    })
+    .map(str::trim)
+    .filter(|part| !part.is_empty())
+}
+
 fn globs(list: &str) -> Result<Option<GlobSet>, String> {
     let mut set = GlobSetBuilder::new();
     let mut any = false;
-    for glob in list.split(',').map(str::trim).filter(|g| !g.is_empty()) {
-        // "vendor" means the folder at any depth and all it holds.
+    for glob in parts(list) {
+        // "vendor" means the folder at any depth and all it holds, "./vendor"
+        // only the one at the top of the project.
         let glob = glob.trim_end_matches('/');
-        let patterns = if glob.contains(['*', '?', '{', '[']) {
+        let patterns = if glob == "." {
+            vec!["**".to_string()]
+        } else if let Some(place) = glob.strip_prefix("./") {
+            vec![place.to_string(), format!("{place}/**")]
+        } else if glob.contains(['*', '?', '{', '[']) {
             vec![glob.to_string(), format!("**/{glob}")]
         } else {
             vec![
@@ -419,11 +456,52 @@ mod tests {
         assert_eq!(names("src/**/*.rs", ""), ["src/store.rs"]);
         assert_eq!(names("", "vendor"), ["src/store.rs"]);
         assert_eq!(names("*.rs, *.ts", "src/"), ["vendor/lib.rs"]);
+        assert_eq!(names("*.{rs,ts}", "src"), ["vendor/lib.rs"]);
         let wrong = Request {
             include: "a{b".into(),
             ..request("a")
         };
         assert!(Plan::new(wrong).is_err());
+    }
+
+    #[test]
+    fn a_folder_is_searched_with_all_it_holds_and_nothing_else() {
+        let folder = Folder::repository("search-within");
+        for name in [
+            "src/a.rs",
+            "src/ui/deep/b.rs",
+            "src/ui.rs",
+            "web/src/ui/c.rs",
+            "app/[id], {x}/d.rs",
+            "app/i/e.rs",
+        ] {
+            folder.write(name, "journal\n");
+        }
+        let root = &folder.0;
+        let names = |include: String| {
+            let request = Request {
+                include,
+                ..request("journal")
+            };
+            let (found, _) = run(&folder, request, &[]);
+            found.into_iter().map(|file| file.name).collect::<Vec<_>>()
+        };
+        assert_eq!(within(root, &root.join("src").join("ui")), "./src/ui");
+        assert_eq!(
+            names(within(root, &root.join("src"))),
+            ["src/a.rs", "src/ui.rs", "src/ui/deep/b.rs"]
+        );
+        assert_eq!(names("./src/ui/".into()), ["src/ui/deep/b.rs"]);
+        assert_eq!(names("./src/*.rs".into()), ["src/a.rs", "src/ui.rs"]);
+        let strange = within(root, &root.join("app").join("[id], {x}"));
+        assert_eq!(names(strange.clone()), ["app/[id], {x}/d.rs"]);
+        assert_eq!(
+            names(format!("{strange}, ./web")),
+            ["app/[id], {x}/d.rs", "web/src/ui/c.rs"]
+        );
+        assert_eq!(within(root, root), "");
+        assert_eq!(within(root, root.parent().unwrap()), "");
+        assert_eq!(names("./".into()).len(), 6, "the whole project");
     }
 
     #[test]

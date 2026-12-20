@@ -71,6 +71,7 @@ fn chip(id: &'static str, cx: &App) -> Stateful<Div> {
         .rounded(CONTROL)
         .border_1()
         .border_color(hsla(p.line))
+        .cursor_pointer()
 }
 
 impl Workbench {

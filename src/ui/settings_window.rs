@@ -708,6 +708,7 @@ impl SettingsWindow {
                     .border_1()
                     .border_color(hsla(p.input))
                     .hover(move |style| style.bg(p.hover()))
+                    .cursor_pointer()
                     .on_click(cx.listener(move |_, event: &ClickEvent, window, cx| {
                         let now = choice.now(config::settings(cx));
                         let mut menu = NativeMenu::new();
@@ -811,6 +812,7 @@ impl SettingsWindow {
                     .gap(u(16.))
                     .rounded(CONTROL)
                     .hover(move |style| style.bg(p.hover()))
+                    .cursor_pointer()
                     .on_click(cx.listener(move |this, _, window, cx| this.record(cmd, window, cx)))
                     .child(div().w(u(260.)).flex_none().child(cmd.label()))
                     .child(div().flex_1().child(keys))
@@ -876,6 +878,7 @@ fn theme_choice(now: Appearance, cx: &App) -> Div {
                     view.text_color(hsla(p.muted))
                         .hover(move |style| style.bg(p.hover()))
                 })
+                .cursor_pointer()
                 .on_click(move |_, _, cx| {
                     config::update(cx, |settings| settings.appearance = appearance);
                 })

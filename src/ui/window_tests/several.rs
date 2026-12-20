@@ -95,8 +95,10 @@ fn the_button_offers_what_comes_next() {
         })
     };
     assert_eq!(far(&mut window), (2, 0));
+    assert!(window.is_drawn("way.down") && window.is_drawn("way.up"));
     window.choose("repository.mail");
     window.click("git.button.mail");
+    assert!(!window.is_drawn("way.down"), "nobody else is behind");
     assert_eq!(
         (far(&mut window), window.notice()),
         ((0, 0), "Synced".into())

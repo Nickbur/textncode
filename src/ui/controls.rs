@@ -75,6 +75,7 @@ pub fn icon_button(
         .items_center()
         .justify_center()
         .rounded(CONTROL)
+        .cursor_pointer()
         .hover(move |style| style.bg(p.hover()))
         .active(move |style| style.bg(p.chosen()))
         .tooltip(hint(tip))
@@ -99,6 +100,7 @@ fn button_frame(label: SharedString) -> Stateful<Div> {
         .items_center()
         .rounded(CONTROL)
         .border_1()
+        .cursor_pointer()
         .child(label)
 }
 
@@ -136,6 +138,7 @@ pub fn inactive(button: Stateful<Div>, cx: &App) -> Stateful<Div> {
         .border_color(hsla(p.line))
         .bg(gpui_kit::transparent_black())
         .text_color(hsla(p.muted))
+        .cursor_default()
 }
 
 /// Words that act like a link: "Expand", "Undo".
@@ -151,6 +154,7 @@ pub fn text_button(label: impl Into<SharedString>, cx: &App) -> Stateful<Div> {
         .flex_none()
         .rounded(CONTROL)
         .text_color(hsla(p.accent))
+        .cursor_pointer()
         .hover(move |style| style.bg(p.hover()))
         .child(label)
 }
@@ -179,6 +183,7 @@ pub fn chip(
         .text_color(if on { hsla(p.accent) } else { hsla(p.muted) })
         .text_size(u(11.))
         .font_family(super::theme::mono(cx))
+        .cursor_pointer()
         .hover(move |style| style.bg(p.hover()))
         .tooltip(hint(tip))
         .child(label)
@@ -239,6 +244,7 @@ pub fn switch(
             hsla(p.input).opacity(0.6)
         })
         .when(on, |track| track.justify_end())
+        .cursor_pointer()
         .on_click(move |_, window, cx| on_click(!on, window, cx))
         .child(div().size(u(12.)).rounded_full().bg(hsla(p.bg)))
 }

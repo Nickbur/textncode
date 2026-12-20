@@ -171,9 +171,9 @@ impl RenderOnce for Overlay {
         let family = mono(cx);
         let size = px(settings.font_size as f32);
         canvas(
-            |_, _, _| {},
-            move |bounds, (), window, cx| {
-                self.listen(bounds, smooth, window);
+            |bounds, window, _| window.insert_hitbox(bounds, HitboxBehavior::Normal),
+            move |bounds, hitbox, window, cx| {
+                self.listen(hitbox, smooth, window);
                 let font = font(family);
                 let letter = {
                     let text = window.text_system();
@@ -222,11 +222,12 @@ impl RenderOnce for Overlay {
 }
 
 impl Overlay {
-    /// Scrolling and zooming by the wheel.
-    fn listen(&self, bounds: Bounds<Pixels>, smooth: bool, window: &mut Window) {
+    /// Scrolling and zooming by the wheel. A list that lies over the text
+    /// keeps the wheel to itself.
+    fn listen(&self, hitbox: Hitbox, smooth: bool, window: &mut Window) {
         let (editor, layer) = (self.editor.clone(), self.layer.clone());
         window.on_mouse_event(move |event: &ScrollEvent, phase, window, cx| {
-            if phase != DispatchPhase::Capture || !bounds.contains(&event.position) {
+            if phase != DispatchPhase::Capture || !hitbox.should_handle_scroll(window) {
                 return;
             }
             let zooms = config::settings(cx).wheel_zoom && event.modifiers.secondary(cx);

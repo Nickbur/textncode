@@ -14,6 +14,7 @@ mod commit;
 pub mod config;
 mod controls;
 mod dialogs;
+mod diff_map;
 mod diff_sides;
 mod diff_tab;
 mod editing;
@@ -114,6 +115,8 @@ enum Drag {
     /// The edge between the versions of a file and their comparison.
     Versions,
     Minimap,
+    /// The map of a comparison, by the number of its tab.
+    DiffMap(u64),
 }
 
 pub(crate) struct Workbench {

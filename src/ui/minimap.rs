@@ -9,10 +9,10 @@ use gpui_kit::component::input::{EditorState, RopeExt as _};
 use gpui_kit::*;
 use std::ops::Range;
 
-const WIDTH: f32 = 84.;
+pub(super) const WIDTH: f32 = 84.;
 /// The height of a line and of the bar that stands for it.
-const LINE: f32 = 3.;
-const BAR: f32 = 1.5;
+pub(super) const LINE: f32 = 3.;
+pub(super) const BAR: f32 = 1.5;
 const LETTER: f32 = 1.;
 /// Lines are cut where the map ends.
 const LETTERS: usize = WIDTH as usize - 14;
@@ -141,7 +141,7 @@ fn draw(
                 _ => hsla(p.add),
             });
         let ink = colour.unwrap_or_else(|| hsla(p.muted).opacity(0.45));
-        for word in words(rope.slice_line(line).chars()) {
+        for word in words(rope.slice_line(line).chars(), LETTERS) {
             let bar = Bounds::new(
                 point(left + px(word.start as f32 * LETTER), row(line)),
                 size(px(word.len() as f32 * LETTER), px(BAR)),
@@ -158,12 +158,13 @@ fn draw(
     }
 }
 
-/// Runs of letters, by their place in the line. A tab is four letters wide.
-fn words(line: impl Iterator<Item = char>) -> Vec<Range<usize>> {
+/// Runs of letters among the first ones of a line, by their place in it. A tab
+/// is four letters wide.
+pub(super) fn words(line: impl Iterator<Item = char>, letters: usize) -> Vec<Range<usize>> {
     let mut words: Vec<Range<usize>> = Vec::new();
     let mut at = 0;
-    for c in line.take(LETTERS) {
-        if at >= LETTERS {
+    for c in line.take(letters) {
+        if at >= letters {
             break;
         }
         let width = if c == '\t' { 4 } else { 1 };
@@ -204,9 +205,10 @@ mod tests {
 
     #[test]
     fn words_keep_their_gaps() {
-        assert_eq!(words("  let a".chars()), [2..5, 6..7]);
-        assert_eq!(words("\ta".chars()), vec![4..5]);
-        assert!(words("   ".chars()).is_empty());
-        assert_eq!(words("x".repeat(500).chars())[0].end, LETTERS);
+        let words = |line: &str| words(line.chars(), LETTERS);
+        assert_eq!(words("  let a"), [2..5, 6..7]);
+        assert_eq!(words("\ta"), vec![4..5]);
+        assert!(words("   ").is_empty());
+        assert_eq!(words(&"x".repeat(500))[0].end, LETTERS);
     }
 }

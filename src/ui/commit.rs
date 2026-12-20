@@ -5,13 +5,17 @@ use super::act::Act;
 use super::branches::push_arguments;
 use super::changes::CommitForm;
 use super::notices::Offered;
+use super::project::under;
 use super::{Workbench, config};
 use crate::files::disk::Kept;
-use crate::files::logged;
+use crate::files::{logged, removal};
+use crate::git::job::Job;
 use crate::git::log;
 use crate::git::status::Status;
 use gpui_kit::*;
+use std::collections::HashSet;
 use std::path::PathBuf;
+use std::sync::{Arc, Mutex, PoisonError};
 
 /// What goes into a commit.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -45,18 +49,20 @@ pub struct How {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum Offers {
     Commit { ready: bool },
-    Sync { behind: usize, ahead: usize },
+    Sync,
     Publish,
+}
+
+/// Nothing is changed and nothing is halfway.
+pub(super) fn is_idle(status: &Status) -> bool {
+    status.is_clean() && status.operation.is_none()
 }
 
 /// With nothing to commit the button turns to what else waits.
 pub(super) fn offers(status: &Status, has_remote: bool) -> Offers {
-    let idle = status.is_clean() && status.operation.is_none();
+    let idle = is_idle(status);
     if idle && status.upstream.is_some() && status.ahead + status.behind > 0 {
-        return Offers::Sync {
-            behind: status.behind,
-            ahead: status.ahead,
-        };
+        return Offers::Sync;
     }
     let unpublished = status.upstream.is_none() && status.branch.is_some();
     if idle && unpublished && has_remote && status.commit.is_some() {
@@ -96,14 +102,19 @@ pub(super) fn too_long(message: &str) -> Option<(String, bool)> {
     ))
 }
 
-/// "1 down, 2 up" for the sync button.
-pub(super) fn ways(behind: usize, ahead: usize) -> String {
-    [(behind, "down"), (ahead, "up")]
-        .into_iter()
-        .filter(|(count, _)| *count > 0)
-        .map(|(count, way)| format!("{count} {way}"))
-        .collect::<Vec<_>>()
-        .join(", ")
+/// What the sync button does, in words.
+pub(super) fn sync_hint(status: &Status) -> String {
+    let commits = |count: usize| match count {
+        1 => "1 commit".to_string(),
+        count => format!("{count} commits"),
+    };
+    match (status.behind, status.ahead) {
+        _ if status.upstream.is_none() => "Publish the branch".into(),
+        (0, 0) => "Pull and push".into(),
+        (behind, 0) => format!("Pull {}", commits(behind)),
+        (0, ahead) => format!("Push {}", commits(ahead)),
+        (behind, ahead) => format!("Pull {}, push {ahead}", commits(behind)),
+    }
 }
 
 /// Whether everything is meant: git is told to add all files first.
@@ -364,68 +375,71 @@ impl Workbench {
         self.change(
             None,
             move |git| {
-                let mut args = match (stage, born) {
-                    (true, _) => vec!["add", "--"],
-                    (false, true) => vec!["restore", "--staged", "--"],
-                    (false, false) => vec!["rm", "--cached", "--quiet", "--"],
+                let args: &[&str] = match (stage, born) {
+                    (true, _) => &["add"],
+                    (false, true) => &["restore", "--staged"],
+                    (false, false) => &["rm", "--cached", "--quiet"],
                 };
-                args.extend(names.iter().map(String::as_str));
-                git.change(&args)
+                git.change_files(args, &names)
             },
             |_, _| {},
             cx,
         );
     }
 
-    /// Put files back as they are in the index; untracked ones are deleted.
-    /// What was there is kept until the window is closed.
+    /// Files that git has no copy of.
+    pub(super) fn untracked(&self) -> HashSet<&str> {
+        let status = self.status().into_iter();
+        let entries = status.flat_map(|status| &status.untracked);
+        entries.map(|entry| entry.name.as_str()).collect()
+    }
+
+    /// Put files back as they are in the index; untracked ones are deleted,
+    /// and folders that had nothing else. What was there is kept until the
+    /// window is closed.
     pub(super) fn discard(&mut self, names: Vec<String>, cx: &mut Context<Self>) {
-        let Some(status) = self.status() else {
+        let Some(open) = self.project.as_ref().map(|project| project.folder.clone()) else {
             return;
         };
-        let (untracked, tracked): (Vec<String>, Vec<String>) =
-            names.iter().cloned().partition(|name| {
-                let untracked = &status.untracked;
-                untracked.iter().any(|entry| entry.name == *name)
-            });
-        let kept: Vec<(PathBuf, Kept)> = names
-            .iter()
-            .filter_map(|name| self.path_in_repository(name))
-            .map(|path| {
-                let kept = Kept::of(&path);
-                (path, kept)
-            })
-            .collect();
-        let gone: Vec<PathBuf> = untracked
-            .iter()
-            .filter_map(|name| self.path_in_repository(name))
-            .collect();
-        if let Some(project) = &mut self.project {
-            project.discarded.push(kept);
-        }
-        let count = names.len();
+        let known = self.untracked();
+        let (untracked, tracked): (Vec<String>, Vec<String>) = names
+            .into_iter()
+            .partition(|name| known.contains(name.as_str()));
+        let said = match (untracked.len(), tracked.len()) {
+            (1, 0) => "Deleted 1 file".to_string(),
+            (count, 0) => format!("Deleted {count} files"),
+            (0, 1) => "Discarded the changes of 1 file".to_string(),
+            (new, old) => format!("Discarded the changes of {} files", new + old),
+        };
+        let kept = Arc::new(Mutex::new(Vec::new()));
+        let keeping = kept.clone();
         self.change(
             None,
             move |git| {
-                for path in gone {
-                    if let Err(e) = std::fs::remove_file(&path) {
-                        ::log::warn!("cannot delete {}: {e}", logged(&path));
+                let before: Vec<(PathBuf, Kept)> = untracked
+                    .iter()
+                    .chain(&tracked)
+                    .map(|name| under(&git.root, name))
+                    .map(|path| (path.clone(), Kept::of(&path)))
+                    .collect();
+                if !tracked.is_empty() {
+                    git.change_files(&["restore", "--worktree"], &tracked)?;
+                }
+                for (path, _) in &before[..untracked.len()] {
+                    match std::fs::remove_file(path) {
+                        Ok(()) => removal::empty_folders(path, &[&git.root, &open]),
+                        Err(e) => ::log::warn!("cannot delete {}: {e}", logged(path)),
                     }
                 }
-                if tracked.is_empty() {
-                    return Ok(String::new());
-                }
-                let mut args = vec!["restore", "--worktree", "--"];
-                args.extend(tracked.iter().map(String::as_str));
-                git.change(&args)
+                *keeping.lock().unwrap_or_else(PoisonError::into_inner) = before;
+                Ok(String::new())
             },
             move |this, cx| {
-                let what = if count == 1 {
-                    "Discarded the changes of 1 file".to_string()
-                } else {
-                    format!("Discarded the changes of {count} files")
-                };
-                this.notify(what, Some(Offered::UndoDiscard), cx);
+                if let Some(project) = &mut this.project {
+                    let mut kept = kept.lock().unwrap_or_else(PoisonError::into_inner);
+                    project.discarded.push(std::mem::take(&mut kept));
+                }
+                this.notify(said, Some(Offered::UndoDiscard), cx);
             },
             cx,
         );
@@ -448,17 +462,28 @@ impl Workbench {
     }
 
     pub(super) fn undo_discard(&mut self, cx: &mut Context<Self>) {
-        let kept = self
-            .project
-            .as_mut()
-            .and_then(|project| project.discarded.pop());
-        for (path, kept) in kept.into_iter().flatten() {
-            if let Err(e) = kept.put_back(&path) {
-                ::log::warn!("cannot put {} back: {e:?}", logged(&path));
+        let last = self.project.as_mut().and_then(|p| p.discarded.pop());
+        let Some(kept) = last else {
+            return;
+        };
+        let putting = cx.background_spawn(async move {
+            for (path, kept) in kept {
+                if let Err(e) = kept.put_back(&path) {
+                    ::log::warn!("cannot put {} back: {e:?}", logged(&path));
+                }
             }
-        }
-        self.reread_files(cx);
-        self.look_all(cx);
+        });
+        let job = Arc::new(Job::default());
+        self.show_slow_work("Bringing the files back".into(), &job, cx);
+        cx.spawn(async move |this, cx| {
+            putting.await;
+            let _ = this.update(cx, |this, cx| {
+                this.done_working(&job, cx);
+                this.reread_files(cx);
+                this.look_all(cx);
+            });
+        })
+        .detach();
     }
 }
 
@@ -496,17 +521,16 @@ mod tests {
             ..status(true, 1, 0)
         };
         assert_eq!(offers(&busy, true), Offers::Commit { ready: true });
-        let sync = Offers::Sync {
-            behind: 2,
-            ahead: 1,
-        };
-        assert_eq!(offers(&status(true, 1, 2), true), sync);
+        assert_eq!(offers(&status(true, 1, 2), true), Offers::Sync);
         assert_eq!(offers(&status(false, 0, 0), true), Offers::Publish);
         let idle = Offers::Commit { ready: false };
         assert_eq!(offers(&status(false, 0, 0), false), idle);
         assert_eq!(offers(&status(true, 0, 0), true), idle);
-        assert_eq!(ways(2, 1), "2 down, 1 up");
-        assert_eq!(ways(0, 3), "3 up");
+        assert_eq!(sync_hint(&status(true, 0, 0)), "Pull and push");
+        assert_eq!(sync_hint(&status(true, 1, 0)), "Push 1 commit");
+        assert_eq!(sync_hint(&status(true, 0, 3)), "Pull 3 commits");
+        assert_eq!(sync_hint(&status(true, 2, 1)), "Pull 1 commit, push 2");
+        assert_eq!(sync_hint(&status(false, 0, 0)), "Publish the branch");
     }
 
     #[test]

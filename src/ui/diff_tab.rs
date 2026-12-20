@@ -4,6 +4,7 @@
 
 use super::act::short;
 use super::controls::{button, chip, icon_button, text_button};
+use super::diff_map::{MapView, Shape};
 use super::diff_sides::{CONTEXT, Found, Known, Side, Sides, Source, compare};
 use super::paint::diff_painter;
 use super::tabs::{Content, Target};
@@ -16,8 +17,8 @@ use crate::git::diff::{self, Change};
 use crate::git::job::Job;
 use crate::text::encoding::{self, Format};
 use gpui_kit::component::diff::{
-    Diff, DiffChangeIndicator, DiffDecoration, DiffFile, DiffHunkSeparator, DiffLinePosition,
-    DiffLineRange, DiffMode, DiffSide, DiffState,
+    Diff, DiffChangeIndicator, DiffDecoration, DiffEvent, DiffFile, DiffHunkSeparator,
+    DiffLinePosition, DiffLineRange, DiffMode, DiffSide, DiffState,
 };
 use gpui_kit::*;
 use std::ops::Range;
@@ -37,6 +38,7 @@ pub(crate) struct DiffTab {
     pub state: Entity<DiffState>,
     old: Arc<String>,
     new: Arc<String>,
+    map: MapView,
     pub changes: Vec<Change>,
     pub current: usize,
     pub inline: bool,
@@ -53,7 +55,7 @@ pub(crate) struct DiffTab {
     /// The comparison that runs, and whether it is out of date already.
     running: Option<Arc<Job>>,
     again: bool,
-    _changed: Subscription,
+    _changed: [Subscription; 2],
 }
 
 impl DiffTab {
@@ -63,11 +65,19 @@ impl DiffTab {
             self.nothing = Some("The comparison was stopped");
             return;
         };
+        let was_shown = self.nothing.is_none() && !self.changes.is_empty();
+        // It is compared again with whatever happens in the window, and the view
+        // begins anew with every text it gets.
+        if was_shown && !found.is_huge && found.old == self.old && found.new == self.new {
+            return;
+        }
+        let place = self.place(cx).filter(|_| was_shown);
         self.nothing = found.nothing();
         self.is_huge = found.is_huge;
         self.is_cut = found.is_cut;
-        self.old = Arc::new(found.old);
-        self.new = Arc::new(found.new);
+        self.old = found.old;
+        self.new = found.new;
+        self.map.map = found.map;
         self.current = self.current.min(found.changes.len().saturating_sub(1));
         self.changes = found.changes;
         let is_plain = found.is_huge || self.old.len().max(self.new.len()) > PLAIN_ABOVE;
@@ -77,7 +87,30 @@ impl DiffTab {
                 state.set_syntax_max_line_length(0, cx);
             }
             state.set_files(found.files, cx);
+            if let Some(place) = place {
+                state.scroll_to_line(place, cx);
+            }
         });
+    }
+
+    /// The line at the top of the screen, unless that is where the view begins.
+    fn place(&self, cx: &App) -> Option<DiffLinePosition> {
+        let state = self.state.read(cx);
+        let shape = self.shape();
+        let map = self.map.map.as_ref()?;
+        if map.is_at_the_beginning(state, shape) {
+            return None;
+        }
+        state
+            .top_visible_line(DiffSide::Modified)
+            .or_else(|| state.top_visible_line(DiffSide::Original))
+    }
+
+    fn shape(&self) -> Shape {
+        Shape {
+            inline: self.inline,
+            whole: self.whole,
+        }
     }
 
     pub fn title(&self) -> String {
@@ -199,7 +232,7 @@ impl Workbench {
                 .with_expansion_lines(20)
                 .with_syntax_highlighter(diff_painter(theme::look()))
         });
-        let changed = cx.observe(&state, |_, _, cx| cx.notify());
+        let changed = follow(&state, cx);
         let tab = DiffTab {
             root,
             name: name.to_string(),
@@ -208,6 +241,7 @@ impl Workbench {
             state,
             old: Arc::default(),
             new: Arc::default(),
+            map: MapView::default(),
             changes: Vec::new(),
             current: 0,
             inline: false,
@@ -582,26 +616,41 @@ impl Workbench {
             .flatten()
         });
         let weak = cx.weak_entity();
+        let texts = Diff::new(&diff.state)
+            .header_visible(false)
+            .change_indicator(DiffChangeIndicator::None)
+            .hunk_separator(DiffHunkSeparator::Simple)
+            .soft_wrap(config::settings(cx).word_wrap)
+            .decorations(decorations)
+            .on_line_click(move |position, _, _, cx| {
+                let (side, line) = (position.side(), position.line());
+                let _ = weak.update(cx, |this, cx| {
+                    this.choose_change(id, side, line, cx);
+                });
+            });
+        let shape = diff.shape();
         view.child(bar).child(
             div()
                 .flex_1()
                 .min_h_0()
                 .debug_selector(|| "diff".into())
-                .child(
-                    Diff::new(&diff.state)
-                        .header_visible(false)
-                        .change_indicator(DiffChangeIndicator::None)
-                        .hunk_separator(DiffHunkSeparator::Simple)
-                        .soft_wrap(config::settings(cx).word_wrap)
-                        .decorations(decorations)
-                        .on_line_click(move |position, _, _, cx| {
-                            let (side, line) = (position.side(), position.line());
-                            let _ = weak.update(cx, |this, cx| {
-                                this.choose_change(id, side, line, cx);
-                            });
-                        }),
-                ),
+                .child(self.with_diff_map(id, &diff.state, &diff.map, shape, texts, cx)),
         )
+    }
+
+    /// What the map of a comparison is about: the name of the file, its view and
+    /// how it is shown.
+    pub(super) fn mapped(&self, id: u64) -> Option<(String, Entity<DiffState>, MapView, Shape)> {
+        match &self.tab(id)?.content {
+            Content::Diff(diff) => Some((
+                diff.name.clone(),
+                diff.state.clone(),
+                diff.map.clone(),
+                diff.shape(),
+            )),
+            Content::Versions(versions) => versions.mapped(),
+            _ => None,
+        }
     }
 
     fn diff_bar(&self, id: u64, diff: &DiffTab, cx: &mut Context<Self>) -> Div {
@@ -729,6 +778,19 @@ impl Workbench {
             cx.notify();
         }
     }
+}
+
+/// Draw the window again with every step of the view: the map beside it shows
+/// where it stands. The wheel tells of itself in a way of its own.
+pub(super) fn follow(state: &Entity<DiffState>, cx: &mut Context<Workbench>) -> [Subscription; 2] {
+    [
+        cx.observe(state, |_, _, cx| cx.notify()),
+        cx.subscribe(state, |_, _, event: &DiffEvent, cx| {
+            if matches!(event, DiffEvent::Scrolled) {
+                cx.notify();
+            }
+        }),
+    ]
 }
 
 fn position_of(name: &str, change: &Change) -> DiffLinePosition {

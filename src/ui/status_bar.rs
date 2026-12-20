@@ -1,8 +1,9 @@
 //! The line at the bottom (spec 2.4): the branch, what goes on, and how the
 //! open file is written. Its words are buttons where there is a choice.
 
+use super::change_rows::distance;
 use super::command::{Cmd, Do, Run};
-use super::commit::ways;
+use super::commit::sync_hint;
 use super::controls::{drawing, hint};
 use super::files::{ending_label, ending_name};
 use super::huge_tab::HugeTab;
@@ -201,19 +202,16 @@ impl Workbench {
         .on_click(dispatch(Cmd::SwitchBranch));
         let published = status.upstream.is_some();
         let sync = (!here.refs.remotes.is_empty()).then(|| {
-            let (icon, tip) = if published {
-                ("sync", "Pull and push")
-            } else {
-                ("cloud", "Publish the branch")
-            };
-            pressed("status.sync", ways(status.behind, status.ahead), tip, cx)
+            let icon = if published { "sync" } else { "cloud" };
+            let far = div().children(distance(status.behind, status.ahead, ink));
+            pressed("status.sync", far, sync_hint(status), cx)
                 .flex_row_reverse()
                 .child(drawing(icon, 13., ink))
                 .on_click(dispatch(Cmd::Sync))
         });
         let graph = pressed(
             "status.graph",
-            "Git Graph".into(),
+            "Git Graph",
             "The history of all branches",
             cx,
         )
@@ -287,7 +285,7 @@ impl Workbench {
         .child({
             let wraps = config::settings(cx).word_wrap;
             let said = if wraps { "Wrap" } else { "No wrap" };
-            pressed("status.wrap", said.into(), "Wrap long lines", cx)
+            pressed("status.wrap", said, "Wrap long lines", cx)
                 .on_click(|_, window, cx| window.dispatch_action(Box::new(Run(Cmd::Wrap)), cx))
         })
         .child(
@@ -304,27 +302,23 @@ impl Workbench {
             .on_click(cx.listener(|this, _, window, cx| this.pick_encoding(window, cx))),
         )
         .child(
-            pressed(
-                "status.ending",
-                ending_name(format).into(),
-                "Line endings",
-                cx,
-            )
-            .on_click(cx.listener(move |_, event: &ClickEvent, window, cx| {
-                let mut menu = NativeMenu::new();
-                for ending in LineEnding::ALL {
-                    let on = format.ending == ending && !format.mixed;
-                    menu = menu.menu_with_check(
-                        ending_label(ending),
-                        on,
-                        Box::new(Do(Act::Ending(ending))),
-                    );
-                }
-                menu.show(event.position(), window, cx);
-            })),
+            pressed("status.ending", ending_name(format), "Line endings", cx).on_click(
+                cx.listener(move |_, event: &ClickEvent, window, cx| {
+                    let mut menu = NativeMenu::new();
+                    for ending in LineEnding::ALL {
+                        let on = format.ending == ending && !format.mixed;
+                        menu = menu.menu_with_check(
+                            ending_label(ending),
+                            on,
+                            Box::new(Do(Act::Ending(ending))),
+                        );
+                    }
+                    menu.show(event.position(), window, cx);
+                }),
+            ),
         )
         .child(
-            pressed("status.language", said.language.into(), "Language", cx)
+            pressed("status.language", said.language, "Language", cx)
                 .on_click(offered(Offer::Languages)),
         )
     }
@@ -334,7 +328,12 @@ fn part(text: impl Into<SharedString>) -> Div {
     div().px(u(8.)).flex_none().child(text.into())
 }
 
-fn pressed(id: &'static str, text: String, tip: &'static str, cx: &App) -> Stateful<Div> {
+fn pressed(
+    id: &'static str,
+    content: impl IntoElement,
+    tip: impl Into<SharedString> + 'static,
+    cx: &App,
+) -> Stateful<Div> {
     let p = palette(cx);
     div()
         .id(id)
@@ -346,7 +345,8 @@ fn pressed(id: &'static str, text: String, tip: &'static str, cx: &App) -> State
         .items_center()
         .gap(u(4.))
         .rounded(super::theme::CONTROL)
+        .cursor_pointer()
         .hover(move |style| style.bg(p.hover()).text_color(hsla(p.text)))
         .tooltip(hint(tip))
-        .child(text)
+        .child(content)
 }

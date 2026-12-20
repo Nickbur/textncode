@@ -212,7 +212,11 @@ impl Kept {
         kept.unwrap_or(Kept::Nothing)
     }
 
+    /// The folders of the file may be gone as well.
     pub fn put_back(self, path: &Path) -> Result<(), SaveError> {
+        if let (Kept::Bytes(_) | Kept::File(_), Some(folder)) = (&self, path.parent()) {
+            std::fs::create_dir_all(folder).map_err(|e| SaveError::Failed(reason(&e)))?;
+        }
         match self {
             Kept::Nothing => {
                 return std::fs::remove_file(path).map_err(|e| SaveError::Failed(reason(&e)));
@@ -330,6 +334,9 @@ mod tests {
             kept.put_back(path).unwrap();
         }
         nothing.put_back(&new).unwrap();
+        let inside = folder.0.join("gone/with/d.txt");
+        Kept::Bytes(b"d".into()).put_back(&inside).unwrap();
+        assert_eq!(folder.read("gone/with/d.txt"), "d");
         assert_eq!(folder.read("a.txt"), "small");
         assert!(folder.read("b.log") == text);
         assert!(!new.exists());

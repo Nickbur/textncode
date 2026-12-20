@@ -529,6 +529,7 @@ impl Workbench {
         if self.root() == root {
             self.take_prepared_message(cx);
         }
+        self.in_window(cx, Self::leave_messages);
         self.read_bases(cx);
         self.refresh_changes(root, moved, cx);
         cx.notify();

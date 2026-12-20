@@ -35,6 +35,7 @@ impl Workbench {
             .items_center()
             .gap(u(4.))
             .hover(move |style| style.bg(p.hover()))
+            .cursor_pointer()
             .on_click(cx.listener(|_, _, _, cx| {
                 config::update(cx, |settings| {
                     settings.open_files_folded = !settings.open_files_folded;
@@ -126,6 +127,7 @@ impl Workbench {
             .gap(u(6.))
             .when(shown, |row| row.bg(p.chosen()))
             .when(!shown, |row| row.hover(move |style| style.bg(p.hover())))
+            .cursor_pointer()
             .on_click(cx.listener(move |this, _, window, cx| this.show_tab(id, window, cx)))
             .child(tab.icon(cx))
             .child(div().flex_1().min_w_0().truncate().child(title))

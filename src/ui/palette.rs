@@ -781,6 +781,7 @@ impl Workbench {
             .h(u(28.))
             .w_full()
             .px(u(6.))
+            .cursor_pointer()
             .on_click(cx.listener(move |this, _, window, cx| {
                 if let Some(view) = &mut this.palette {
                     view.chosen = index;

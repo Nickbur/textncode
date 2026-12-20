@@ -4,7 +4,9 @@
 use super::act::{Act, short};
 use super::command::Do;
 use super::controls::{button, drawing, hint, icon_button, text_button};
+use super::diff_map::{MapView, Shape};
 use super::diff_sides::{Found, Known, Side, Sides, Source, compare, read_patch};
+use super::diff_tab::follow;
 use super::history::counts;
 use super::paint::diff_painter;
 use super::tabs::Content;
@@ -90,6 +92,7 @@ pub(crate) struct VersionsTab {
     pub shown: Option<Touched>,
     pub state: Entity<DiffState>,
     pub nothing: Option<&'static str>,
+    map: MapView,
     inline: bool,
     /// The comparison that runs; a newer one stops it.
     running: Arc<Job>,
@@ -97,7 +100,7 @@ pub(crate) struct VersionsTab {
     scroll: UniformListScrollHandle,
     pub focus: FocusHandle,
     width: f32,
-    _changed: Subscription,
+    _changed: [Subscription; 2],
 }
 
 impl VersionsTab {
@@ -111,6 +114,19 @@ impl VersionsTab {
 
     fn version(&self) -> Option<&Version> {
         self.versions.get(self.chosen)
+    }
+
+    fn shape(&self) -> Shape {
+        Shape {
+            inline: self.inline,
+            whole: false,
+        }
+    }
+
+    /// What the map of the comparison is about.
+    pub(super) fn mapped(&self) -> Option<(String, Entity<DiffState>, MapView, Shape)> {
+        let name = self.names(self.version()?).0;
+        Some((name, self.state.clone(), self.map.clone(), self.shape()))
     }
 
     /// The name of the file on the right, now and before the commit.
@@ -156,7 +172,7 @@ impl Workbench {
                 .with_expansion_lines(20)
                 .with_syntax_highlighter(diff_painter(theme::look()))
         });
-        let changed = cx.observe(&state, |_, _, cx| cx.notify());
+        let changed = follow(&state, cx);
         let tab = VersionsTab {
             root,
             subject,
@@ -170,6 +186,7 @@ impl Workbench {
             shown: None,
             state,
             nothing: None,
+            map: MapView::default(),
             inline,
             running: Arc::default(),
             known: Known::default(),
@@ -438,6 +455,7 @@ impl Workbench {
                 } else {
                     found.nothing()
                 };
+                tab.map.map = found.map;
                 tab.state
                     .update(cx, |state, cx| state.set_files(found.files, cx));
                 cx.notify();
@@ -604,6 +622,7 @@ impl Workbench {
             .when(other, |row| row.bg(p.hover()))
             .when(!chosen, |row| row.hover(move |style| style.bg(p.hover())))
             .tooltip(hint(tip))
+            .cursor_pointer()
             .on_click(cx.listener(move |this, event: &ClickEvent, _, cx| {
                 // With Ctrl it is what the chosen one is compared with.
                 if event.modifiers().secondary(cx) {
@@ -781,18 +800,17 @@ impl Workbench {
         if let Some(nothing) = tab.nothing {
             return column.child(super::history::empty(nothing.into(), cx));
         }
+        let texts = Diff::new(&tab.state)
+            .header_visible(false)
+            .change_indicator(DiffChangeIndicator::None)
+            .hunk_separator(DiffHunkSeparator::Simple)
+            .soft_wrap(config::settings(cx).word_wrap);
         column.child(
             div()
                 .flex_1()
                 .min_h_0()
                 .debug_selector(|| "versions.diff".into())
-                .child(
-                    Diff::new(&tab.state)
-                        .header_visible(false)
-                        .change_indicator(DiffChangeIndicator::None)
-                        .hunk_separator(DiffHunkSeparator::Simple)
-                        .soft_wrap(config::settings(cx).word_wrap),
-                ),
+                .child(self.with_diff_map(id, &tab.state, &tab.map, tab.shape(), texts, cx)),
         )
     }
 
@@ -901,6 +919,7 @@ impl Workbench {
             .items_center()
             .gap(u(4.))
             .hover(move |style| style.bg(p.hover()))
+            .cursor_pointer()
             .on_click(cx.listener(move |this, _, _, cx| {
                 if !this.folded_commits.remove(&path) {
                     this.folded_commits.insert(path.clone());
@@ -939,6 +958,7 @@ impl Workbench {
             .when(on, |row| row.bg(p.chosen()))
             .when(!on, |row| row.hover(move |style| style.bg(p.hover())))
             .rounded(CONTROL)
+            .cursor_pointer()
             .on_click(cx.listener(move |this, event: &ClickEvent, _, cx| {
                 choose(this, &chosen, event.click_count() < 2, cx);
             }))
