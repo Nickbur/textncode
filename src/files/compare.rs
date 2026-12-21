@@ -304,6 +304,7 @@ impl Compared {
                     .iter()
                     .zip(&item.sides)
                     .all(|(a, b)| unchanged(a, b))
+                && !(old.state.is_difference() && look_alike(&item.sides))
             {
                 item.state = old.state.clone();
             }
@@ -619,6 +620,22 @@ impl Compared {
             .map(|(at, _)| path[..at].to_string())
             .collect()
     }
+}
+
+/// Whether two sides have a file of one size and one time. A copy takes the
+/// time along, so copying one of them over the other leaves no trace but the
+/// contents.
+fn look_alike(sides: &[Option<Present>]) -> bool {
+    let files = || {
+        sides
+            .iter()
+            .flatten()
+            .filter(|side| side.kind == Kind::File)
+            .map(|side| (side.size, side.modified))
+    };
+    files()
+        .enumerate()
+        .any(|(at, file)| files().skip(at + 1).any(|other| other == file))
 }
 
 /// Whether a side has what it had. NTFS writes the time of a folder late, after
@@ -1062,6 +1079,34 @@ mod tests {
                 .contains("Binary files a/src/tide.rs and b/src/tide.rs differ")
         );
         assert!(compared.differs(tide, &states, LEFT, RIGHT));
+    }
+
+    #[test]
+    fn a_copy_that_keeps_size_and_time_is_noticed() {
+        let folder = Folder::new("compare-same-time");
+        let left = folder.write("left/tide.rs", "let tide = 4;\n");
+        let right = folder.write("right/tide.rs", "let tide = 5;\n");
+        // As in two folders from one archive.
+        let time = SystemTime::now() - Duration::from_secs(3600);
+        let date = |path: &Path| {
+            let file = File::options().write(true).open(path).unwrap();
+            file.set_modified(time).unwrap();
+        };
+        date(&left);
+        date(&right);
+        let sides = [folder.0.join("left"), folder.0.join("right")];
+        let by_bytes = likeness(false, Leniency::default());
+        let mut before = Compared::list(&sides, &Leaving::default());
+        before.judge_all(&by_bytes, &mut |_, _| true);
+        let tide = before.find("tide.rs").unwrap();
+        assert_eq!(before.items[tide].state, State::Different);
+        // Copying takes the time along, so the right file looks untouched.
+        std::fs::copy(&left, &right).unwrap();
+        date(&right);
+        let mut now = Compared::list(&sides, &Leaving::default());
+        now.keep_known(&before);
+        now.judge_all(&by_bytes, &mut |_, _| true);
+        assert_eq!(now.items[tide].state, State::Same);
     }
 
     #[test]

@@ -64,6 +64,10 @@ impl Drop for Window {
 
 /// The key that does on this system what `stroke` does on Windows.
 fn here(stroke: &str) -> String {
+    // Option and an arrow go by words there, so a comparison copies with Ctrl.
+    if cfg!(target_os = "macos") && matches!(stroke, "alt-left" | "alt-right") {
+        return format!("ctrl-{stroke}");
+    }
     let Some(rest) = stroke.strip_prefix("ctrl-") else {
         return stroke.to_string();
     };

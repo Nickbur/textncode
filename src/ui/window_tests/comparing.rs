@@ -122,12 +122,6 @@ const TIDES: [(&str, &str); 2] = [
     ),
 ];
 
-const CARRY_RIGHT: &str = if cfg!(target_os = "macos") {
-    "ctrl-alt-right"
-} else {
-    "alt-right"
-};
-
 #[test]
 fn two_folders_are_compared_in_a_tab() {
     let mut window = Window::plain("compare-tab", &SIDES);
@@ -222,14 +216,20 @@ fn a_double_click_compares_two_files_and_opens_one() {
 #[test]
 fn files_are_copied_across_and_a_side_made_alike() {
     let mut window = Window::plain("compare-copy", &SIDES);
+    // Of one size and one time, as in two folders from one archive: a copy
+    // that takes the time along must be noticed all the same.
+    let time = std::time::SystemTime::now() - Duration::from_secs(3600);
+    for tide in ["harbor/src/tide.rs", "fork/src/tide.rs"] {
+        let file = std::fs::File::options()
+            .write(true)
+            .open(window.path(tide))
+            .unwrap();
+        file.set_modified(time).unwrap();
+    }
     window.compare(window.sides());
     let id = window.folders_id();
     window.click("folders.row.only-left.txt");
-    window.keys(if cfg!(target_os = "macos") {
-        "ctrl-alt-right"
-    } else {
-        "alt-right"
-    });
+    window.keys("alt-right");
     window.wait(300);
     assert_eq!(window.file("fork/only-left.txt"), "l");
     window.click("Right like left");
@@ -363,7 +363,7 @@ fn two_files_are_edited_side_by_side_and_carried_across() {
     assert_eq!(window.changes(), 1);
     // So do the keys, for the change of the caret's line.
     window.caret(4, 0);
-    window.keys(CARRY_RIGHT);
+    window.keys("alt-right");
     let [left, right] = window.both();
     assert_eq!(left, right);
     assert_eq!(window.changes(), 0);
