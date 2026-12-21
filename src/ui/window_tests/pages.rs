@@ -315,14 +315,17 @@ fn a_symbol_is_found_in_every_file_of_the_project() {
     window.keys("ctrl-t");
     let names = |window: &mut Window| {
         window.read(|this| {
-            let items = &this.palette.as_ref().expect("the list").items;
-            items
-                .iter()
-                .map(|item| item.text.clone())
+            let count = this.palette.as_ref().expect("the list").rows.len();
+            (0..count)
+                .filter_map(|index| Some(this.offered(index)?.text))
                 .collect::<Vec<_>>()
         })
     };
-    assert!(names(&mut window).is_empty(), "nothing is typed yet");
+    assert_eq!(
+        names(&mut window),
+        ["Berth", "Berth", "release", "HarborWindow"],
+        "all of them before anything is typed"
+    );
     window.type_in("hwin");
     assert_eq!(names(&mut window), ["HarborWindow"]);
     window.keys("ctrl-a");

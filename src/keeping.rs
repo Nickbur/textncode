@@ -26,6 +26,8 @@ pub struct KeptText {
     pub index: usize,
     /// The number of the tab in its window.
     pub tab: u64,
+    /// One of the two texts of a comparison of files.
+    pub side: Option<usize>,
     pub text: Unsaved,
 }
 
@@ -135,6 +137,10 @@ impl State {
                 .groups
                 .get_mut(kept.group)
                 .and_then(|group| group.get_mut(kept.index));
+            let tab = match kept.side {
+                Some(side) => tab.and_then(|tab| tab.sides.get_mut(side)),
+                None => tab,
+            };
             if let (Some(written), Some(tab)) = (written, tab) {
                 tab.unsaved = Some(written.name.clone());
                 self.written.insert(kept.tab, written);
@@ -331,6 +337,7 @@ mod tests {
             group: 0,
             index,
             tab,
+            side: None,
             text: Unsaved::Whole(Rope::from(text)),
         }
     }
@@ -421,6 +428,7 @@ mod tests {
                 group: 0,
                 index: 0,
                 tab: 3,
+                side: None,
                 text: Unsaved::Parts(document.text().clone(), news),
             };
             name = kept(&keeper, vec![part])[0].clone().unwrap();

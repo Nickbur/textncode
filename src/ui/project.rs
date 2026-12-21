@@ -116,12 +116,14 @@ impl Project {
     }
 }
 
+/// Which files hide under which, in the tree and in the lists of git.
 pub(super) fn nesting(settings: &Settings) -> Nesting {
-    if settings.nest {
-        Nesting::new(&settings.nesting)
+    let rules = if settings.nest {
+        settings.nesting.as_str()
     } else {
-        Nesting::default()
-    }
+        ""
+    };
+    Nesting::new(rules, settings.nest_tests)
 }
 
 impl Workbench {
@@ -299,10 +301,17 @@ impl Workbench {
         let folder = folder
             .canonicalize()
             .map_or(folder, |path| crate::files::plain(&path));
-        let project = Project::new(folder.clone(), config::settings(cx));
-        self.project = Some(project);
         self.section = Section::Files;
         self.sidebar = true;
+        let shown = self.project.as_ref().map(|project| &project.folder);
+        if shown == Some(&folder) {
+            // The program was started with a folder it had open: what is open
+            // in its tree stays so.
+            cx.notify();
+            return;
+        }
+        let project = Project::new(folder.clone(), config::settings(cx));
+        self.project = Some(project);
         self.search.clear();
         let data = &config::shared(cx).read(cx).data;
         self.search.recent = crate::remembered::of(data, &folder).searches;
@@ -585,6 +594,8 @@ impl Workbench {
     pub(super) fn count_marks(&mut self, cx: &mut Context<Self>) {
         let wanted: Vec<_> = self
             .tabs()
+            // The sides of a comparison are colored by it, not by git.
+            .filter(|tab| !matches!(tab.content, Content::Pair(_)))
             .filter_map(|tab| {
                 let text = tab.text_tab().filter(|text| text.stale)?;
                 let rope = text.editor.read(cx).text().clone();

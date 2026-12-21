@@ -1,10 +1,10 @@
 //! The list behind `#`: what all files of the project define (spec 6.3).
 
 use super::Workbench;
-use super::palette::{Choice, Item, Offer, ROWS};
+use super::palette::{Choice, Item, Offer, Rows};
 use super::project::under;
-use crate::files::symbols::Index;
-use crate::text::fuzzy;
+use crate::files::symbols::{Index, Symbol};
+use crate::text::fuzzy::{self, Fit};
 use gpui_kit::*;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -61,21 +61,25 @@ impl Workbench {
         .detach();
     }
 
-    pub(super) fn project_symbol_items(&self, query: &str) -> Vec<Item> {
-        let Some(project) = self.project.as_ref().filter(|_| !query.trim().is_empty()) else {
-            return Vec::new();
+    pub(super) fn project_symbol_rows(&self, query: &str) -> Rows {
+        let Some(project) = &self.project else {
+            return Rows::Items(Vec::new());
         };
-        let symbols = project.symbols.index.all();
-        fuzzy::rank(query, symbols.iter().map(|(_, symbol)| &*symbol.name), ROWS)
-            .into_iter()
-            .map(|(index, fit)| {
-                let (file, symbol) = symbols[index];
-                let place = Choice::Place(under(&project.folder, file), symbol.line as usize);
-                Item::new(&*symbol.name, place)
-                    .at(&fit.at)
-                    .note(format!("{} in {file}", symbol.kind))
-            })
-            .collect()
+        let index = project.symbols.index.clone();
+        let symbols = index.all();
+        let fits = fuzzy::rank(query, symbols.iter().map(|(_, symbol)| &*symbol.name));
+        Rows::Symbols(index, fits)
+    }
+
+    pub(super) fn project_symbol(
+        &self,
+        (file, symbol): (&str, &Symbol),
+        fit: &Fit,
+    ) -> Option<Item> {
+        let folder = &self.project.as_ref()?.folder;
+        let place = Choice::Place(under(folder, file), symbol.line as usize);
+        let item = Item::new(&*symbol.name, place).at(&fit.at);
+        Some(item.note(format!("{} in {file}", symbol.kind)))
     }
 
     /// Why the list is empty.
@@ -83,7 +87,7 @@ impl Workbench {
         match &self.project {
             None => "Open a folder to find what its files define",
             Some(project) if project.symbols.read.is_none() => "Reading the files...",
-            Some(_) if query == "#" => "Type a part of a name",
+            Some(_) if query == "#" => "No symbols in this project",
             Some(_) => "Nothing fits",
         }
     }

@@ -88,6 +88,41 @@ fn every_folder_has_its_window() {
 }
 
 #[test]
+fn the_first_launch_compares_in_the_window_it_opens() {
+    let folder = Folder::new("receive-compare");
+    let paths = vec![folder.write("a.rs", "a\n"), folder.write("b.rs", "b\n")];
+    let data = folder.0.join("data");
+    std::fs::create_dir_all(&data).unwrap();
+    let app = TestAppContext::single();
+    app.update(|cx| {
+        gpui_kit::init(cx);
+        config::install(data, cx);
+        config::update(cx, |settings| settings.fetch_seconds = 0);
+        let how = crate::instance::Comparing::Now;
+        let wish = Wish::Compare {
+            paths,
+            how,
+            wait: None,
+        };
+        restore_windows(Vec::new(), false, Some(wish), cx);
+    });
+    app.run_until_parked();
+    let titles = app.update(|cx| {
+        let windows = workbenches(cx);
+        let titles = windows.iter().map(|window| {
+            let tabs = window.read(cx).tabs().map(super::super::tabs::Tab::title);
+            tabs.collect::<Vec<_>>()
+        });
+        titles.collect::<Vec<_>>()
+    });
+    assert_eq!(
+        titles,
+        [vec!["a.rs - b.rs".to_string()]],
+        "one window, no empty tab"
+    );
+}
+
+#[test]
 fn all_windows_come_back_with_their_folders() {
     let (mut window, other) = two_folders("receive-again");
     window.open("a.txt");
@@ -104,7 +139,7 @@ fn all_windows_come_back_with_their_folders() {
         gpui_kit::init(cx);
         config::install(data.clone(), cx);
         config::update(cx, |settings| settings.fetch_seconds = 0);
-        restore_windows(vec![third], false, cx);
+        restore_windows(vec![third], false, None, cx);
     });
     app.run_until_parked();
     let told = app.update(|cx| {

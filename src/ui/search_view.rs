@@ -21,7 +21,7 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
@@ -183,12 +183,21 @@ impl Workbench {
         cx.notify();
     }
 
-    /// The search with a folder filled in, to look only there.
-    pub(super) fn search_in(&mut self, folder: &Path, window: &mut Window, cx: &mut Context<Self>) {
+    /// The search with folders and files filled in, to look only there.
+    pub(super) fn search_in(
+        &mut self,
+        places: &[PathBuf],
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let Some(project) = &self.project else {
             return;
         };
-        let place = within(&project.folder, folder);
+        let place = places
+            .iter()
+            .map(|place| within(&project.folder, place))
+            .collect::<Vec<_>>()
+            .join(", ");
         self.search
             .include
             .update(cx, |input, cx| input.set_value(place, window, cx));

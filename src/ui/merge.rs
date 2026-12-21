@@ -97,6 +97,9 @@ pub(crate) struct MergeTab {
     pub dirty: bool,
     /// The name of a branch for "theirs".
     incoming: String,
+    /// Three files compared outside git (spec 18.5): where the result goes,
+    /// and the names of the left, the right and the base.
+    pub target: Option<(PathBuf, [String; 3])>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -145,7 +148,7 @@ impl Workbench {
         cx.spawn_in(window, async move |this, cx| {
             let versions = reading.await;
             let _ = this.update_in(cx, |this, window, cx| match versions {
-                Some(versions) => this.add_merge(name, versions, window, cx),
+                Some(versions) => this.add_merge(name, versions, None, window, cx),
                 // Deleted on one side: there is no file to merge into.
                 None => this.notify(
                     "One side deleted this file: choose Ours or Theirs in the list",
@@ -157,10 +160,69 @@ impl Workbench {
         .detach();
     }
 
+    /// Three files: the left and the right against the base, the result
+    /// written to `result`, or to the left file.
+    pub(super) fn merge_three(
+        &mut self,
+        sides: Vec<PathBuf>,
+        result: Option<PathBuf>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let [left, right, base] = <[PathBuf; 3]>::try_from(sides).unwrap_or_default();
+        let target = result.unwrap_or_else(|| left.clone());
+        let names = [&left, &right, &base].map(|path| crate::files::name_of(path));
+        let reading = cx.background_spawn({
+            let names = names.clone();
+            async move {
+                let read = |path: &Path| -> Option<encoding::Decoded> {
+                    Some(encoding::decode(&std::fs::read(path).ok()?, Charset::UTF8))
+                };
+                let (left, right, base) = (read(&left)?, read(&right)?, read(&base)?);
+                let (text, _) = crate::text::three::merged(
+                    &base.text,
+                    &left.text,
+                    &right.text,
+                    &crate::text::three::Names {
+                        left: &names[0],
+                        base: &names[2],
+                        right: &names[1],
+                    },
+                );
+                let format = left.format;
+                Some(Versions {
+                    base: base.text,
+                    ours: left.text,
+                    theirs: right.text,
+                    file: encoding::Decoded {
+                        text,
+                        format,
+                        lossy: false,
+                    },
+                })
+            }
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let versions = reading.await;
+            let _ = this.update_in(cx, |this, window, cx| match versions {
+                Some(versions) => {
+                    let name = crate::files::name_of(&target);
+                    this.add_merge(name, versions, Some((target, names)), window, cx);
+                }
+                None => {
+                    this.let_waiting_go();
+                    this.notify("One of the three files can't be read", None, cx);
+                }
+            });
+        })
+        .detach();
+    }
+
     fn add_merge(
         &mut self,
         name: String,
         versions: Versions,
+        target: Option<(PathBuf, [String; 3])>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -229,6 +291,7 @@ impl Workbench {
             current: 0,
             dirty: false,
             incoming,
+            target,
             _subscriptions: vec![typed],
         };
         tab.count(&versions.file.text);
@@ -335,7 +398,10 @@ impl Workbench {
         let Some(Content::Merge(merge)) = self.tab(id).map(|tab| &tab.content) else {
             return false;
         };
-        let path = super::project::under(&merge.root, &merge.name);
+        let path = match &merge.target {
+            Some((target, _)) => target.clone(),
+            None => super::project::under(&merge.root, &merge.name),
+        };
         let text = merge.result.read(cx).text().to_string();
         let saved = crate::files::disk::save(&path, &text, merge.format);
         match saved {
@@ -365,6 +431,13 @@ impl Workbench {
             self.notify("Some conflicts are left in the result", None, cx);
             return;
         }
+        // Outside git there is nothing to tell: the file is saved.
+        if merge.target.is_some() {
+            if self.save_merge(id, cx) {
+                self.close_now(&[id], window, cx);
+            }
+            return;
+        }
         if self.save_merge(id, cx) {
             self.close_now(&[id], window, cx);
             self.show_changes(cx);
@@ -385,7 +458,10 @@ impl Workbench {
             .tabs()
             .filter_map(|tab| match &tab.content {
                 Content::Merge(merge)
-                    if merge.root == root && !merge.dirty && !left.contains(&merge.name) =>
+                    if merge.target.is_none()
+                        && merge.root == root
+                        && !merge.dirty
+                        && !left.contains(&merge.name) =>
                 {
                     Some(tab.id)
                 }
@@ -481,11 +557,19 @@ impl Workbench {
                 .child(button("Take both", cx).on_click(act(Take::Both)))
             })
             .child(
-                main_button("Mark as resolved", false, cx)
-                    .when(left > 0, |button| inactive(button, cx))
-                    .on_click(
-                        cx.listener(move |this, _, window, cx| this.finish_merge(id, window, cx)),
-                    ),
+                main_button(
+                    if merge.target.is_some() {
+                        "Save and close"
+                    } else {
+                        "Mark as resolved"
+                    },
+                    false,
+                    cx,
+                )
+                .when(left > 0, |button| inactive(button, cx))
+                .on_click(
+                    cx.listener(move |this, _, window, cx| this.finish_merge(id, window, cx)),
+                ),
             );
         let pane = |title: String, editor: &Entity<EditorState>, readonly: bool| {
             div()
@@ -507,21 +591,28 @@ impl Workbench {
                 )
         };
         let line = || div().w(px(1.)).h_full().flex_none().bg(hsla(p.line));
+        let [ours, base, theirs] = match &merge.target {
+            Some((_, [left, right, base])) => [
+                format!("Left: {left}"),
+                format!("Base: {base}"),
+                format!("Right: {right}"),
+            ],
+            None => [
+                format!("Ours: {branch}"),
+                "Before both".into(),
+                format!("Theirs: {}", merge.incoming),
+            ],
+        };
         let sides = div()
             .flex_1()
             .min_h_0()
             .flex()
-            .child(pane(format!("Ours: {branch}"), &merge.ours, true))
+            .child(pane(ours, &merge.ours, true))
             .when(merge.show_base, |row| {
-                row.child(line())
-                    .child(pane("Before both".into(), &merge.base, true))
+                row.child(line()).child(pane(base, &merge.base, true))
             })
             .child(line())
-            .child(pane(
-                format!("Theirs: {}", merge.incoming),
-                &merge.theirs,
-                true,
-            ));
+            .child(pane(theirs, &merge.theirs, true));
         div()
             .flex_1()
             .min_h_0()

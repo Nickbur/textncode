@@ -3,13 +3,14 @@
 use super::act::Act;
 use super::command::{Cmd, Do, Run};
 use super::controls::{
-    button, change_colour, change_letter, drawing, file_icon, folder_icon, hint, icon_button,
+    button, change_colour, change_letter, file_icon, folder_icon, hint, icon_button,
 };
 use super::tabs::reveal_label;
 use super::theme::{hsla, palette, u};
 use super::{Workbench, config};
-use crate::files::name_of;
+use crate::files::choice::{Choice, topmost};
 use crate::files::tree::Row;
+use crate::files::{counted, counted_paths, name_of, relative};
 use crate::settings::TreeOrder;
 
 use gpui_kit::component::native_menu::NativeMenu;
@@ -24,14 +25,41 @@ use std::rc::Rc;
 pub(super) const SEARCH_HERE: &str = "Search in this folder";
 pub(super) const TERMINAL_HERE: &str = "Open terminal in this folder";
 
-#[derive(Default)]
 pub(super) struct TreeView {
-    scroll: UniformListScrollHandle,
+    /// The tree has the keys for cutting, copying and pasting files.
+    pub(super) focus: FocusHandle,
+    pub(super) scroll: UniformListScrollHandle,
     /// A row to bring into view with the next frame.
     reveal: Option<PathBuf>,
+    pub(super) choice: Choice,
+    /// The mouse button went down with Ctrl or Shift held, so neither a click
+    /// nor a drag follows.
+    choosing: bool,
+    /// What `Ctrl+Z` takes back, the last at the end.
+    pub(super) done: Vec<super::tree_keys::Done>,
+    /// What is done now undoes something, and is not kept for undoing.
+    pub(super) undoing: bool,
+    /// The tree had the keys when a question came, and gets them back.
+    pub(super) keys_before: bool,
 }
 
-/// A file or a folder on its way to another one.
+impl TreeView {
+    pub(super) fn new(cx: &mut App) -> TreeView {
+        TreeView {
+            focus: cx.focus_handle(),
+            scroll: UniformListScrollHandle::default(),
+            reveal: None,
+            choice: Choice::default(),
+            choosing: false,
+            done: Vec::new(),
+            undoing: false,
+            keys_before: false,
+        }
+    }
+}
+
+/// A row on its way to a folder. The chosen ones go with it if it is one of
+/// them.
 #[derive(Clone)]
 pub(super) struct DraggedPath {
     path: PathBuf,
@@ -69,22 +97,101 @@ fn view_menu(cx: &App) -> NativeMenu {
         )
 }
 
+/// Whether a press with these keys chooses a row instead of opening it.
+fn chooses(with: Modifiers, cx: &App) -> bool {
+    with.shift || with.secondary(cx)
+}
+
+/// Cut and copy a file or a folder, and paste into it. Pasting waits for files
+/// on the clipboard.
+fn clipboard_acts(paths: &[PathBuf], here: &Path, what: &str) -> Vec<(String, Act)> {
+    vec![
+        (format!("Cut{what}"), Act::CutFiles(paths.to_vec())),
+        (format!("Copy{what}"), Act::CopyFiles(paths.to_vec())),
+        ("Paste".into(), Act::PasteInto(here.to_path_buf())),
+        (format!("Duplicate{what}"), Act::Duplicate(paths.to_vec())),
+    ]
+}
+
+/// Add acts to a menu; pasting is offered only while the clipboard holds
+/// files.
+fn with_acts(menu: NativeMenu, acts: Vec<(String, Act)>, can_paste: bool) -> NativeMenu {
+    acts.into_iter().fold(menu, |menu, (label, act)| {
+        let is_off = matches!(act, Act::PasteInto(_)) && !can_paste;
+        menu.menu_with_disabled(label, is_off, Box::new(Do(act)))
+    })
+}
+
+fn can_paste() -> bool {
+    crate::files::clipboard::held().is_some_and(|held| !held.paths.is_empty())
+}
+
+/// What the menu of several chosen files and folders offers, in groups. The
+/// row of the menu is where a paste goes.
+fn acts_on(chosen: &[PathBuf], here: &Path, root: &Path) -> Vec<Vec<(String, Act)>> {
+    let files: Vec<PathBuf> = chosen
+        .iter()
+        .filter(|path| !path.is_dir())
+        .cloned()
+        .collect();
+    // Two or three of one kind can be compared.
+    let folders = chosen.len() - files.len();
+    let compare = match chosen.len() {
+        2 | 3 if folders == 0 || files.is_empty() => Some((
+            format!("Compare {}", counted_paths(chosen)),
+            Act::Compare(chosen.to_vec()),
+        )),
+        _ => None,
+    };
+    let open = (!files.is_empty()).then(|| {
+        (
+            format!("Open {}", counted_paths(&files)),
+            Act::OpenAll(files),
+        )
+    });
+    let lines = |name: &dyn Fn(&Path) -> String| {
+        let names: Vec<String> = chosen.iter().map(|path| name(path)).collect();
+        Act::Copy(names.join("\n"))
+    };
+    let (all, count) = (counted_paths(chosen), chosen.len());
+    // What lies in a chosen folder goes with it.
+    let highest = topmost(chosen);
+    let what = format!(" {all}");
+    vec![
+        open.into_iter().chain(compare).collect(),
+        vec![(format!("Search in {all}"), Act::SearchIn(highest.clone()))],
+        clipboard_acts(&highest, here, &what),
+        vec![
+            (
+                format!("Copy {}", counted(count, "path", "paths")),
+                lines(&|path| path.to_string_lossy().into_owned()),
+            ),
+            (
+                format!("Copy {}", counted(count, "relative path", "relative paths")),
+                lines(&|path| relative(root, path)),
+            ),
+        ],
+        vec![(format!("Delete {all}"), Act::Delete(highest))],
+    ]
+}
+
 impl Workbench {
     /// Open the folders above the active file and scroll to it.
     pub(super) fn follow(&mut self, path: &Path) {
+        self.tree.choice.came_to_front(path);
         if let Some(project) = &mut self.project {
             project.tree.reveal(path);
             self.tree.reveal = Some(path.to_path_buf());
         }
     }
 
-    /// Open a folder of the tree and bring it into view.
+    /// Bring something into view in the tree, a folder with what is in it.
     pub(super) fn show_in_tree(&mut self, path: &Path, cx: &mut Context<Self>) {
         self.section = super::Section::Files;
         self.sidebar = true;
         self.follow(path);
-        if let Some(project) = &mut self.project {
-            project.tree.reveal(&path.join("."));
+        if let Some(project) = self.project.as_mut().filter(|_| path.is_dir()) {
+            project.tree.show_inside(path);
         }
         cx.notify();
     }
@@ -115,8 +222,7 @@ impl Workbench {
         }
     }
 
-    /// Something of the tree, or a file from the system, was dropped on a
-    /// folder.
+    /// A row of the tree was dropped on a folder.
     fn move_into(
         &mut self,
         path: &Path,
@@ -124,10 +230,142 @@ impl Workbench {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let there = path.parent() == Some(folder) || folder.starts_with(path);
-        if !there && let Some(name) = path.file_name() {
-            let act = Act::Move(path.to_path_buf(), folder.join(name));
-            self.act(act, window, cx);
+        if self.tree.choosing {
+            return;
+        }
+        // Ctrl+Z after a drag is about the files.
+        self.give_keys_to_tree(window, cx);
+        let mut paths = topmost(&self.with_chosen(path));
+        // Some may be there already, and a folder can't go into itself.
+        paths.retain(|path| path.parent() != Some(folder) && !folder.starts_with(path));
+        if !paths.is_empty() {
+            self.act(Act::Move(paths, folder.to_path_buf()), window, cx);
+        }
+    }
+
+    // Choosing several rows
+
+    /// What something done to a row is about: all chosen ones from the top
+    /// down if it is among them, or it alone.
+    pub(super) fn with_chosen(&self, path: &Path) -> Vec<PathBuf> {
+        if self.tree.choice.has(path) {
+            self.chosen_paths()
+        } else {
+            vec![path.to_path_buf()]
+        }
+    }
+
+    /// The chosen rows from the top down.
+    pub(super) fn chosen_paths(&self) -> Vec<PathBuf> {
+        let Some(project) = self
+            .project
+            .as_ref()
+            .filter(|_| !self.tree.choice.is_empty())
+        else {
+            return Vec::new();
+        };
+        let rows = project.tree.rows().into_iter().map(|row| row.path);
+        rows.filter(|path| self.tree.choice.has(path)).collect()
+    }
+
+    /// Whether rows are marked as chosen on the screen.
+    pub(super) fn shows_choice(&self) -> bool {
+        let is_shown = self.sidebar && self.section == super::Section::Files;
+        is_shown && !self.tree.choice.is_empty()
+    }
+
+    /// The button goes down on a row. With Ctrl or Shift this is all that
+    /// happens: a click would be lost when the hand slips by two pixels.
+    fn press_row(
+        &mut self,
+        path: &Path,
+        with: Modifiers,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.tree.choosing = chooses(with, cx);
+        if !self.tree.choosing {
+            return;
+        }
+        self.give_keys_to_tree(window, cx);
+        if !with.shift {
+            self.tree.choice.add(path);
+        } else if let Some(project) = &self.project {
+            self.tree.choice.reach(path, &project.tree.rows());
+        }
+        cx.notify();
+    }
+
+    fn click_row(
+        &mut self,
+        path: &Path,
+        is_folder: bool,
+        clicks: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.tree.choosing {
+            return;
+        }
+        self.tree.choice.click(path, is_folder);
+        if !is_folder {
+            self.open(path, clicks < 2, window, cx);
+            return;
+        }
+        // A folder is where the next paste goes.
+        self.give_keys_to_tree(window, cx);
+        if let Some(project) = &mut self.project {
+            project.tree.toggle(path);
+            self.settle(window, cx);
+        }
+        cx.notify();
+    }
+
+    fn end_choice(&mut self, cx: &mut Context<Self>) {
+        self.tree.choice.end();
+        cx.notify();
+    }
+
+    pub(super) fn open_all(
+        &mut self,
+        paths: &[PathBuf],
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.end_choice(cx);
+        for path in paths {
+            self.open(path, false, window, cx);
+        }
+    }
+
+    /// The menu of a row, or of everything chosen if the row belongs to it.
+    fn row_menu(
+        &mut self,
+        path: PathBuf,
+        is_folder: bool,
+        at: Point<Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let chosen = self.with_chosen(&path);
+        if let Some(project) = self.project.as_ref().filter(|_| chosen.len() > 1) {
+            let groups = acts_on(&chosen, &path, &project.folder).into_iter();
+            let can_paste = can_paste();
+            let menu = groups.fold(NativeMenu::new(), |menu, group| {
+                let is_first = menu.is_empty() || group.is_empty();
+                let menu = if is_first { menu } else { menu.separator() };
+                with_acts(menu, group, can_paste)
+            });
+            menu.show(at, window, cx);
+            return;
+        }
+        if !self.tree.choice.has(&path) {
+            self.end_choice(cx);
+        }
+        if is_folder {
+            self.folder_menu(path, at, window, cx);
+        } else {
+            self.file_menu(path, at, window, cx);
         }
     }
 
@@ -138,7 +376,7 @@ impl Workbench {
         }
     }
 
-    pub(super) fn files_sidebar(&mut self, _: &mut Window, cx: &mut Context<Self>) -> Div {
+    pub(super) fn files_sidebar(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Div {
         let column = div().size_full().flex().flex_col();
         let Some(project) = &self.project else {
             return column
@@ -147,6 +385,8 @@ impl Workbench {
         };
         let folder = project.folder.clone();
         let rows = Rc::new(project.tree.rows());
+        self.tree.choice.keep(&rows);
+        let has_keys = self.tree_has_keys(window);
         if let Some(path) = self.tree.reveal.take()
             && let Some(index) = rows.iter().position(|row| row.path == path)
         {
@@ -190,7 +430,7 @@ impl Workbench {
             cx.processor(move |this, range: std::ops::Range<usize>, _, cx| {
                 rows[range]
                     .iter()
-                    .map(|row| this.tree_row(row, cx))
+                    .map(|row| this.tree_row(row, has_keys, cx))
                     .collect::<Vec<_>>()
             }),
         )
@@ -200,16 +440,31 @@ impl Workbench {
         let open_files = self.open_files(cx);
         let area = div()
             .id("tree-area")
+            .track_focus(&self.tree.focus)
+            .key_context("Tree")
             .flex_1()
             .min_h_0()
             .relative()
             .py(u(4.))
             .on_mouse_down(
-                MouseButton::Right,
-                cx.listener(move |this, event: &MouseDownEvent, window, cx| {
-                    this.folder_menu(folder.clone(), event.position, window, cx);
+                MouseButton::Left,
+                cx.listener(|this, _, window, cx| {
+                    this.tree.choice.leave();
+                    this.give_keys_to_tree(window, cx);
+                    cx.notify();
                 }),
             )
+            .on_mouse_down(MouseButton::Right, {
+                let folder = folder.clone();
+                cx.listener(move |this, event: &MouseDownEvent, window, cx| {
+                    this.end_choice(cx);
+                    this.folder_menu(folder.clone(), event.position, window, cx);
+                })
+            })
+            .on_drop(cx.listener(move |this, paths: &ExternalPaths, window, cx| {
+                cx.stop_propagation();
+                this.drop_files(paths.paths().to_vec(), folder.clone(), window, cx);
+            }))
             .child(list)
             .vertical_scrollbar(&scroll);
         column.child(head).child(area).children(open_files)
@@ -233,11 +488,25 @@ impl Workbench {
             }))
     }
 
-    fn tree_row(&self, row: &Row, cx: &mut Context<Self>) -> Stateful<Div> {
+    /// A row. While the tree has the keys, the one they are about has a frame.
+    fn tree_row(&self, row: &Row, has_keys: bool, cx: &mut Context<Self>) -> Stateful<Div> {
         let p = palette(cx);
         let path = row.path.clone();
         let mark = self.mark_of(&path);
-        let active = self.active_tab().and_then(|tab| tab.path()) == Some(path.as_path());
+        let choice = &self.tree.choice;
+        let chosen = choice.has(&path);
+        // Only what is chosen is marked, so nobody takes the open file for a
+        // part of it.
+        let active = choice.is_empty()
+            && self.active_tab().and_then(|tab| tab.path()) == Some(path.as_path());
+        let marked = chosen || active;
+        let is_current = has_keys && choice.current() == Some(path.as_path());
+        let is_cut = super::pasting::is_cut(&path, cx);
+        let dragged = if chosen && choice.len() > 1 {
+            counted(choice.len(), "item", "items").into()
+        } else {
+            row.name.clone().into()
+        };
         let colour = match mark {
             _ if row.ignored => hsla(p.muted).opacity(0.7),
             Some(mark) => change_colour(mark, cx),
@@ -271,8 +540,20 @@ impl Workbench {
             .link
             .as_ref()
             .map(|to| format!("Leads to {}", to.display()));
+        // A closed file says with a dot that something under it changed.
+        let hidden = row.hidden.iter().find_map(|path| self.mark_of(path));
+        let dot = |colour: Hsla| {
+            div()
+                .size(u(5.))
+                .mr(u(3.))
+                .flex_none()
+                .rounded_full()
+                .bg(colour.opacity(0.6))
+        };
+        let hidden_name = format!("hidden.{}", row.name);
         let selector = format!("tree.{}", row.name);
         let arrow_name = format!("arrow.{}", row.name);
+        let arrow = super::change_rows::arrow_place(opens.then_some(open), arrow_name, cx);
         div()
             .id(SharedString::from(path.to_string_lossy().into_owned()))
             .debug_selector(move || selector)
@@ -285,75 +566,83 @@ impl Workbench {
             .gap(u(4.))
             .text_color(colour)
             .when_some(link, |view, link| view.tooltip(hint(link)))
-            .when(active, |view| view.bg(p.chosen()))
-            .when(!active, |view| view.hover(move |style| style.bg(p.hover())))
+            .relative()
+            .when(is_cut, |view| view.opacity(0.5))
+            .when(is_current, |view| {
+                view.child(
+                    div()
+                        .absolute()
+                        .inset_0()
+                        .border_1()
+                        .border_color(hsla(p.accent).opacity(0.7)),
+                )
+            })
+            .when(marked, |view| view.bg(p.chosen()))
+            .when(!marked, |view| view.hover(move |style| style.bg(p.hover())))
             .cursor_pointer()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener({
+                    let path = path.clone();
+                    move |this, event: &MouseDownEvent, window, cx| {
+                        cx.stop_propagation();
+                        this.press_row(&path, event.modifiers, window, cx);
+                    }
+                }),
+            )
             .on_click(cx.listener({
                 let path = path.clone();
                 move |this, event: &ClickEvent, window, cx| {
-                    if folder {
-                        if let Some(project) = &mut this.project {
-                            project.tree.toggle(&path);
-                        }
-                        this.settle(window, cx);
-                        cx.notify();
-                    } else {
-                        this.open(&path, event.click_count() < 2, window, cx);
-                    }
+                    this.click_row(&path, folder, event.click_count(), window, cx);
                 }
             }))
             .on_mouse_down(
                 MouseButton::Right,
                 cx.listener(move |this, event: &MouseDownEvent, window, cx| {
                     cx.stop_propagation();
-                    if folder {
-                        this.folder_menu(path.clone(), event.position, window, cx);
-                    } else {
-                        this.file_menu(path.clone(), event.position, window, cx);
-                    }
+                    this.row_menu(path.clone(), folder, event.position, window, cx);
                 }),
             )
             .on_drag(
                 DraggedPath {
                     path: row.path.clone(),
-                    name: row.name.clone().into(),
+                    name: dragged,
                 },
                 |dragged, _, _, cx| cx.new(|_| dragged.clone()),
             )
             .drag_over::<DraggedPath>(move |style, _, _, _| style.bg(p.chosen()))
+            .drag_over::<ExternalPaths>(move |style, _, _, _| style.bg(p.chosen()))
+            .on_drop(cx.listener({
+                let target = target.clone();
+                move |this, paths: &ExternalPaths, window, cx| {
+                    cx.stop_propagation();
+                    this.drop_files(paths.paths().to_vec(), target.clone(), window, cx);
+                }
+            }))
             .on_drop(cx.listener(move |this, dragged: &DraggedPath, window, cx| {
                 cx.stop_propagation();
                 this.move_into(&dragged.path, &target, window, cx);
             }))
-            .child(
-                div()
-                    .id("arrow")
-                    .size(u(14.))
-                    .flex_none()
-                    .when(opens, |place| {
-                        let arrow = if open {
-                            "chevron-down"
-                        } else {
-                            "chevron-right"
-                        };
-                        place
-                            .debug_selector(move || arrow_name)
-                            .on_click(toggle)
-                            .child(drawing(arrow, 14., hsla(p.muted)))
-                    }),
-            )
+            .child(arrow.when(opens, |arrow| {
+                arrow
+                    .on_mouse_down(MouseButton::Left, |event, _, cx| {
+                        // The arrow opens a folder while others are chosen.
+                        if chooses(event.modifiers, cx) {
+                            cx.stop_propagation();
+                        }
+                    })
+                    .on_click(toggle)
+            }))
             .child(icon.when(row.ignored, |icon| icon.opacity(0.5)))
             .child(div().flex_1().min_w_0().truncate().child(row.name.clone()))
+            .children(
+                hidden.map(|mark| dot(change_colour(mark, cx)).debug_selector(move || hidden_name)),
+            )
             .children(mark.map(|mark| {
                 if folder {
                     // The folder says that something inside changed, the file
                     // says what.
-                    div()
-                        .size(u(5.))
-                        .mr(u(3.))
-                        .flex_none()
-                        .rounded_full()
-                        .bg(colour.opacity(0.6))
+                    dot(colour)
                 } else {
                     change_letter(mark, cx)
                 }
@@ -372,13 +661,23 @@ impl Workbench {
         };
         let is_root = project.folder == folder;
         let act = |act: Act| Box::new(Do(act));
-        let mut menu = NativeMenu::new()
+        let menu = NativeMenu::new()
             .menu("New file...", act(Act::NewFile(folder.clone())))
             .menu("New folder...", act(Act::NewFolder(folder.clone())))
             .separator()
-            .menu(SEARCH_HERE, act(Act::SearchIn(folder.clone())))
+            .menu(SEARCH_HERE, act(Act::SearchIn(vec![folder.clone()])))
             .menu(TERMINAL_HERE, act(Act::Terminal(folder.clone())))
-            .separator()
+            .separator();
+        let mut acts = clipboard_acts(std::slice::from_ref(&folder), &folder, "");
+        // The project itself is only pasted into.
+        acts.retain(|(_, act)| !is_root || matches!(act, Act::PasteInto(_)));
+        let menu = with_acts(menu, acts, can_paste()).separator();
+        let menu = if is_root {
+            menu
+        } else {
+            Self::comparing_items(menu, &folder, cx).separator()
+        };
+        let mut menu = menu
             .menu(
                 "Open in a new window",
                 act(Act::OpenFolderAside(folder.clone())),
@@ -400,7 +699,7 @@ impl Workbench {
         } else {
             menu = menu
                 .menu("Rename...", act(Act::Rename(folder.clone())))
-                .menu("Delete", act(Act::Delete(folder)));
+                .menu("Delete", act(Act::Delete(vec![folder])));
         }
         menu.show(at, window, cx);
     }
@@ -433,20 +732,44 @@ impl Workbench {
         let relative = self
             .project
             .as_ref()
-            .map(|project| crate::files::relative(&project.folder, &path));
+            .map(|project| relative(&project.folder, &path));
+        let acts = clipboard_acts(std::slice::from_ref(&path), &path, "");
+        let menu = with_acts(menu, acts, can_paste()).separator();
+        Self::comparing_items(menu, &path, cx)
+            .separator()
+            .menu(
+                "Copy path",
+                act(Act::Copy(path.to_string_lossy().into_owned())),
+            )
+            .menu(
+                "Copy relative path",
+                act(Act::Copy(relative.unwrap_or_default())),
+            )
+            .menu(reveal_label(), act(Act::Reveal(path.clone())))
+            .separator()
+            .menu("Rename...", act(Act::Rename(path.clone())))
+            .menu("Delete", act(Act::Delete(vec![path])))
+            .show(at, window, cx);
+    }
+
+    /// `Choose for comparing`, and `Compare with the chosen` once something
+    /// else is chosen.
+    fn comparing_items(menu: NativeMenu, path: &Path, cx: &App) -> NativeMenu {
+        let act = |act: Act| Box::new(Do(act));
+        let chosen = Self::chosen_for_comparing(cx).filter(|chosen| chosen != path);
+        let label = match &chosen {
+            Some(chosen) => format!("Compare with {}", name_of(chosen)),
+            None => "Compare with the chosen".to_string(),
+        };
         menu.menu(
-            "Copy path",
-            act(Act::Copy(path.to_string_lossy().into_owned())),
+            "Choose for comparing",
+            act(Act::ChooseForComparing(path.to_path_buf())),
         )
-        .menu(
-            "Copy relative path",
-            act(Act::Copy(relative.unwrap_or_default())),
+        .menu_with_disabled(
+            label,
+            chosen.is_none(),
+            act(Act::CompareWithChosen(path.to_path_buf())),
         )
-        .menu(reveal_label(), act(Act::Reveal(path.clone())))
-        .separator()
-        .menu("Rename...", act(Act::Rename(path.clone())))
-        .menu("Delete", act(Act::Delete(path)))
-        .show(at, window, cx);
     }
 
     pub(super) fn open_aside(&mut self, path: &Path, window: &mut Window, cx: &mut Context<Self>) {
@@ -456,5 +779,79 @@ impl Workbench {
         // The group that is not the active one gets the file.
         self.group = (self.group + 1) % self.groups.len();
         self.open(path, false, window, cx);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::testing::Folder;
+    // The glob of GPUI brings a `test` of its own along.
+    use std::prelude::v1::test;
+
+    #[test]
+    fn the_menu_of_several_rows_is_about_all_of_them() {
+        let folder = Folder::new("menu-of-several");
+        for file in ["docs/map.md", "src/a.rs", "b.rs"] {
+            folder.write(file, "");
+        }
+        let root = &folder.0;
+        let (docs, b) = (root.join("docs"), root.join("b.rs"));
+        let map = docs.join("map.md");
+        let offered = |chosen: &[&PathBuf]| -> Vec<(String, Act)> {
+            let chosen: Vec<PathBuf> = chosen.iter().copied().cloned().collect();
+            acts_on(&chosen, &b, root).into_iter().flatten().collect()
+        };
+        let acts = offered(&[&docs, &map, &b]);
+        let labels: Vec<&str> = acts.iter().map(|(label, _)| label.as_str()).collect();
+        assert_eq!(
+            labels,
+            [
+                "Open 2 files",
+                "Search in 3 items",
+                "Cut 3 items",
+                "Copy 3 items",
+                "Paste",
+                "Duplicate 3 items",
+                "Copy 3 paths",
+                "Copy 3 relative paths",
+                "Delete 3 items"
+            ]
+        );
+        assert!(acts[0].1 == Act::OpenAll(vec![map.clone(), b.clone()]));
+        assert!(acts[1].1 == Act::SearchIn(vec![docs.clone(), b.clone()]));
+        // The folder takes its file along.
+        let highest = vec![docs.clone(), b.clone()];
+        assert!(acts[2].1 == Act::CutFiles(highest.clone()));
+        assert!(acts[3].1 == Act::CopyFiles(highest.clone()));
+        assert!(
+            acts[4].1 == Act::PasteInto(b.clone()),
+            "into the row of the menu"
+        );
+        assert!(acts[5].1 == Act::Duplicate(highest.clone()));
+        let whole = [&docs, &map, &b].map(|path| path.to_string_lossy().into_owned());
+        assert!(acts[6].1 == Act::Copy(whole.join("\n")));
+        assert!(acts[7].1 == Act::Copy("docs\ndocs/map.md\nb.rs".into()));
+        assert!(acts[8].1 == Act::Delete(highest));
+        let folders = offered(&[&docs, &root.join("src")]);
+        assert_eq!(folders[0].0, "Compare 2 folders", "nothing to open");
+        // Two or three of one kind are compared.
+        let a = root.join("src/a.rs");
+        let two = offered(&[&a, &b]);
+        assert!(
+            two[1]
+                == (
+                    "Compare 2 files".into(),
+                    Act::Compare(vec![a.clone(), b.clone()])
+                )
+        );
+        assert_eq!(offered(&[&a, &b, &map])[1].0, "Compare 3 files");
+        assert_eq!(
+            offered(&[&a, &docs])[1].0,
+            "Search in 2 items",
+            "not of one kind"
+        );
+        let four = offered(&[&a, &b, &map, &root.join("src")]);
+        assert_eq!(four[1].0, "Search in 4 items");
     }
 }

@@ -66,6 +66,25 @@ mod registry {
         ("Drive", "%1"),
     ];
 
+    /// The entries for comparing (spec 18.6), on files and on folders: the
+    /// word after the name of the app, the label, the switch, and when
+    /// Explorer offers it. `Single` is for one chosen item only.
+    const COMPARING: [(&str, &str, &str, &str); 3] = [
+        ("compare", "Compare", "--compare", "Player"),
+        ("choose", "Choose for comparing", "--choose", "Single"),
+        (
+            "chosen",
+            "Compare with the chosen",
+            "--compare-with-chosen",
+            "Single",
+        ),
+    ];
+    const COMPARED: [&str; 2] = ["*", "Directory"];
+
+    fn comparing(place: &str, word: &str) -> String {
+        class(&format!(r"{place}\shell\{APP_NAME}.{word}"))
+    }
+
     /// The key `RegisteredApplications` points at.
     pub fn capabilities() -> String {
         format!(r"Software\burakov\{APP_NAME}\Capabilities")
@@ -130,6 +149,24 @@ mod registry {
             let opens = command(exe, word);
             keys.push(Key::new(format!(r"{path}\command"), &[("", &opens)]));
         }
+        for place in COMPARED {
+            for (word, label, switch, model) in COMPARING {
+                let label = if word == "compare" {
+                    format!("{label} with {PRODUCT_NAME}")
+                } else {
+                    label.to_string()
+                };
+                let path = comparing(place, word);
+                let values = [
+                    ("", label.as_str()),
+                    ("Icon", &icon),
+                    ("MultiSelectModel", model),
+                ];
+                keys.push(Key::new(path.clone(), &values));
+                let command = format!("\"{}\" {switch} \"%1\"", exe.display());
+                keys.push(Key::new(format!(r"{path}\command"), &[("", &command)]));
+            }
+        }
         let about = [
             ("ApplicationName", PRODUCT_NAME),
             (
@@ -175,6 +212,11 @@ mod registry {
             removal.keys.push(menu(place));
             removal.if_empty.push(class(&format!(r"{place}\shell")));
             removal.if_empty.push(class(place));
+        }
+        for place in COMPARED {
+            for (word, ..) in COMPARING {
+                removal.keys.push(comparing(place, word));
+            }
         }
         removal.if_empty.push(class("Directory"));
         removal.keys.push(capabilities());
@@ -475,6 +517,7 @@ mod platform {
 mod tests {
     use super::registry::*;
     use super::*;
+    use crate::config::APP_NAME;
     use std::path::Path;
 
     #[test]
@@ -494,6 +537,14 @@ mod tests {
         let menus = keys.iter().filter(|key| key.path.ends_with(r"\command"));
         let words = menus.filter(|key| key.values[0].1.ends_with("\"%V\""));
         assert_eq!(words.count(), 1);
+        let compare = keys
+            .iter()
+            .find(|key| {
+                key.path
+                    .ends_with(&format!(r"\Directory\shell\{APP_NAME}.compare\command"))
+            })
+            .expect("a folder can be compared");
+        assert!(compare.values[0].1.contains("--compare \"%1\""));
     }
 
     #[test]

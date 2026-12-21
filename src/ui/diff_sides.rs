@@ -12,7 +12,7 @@ use crate::text::encoding::{self, Charset};
 use crate::text::language::{self, Language};
 use gpui_kit::component::diff::DiffFile;
 use std::io;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
@@ -34,6 +34,8 @@ pub(crate) enum Source {
     Commits { from: String, to: String },
     /// The file on the disk with the tab.
     Disk { tab: u64 },
+    /// Two files, each with what is typed in its tab (spec CV62).
+    Files { old: PathBuf, new: PathBuf },
 }
 
 /// A text of a comparison before it is looked at.
@@ -210,7 +212,7 @@ impl Sides {
             Source::Working => vec![("", old_name)],
             Source::Staged => vec![("HEAD", old_name), ("", name)],
             Source::Commits { from, to } => vec![(from.as_str(), old_name), (to, name)],
-            Source::Disk { .. } => Vec::new(),
+            Source::Disk { .. } | Source::Files { .. } => Vec::new(),
         };
         // The size of a file that is small today says enough about its last
         // version; the others are asked for.
@@ -250,6 +252,18 @@ impl Sides {
                 old: next(),
                 new: next(),
             },
+        }
+    }
+
+    /// Two files of the disk, each as its tab would save it.
+    pub fn of_files(old: &Path, new: &Path, typed: (Side, Side), known: &Known) -> Sides {
+        let side = |path: &Path, typed: Side| match typed.finished() {
+            Side::Nothing => known.on_disk(path),
+            typed => typed,
+        };
+        Sides {
+            old: side(old, typed.0),
+            new: side(new, typed.1),
         }
     }
 

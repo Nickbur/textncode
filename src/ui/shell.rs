@@ -65,6 +65,13 @@ impl Workbench {
                     )
                 }),
             )
+            .child(self.rail_item(
+                Cmd::ShowCompare,
+                "diff",
+                "Compare",
+                shown(Section::Compare),
+                cx,
+            ))
             .when(!self.packages().is_empty(), |rail| {
                 rail.child(self.rail_item(
                     Cmd::ShowScripts,
@@ -89,8 +96,10 @@ impl Workbench {
     ) -> Stateful<Div> {
         let p = palette(cx);
         let colour = hsla(if active { p.accent } else { p.muted });
+        // Not the bare label: a button of the same name elsewhere in the window
+        // would share its state of being pressed.
         div()
-            .id(label)
+            .id(SharedString::from(format!("rail.{label}")))
             .debug_selector(move || format!("rail.{label}"))
             .relative()
             .w(u(44.))
@@ -129,6 +138,7 @@ impl Workbench {
                 Section::Files => {}
                 Section::Search => self.search.focus(window, cx),
                 Section::Changes => self.focus_message(window, cx),
+                Section::Compare => self.focus_compare(window, cx),
                 Section::Scripts => {
                     let filter = self.scripts.filter.clone();
                     filter.update(cx, |input, cx| input.focus(window, cx));
@@ -150,6 +160,7 @@ impl Workbench {
             Section::Files => self.files_sidebar(window, cx),
             Section::Search => self.search_sidebar(window, cx),
             Section::Changes => self.changes_sidebar(window, cx),
+            Section::Compare => self.compare_sidebar(window, cx),
             Section::Scripts => self.scripts_sidebar(window, cx),
         };
         div()
@@ -267,7 +278,8 @@ impl Workbench {
                 };
                 self.ratio = along.clamp(0.2, 0.8);
             }
-            Drag::Details => self.drag_details(at, cx),
+            Drag::Details(id) => self.drag_details(id, at, cx),
+            Drag::About(id) => self.drag_about(id, at, cx),
             Drag::Versions => self.drag_versions(at, config::settings(cx).scale),
             Drag::Minimap => self.drag_minimap(at, cx),
             Drag::DiffMap(id) => self.drag_diff_map(id, at, window, cx),
@@ -281,6 +293,11 @@ impl Workbench {
             Some(Drag::Sidebar) => {
                 let width = self.sidebar_width;
                 config::update(cx, |settings| settings.sidebar_width = width);
+            }
+            Some(Drag::Details(_) | Drag::About(_)) => {
+                if let Some(panel) = self.held_panel.take() {
+                    config::update(cx, |settings| settings.commit_panel = panel);
+                }
             }
             Some(_) => {}
         }

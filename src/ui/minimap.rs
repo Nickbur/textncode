@@ -136,10 +136,7 @@ fn draw(
         let colour = marks
             .iter()
             .find(|(range, _)| range.contains(&line))
-            .map(|(_, mark)| match mark {
-                Mark::Deleted => hsla(p.remove),
-                _ => hsla(p.add),
-            });
+            .map(|(_, mark)| hsla(super::text_tab::mark_colour(*mark, *p)));
         let ink = colour.unwrap_or_else(|| hsla(p.muted).opacity(0.45));
         for word in words(rope.slice_line(line).chars(), LETTERS) {
             let bar = Bounds::new(

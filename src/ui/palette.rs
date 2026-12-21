@@ -4,24 +4,35 @@
 
 use super::act::Act;
 use super::command::{self, Cmd};
-use super::controls::{change_letter, drawing, field, file_icon, key_caps, lit};
+use super::controls::{change_letter, drawing, field, file_icon, key_caps, lit, steady_scrollbar};
+use super::history_filter::Narrow;
 use super::huge_tab::Place;
 use super::tabs::Target;
-use super::theme::{POPOVER, hsla, palette, u};
+use super::theme::{POPOVER, hsla, palette, tabular_numbers, u};
 use super::{Workbench, config, editing};
+use crate::files::grouped;
+use crate::files::symbols::Index;
 use crate::git::Git;
+use crate::git::refs::{Branch, Tag};
 use crate::git::status::Change;
 use crate::text::encoding::Charset;
-use crate::text::{fuzzy, language, outline};
+use crate::text::fuzzy::{self, Fit};
+use crate::text::{language, outline};
 use gpui_kit::component::input::{InputEvent, InputState};
-use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
-/// As many rows as anybody reads; the rest is found by typing on.
-pub(super) const ROWS: usize = 200;
+const ROW: f32 = 28.;
+/// Rows on the screen at once. When there are more, half of the next one shows
+/// that the list goes on.
+const SHOWN: usize = 12;
+/// What stands above the list, and the room left below it.
+const AROUND: f32 = 116.;
+/// The row of tabs above a list that has them.
+const TABS: f32 = 30.;
 
 /// What the list offers.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -46,6 +57,9 @@ pub(crate) enum Offer {
     BranchFrom,
     /// A commit, branch or tag to stand on without a branch.
     Detach,
+    CheckOutTags,
+    PushTags,
+    DeleteTags,
     Repositories,
     Scripts,
     /// The oldest commit an interactive rebase changes.
@@ -53,6 +67,9 @@ pub(crate) enum Offer {
     /// The filters of the graph.
     Authors,
     HistoryPaths,
+    HistoryBranches,
+    /// What lies in one folder with a file.
+    Neighbours,
 }
 
 impl Offer {
@@ -79,6 +96,21 @@ impl Offer {
         }
     }
 
+    /// Branches and tags, a tab for each kind.
+    fn has_kinds(self) -> bool {
+        matches!(
+            self,
+            Offer::Branches
+                | Offer::MergeBranches
+                | Offer::MergeCommits
+                | Offer::RebaseBranches
+                | Offer::DeleteBranches
+                | Offer::BranchFrom
+                | Offer::Detach
+                | Offer::HistoryBranches
+        )
+    }
+
     fn has_prefix(self) -> bool {
         matches!(
             self,
@@ -102,8 +134,33 @@ impl Offer {
             Offer::RebaseFrom => "The oldest commit to change",
             Offer::Authors => "Show the commits of",
             Offer::HistoryPaths => "Show the commits that changed a file or a folder",
+            Offer::HistoryBranches => "Show the commits of a branch",
+            Offer::Neighbours => "Open something from this folder",
+            Offer::CheckOutTags => "Check out a tag",
+            Offer::PushTags => "Push a tag",
+            Offer::DeleteTags => "Delete a tag",
             Offer::MergeBranches | Offer::MergeCommits => "Merge a branch into the current one",
             _ => "File name, > commands, : line, @ symbol, # symbol of the project",
+        }
+    }
+}
+
+/// The tabs of a list of branches.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Kind {
+    Local,
+    Remote,
+    Tags,
+}
+
+impl Kind {
+    const ALL: [Kind; 3] = [Kind::Local, Kind::Remote, Kind::Tags];
+
+    fn title(self) -> &'static str {
+        match self {
+            Kind::Local => "Local",
+            Kind::Remote => "Remote",
+            Kind::Tags => "Tags",
         }
     }
 }
@@ -156,6 +213,12 @@ impl Item {
         }
     }
 
+    /// With the icon that the files of this name have.
+    pub fn of_file(mut self) -> Item {
+        self.icon = Icon::File;
+        self
+    }
+
     pub fn icon(mut self, icon: &'static str) -> Item {
         self.icon = Icon::Own(icon);
         self
@@ -173,10 +236,36 @@ impl Item {
     }
 }
 
+/// The rows of the list. A project can have a hundred thousand files and
+/// symbols: theirs are made into items when they are drawn or chosen.
+#[derive(Debug)]
+pub(crate) enum Rows {
+    Items(Vec<Item>),
+    Files(Arc<Vec<String>>, Vec<(usize, Fit)>),
+    Symbols(Arc<Index>, Vec<(usize, Fit)>),
+}
+
+impl Rows {
+    pub fn len(&self) -> usize {
+        match self {
+            Rows::Items(items) => items.len(),
+            Rows::Files(_, fits) | Rows::Symbols(_, fits) => fits.len(),
+        }
+    }
+}
+
 pub(crate) struct PaletteView {
     pub offer: Offer,
     pub query: Entity<InputState>,
-    pub items: Vec<Item>,
+    pub rows: Rows,
+    /// The tabs with the number of rows that fit in each. There are none when
+    /// the list has one kind only.
+    pub kinds: Vec<(Kind, usize)>,
+    /// The tab that shows.
+    pub kind: Kind,
+    /// The tab that was chosen. Typing shows another one while nothing fits in
+    /// it.
+    wanted: Kind,
     pub chosen: usize,
     /// Rows that git has to be asked for, once it has answered.
     waited: Option<Vec<Item>>,
@@ -201,8 +290,8 @@ pub(super) fn runs(text: &str, at: &[usize]) -> Vec<Range<usize>> {
 }
 
 /// What the list of branches offers besides going to one.
-fn branch_actions() -> [Item; 3] {
-    [
+fn branch_actions() -> Vec<Item> {
+    vec![
         Item::new("Create new branch...", Choice::Run(Cmd::NewBranch)).icon("plus"),
         Item::new(
             "Create new branch from...",
@@ -213,18 +302,41 @@ fn branch_actions() -> [Item; 3] {
     ]
 }
 
+/// What the graph can show instead of one branch.
+fn every_branch() -> Vec<Item> {
+    let of = |rev: Option<String>| Choice::Do(Act::Narrow(Narrow::Branch(rev)));
+    vec![
+        Item::new("All branches", of(None)).icon("graph"),
+        Item::new("Current branch", of(Some("HEAD".into()))).icon("graph"),
+    ]
+}
+
+/// The commit of a tag, and the first line of its message when it has one.
+fn tag_note(tag: &Tag) -> String {
+    if tag.text.is_empty() {
+        tag.hash.clone()
+    } else {
+        format!("{}, {}", tag.hash, tag.text)
+    }
+}
+
 /// The items that fit the query, the best first.
 pub(super) fn ranked(query: &str, items: Vec<Item>) -> Vec<Item> {
-    let fits = fuzzy::rank(query, items.iter().map(|item| item.text.as_str()), ROWS);
+    let fits = fuzzy::rank(query, items.iter().map(|item| item.text.as_str()));
+    let mut items: Vec<Option<Item>> = items.into_iter().map(Some).collect();
     fits.into_iter()
-        .map(|(index, fit)| {
-            let item = &items[index];
-            Item {
-                at: runs(&item.text, &fit.at),
-                ..item.clone()
-            }
-        })
+        .filter_map(|(index, fit)| items[index].take().map(|item| item.at(&fit.at)))
         .collect()
+}
+
+/// How high the list is, with `room` for it in the window.
+fn height(count: usize, room: f32) -> f32 {
+    let rows = if count > SHOWN {
+        SHOWN as f32 + 0.5
+    } else {
+        count as f32
+    };
+    (ROW * rows).min(room.max(ROW * 1.5))
 }
 
 impl Workbench {
@@ -242,7 +354,10 @@ impl Workbench {
         self.palette = Some(PaletteView {
             offer,
             query,
-            items: Vec::new(),
+            rows: Rows::Items(Vec::new()),
+            kinds: Vec::new(),
+            kind: Kind::Local,
+            wanted: Kind::Local,
             chosen: 0,
             waited: None,
             scroll: UniformListScrollHandle::new(),
@@ -299,6 +414,26 @@ impl Workbench {
         .detach();
     }
 
+    /// A list whose rows are known, with one of them chosen.
+    pub(super) fn offer_items(
+        &mut self,
+        offer: Offer,
+        items: Vec<Item>,
+        chosen: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.offer(offer, window, cx);
+        if let Some(view) = &mut self.palette {
+            view.waited = Some(items);
+        }
+        self.fill_palette(window, cx);
+        if let Some(view) = &mut self.palette {
+            view.chosen = chosen;
+            view.scroll.scroll_to_item(chosen, ScrollStrategy::Center);
+        }
+    }
+
     fn waited_items(&self) -> Vec<Item> {
         let waited = self.palette.as_ref().and_then(|view| view.waited.clone());
         waited.unwrap_or_default()
@@ -320,45 +455,51 @@ impl Workbench {
         } else {
             (view.offer, typed.as_str())
         };
+        let wanted = view.wanted;
+        if offer.has_kinds() {
+            let (items, kinds, kind) = self.divided(offer, query, wanted);
+            if let Some(view) = &mut self.palette {
+                view.rows = Rows::Items(items);
+                view.kinds = kinds;
+                view.kind = kind;
+                view.chosen = 0;
+                view.scroll.scroll_to_item(0, ScrollStrategy::Top);
+            }
+            cx.notify();
+            return;
+        }
         let items = match offer {
-            Offer::Files => self.file_items(query, cx),
+            Offer::Files | Offer::ProjectSymbols => Vec::new(),
             Offer::Commands => ranked(query, self.command_items()),
             Offer::Lines => self.line_items(query, cx),
             Offer::Symbols => ranked(query, self.symbol_items(cx)),
-            Offer::ProjectSymbols => {
-                self.read_project_symbols(window, cx);
-                self.project_symbol_items(query)
-            }
             Offer::Languages => ranked(query, language_items()),
             Offer::SaveEncodings => ranked(query, encoding_items(false)),
             Offer::OpenEncodings => ranked(query, encoding_items(true)),
             Offer::Indents => ranked(query, indent_items()),
-            Offer::Branches => {
-                let mut items = ranked(query, self.branch_items(offer));
-                // What can be done besides stands on top until something is
-                // typed, and below what fits after that.
-                let at = if query.trim().is_empty() {
-                    0
-                } else {
-                    items.len()
-                };
-                items.splice(at..at, branch_actions());
-                items
+            Offer::CheckOutTags | Offer::PushTags | Offer::DeleteTags => {
+                ranked(query, self.tag_items(offer))
             }
-            Offer::MergeBranches
-            | Offer::MergeCommits
-            | Offer::RebaseBranches
-            | Offer::DeleteBranches
-            | Offer::BranchFrom
-            | Offer::Detach => ranked(query, self.branch_items(offer)),
             Offer::Repositories => ranked(query, self.repository_items()),
             Offer::Scripts => ranked(query, self.script_items()),
-            Offer::Authors | Offer::RebaseFrom => ranked(query, self.waited_items()),
+            Offer::Authors | Offer::RebaseFrom | Offer::Neighbours => {
+                ranked(query, self.waited_items())
+            }
             Offer::HistoryPaths => self.path_items(query),
+            // Those with tabs were filled above.
+            _ => Vec::new(),
+        };
+        let rows = match offer {
+            Offer::Files => self.file_rows(query, cx),
+            Offer::ProjectSymbols => {
+                self.read_project_symbols(window, cx);
+                self.project_symbol_rows(query)
+            }
+            _ => Rows::Items(items),
         };
         if let Some(view) = &mut self.palette {
             view.offer = offer;
-            view.items = items;
+            view.rows = rows;
             view.chosen = 0;
             view.scroll.scroll_to_item(0, ScrollStrategy::Top);
         }
@@ -368,7 +509,22 @@ impl Workbench {
         cx.notify();
     }
 
-    fn file_items(&self, query: &str, cx: &App) -> Vec<Item> {
+    /// A row of the open list.
+    pub(super) fn offered(&self, index: usize) -> Option<Item> {
+        match &self.palette.as_ref()?.rows {
+            Rows::Items(items) => items.get(index).cloned(),
+            Rows::Files(names, fits) => {
+                let (place, fit) = fits.get(index)?;
+                self.file_item(names.get(*place)?, fit)
+            }
+            Rows::Symbols(symbols, fits) => {
+                let (place, fit) = fits.get(index)?;
+                self.project_symbol(symbols.at(*place)?, fit)
+            }
+        }
+    }
+
+    fn file_rows(&self, query: &str, cx: &App) -> Rows {
         let Some(project) = &self.project else {
             let recent = &config::settings(cx).recent_files;
             let items = recent.iter().map(|path| {
@@ -378,46 +534,40 @@ impl Workbench {
                         .unwrap_or_default(),
                 )
             });
-            return ranked(query, items.collect());
+            return Rows::Items(ranked(query, items.collect()));
         };
-        // Before anything is typed the open tabs and the last files stand
-        // first: they are what one goes back to.
-        let names: Vec<&String> = if query.trim().is_empty() {
-            let recent = config::settings(cx)
-                .recent_files
-                .iter()
+        let names = project.files.clone();
+        let fits = if query.trim().is_empty() {
+            // Before anything is typed the last files stand first: they are
+            // what one goes back to.
+            let recent = config::settings(cx).recent_files.iter();
+            let recent: Vec<usize> = recent
                 .filter_map(|path| {
                     let name = crate::files::relative(&project.folder, path);
-                    project.files.binary_search(&name).ok()
+                    names.binary_search(&name).ok()
                 })
-                .map(|index| &project.files[index]);
-            let mut names: Vec<&String> = recent.collect();
-            let known = names.clone();
-            names.extend(project.files.iter().filter(|name| !known.contains(name)));
-            names.truncate(ROWS);
-            names
+                .collect();
+            let others = (0..names.len()).filter(|place| !recent.contains(place));
+            let places = recent.iter().copied().chain(others);
+            places.map(|place| (place, Fit::default())).collect()
         } else {
-            project.files.iter().collect()
+            fuzzy::rank(query, names.iter().map(String::as_str))
         };
-        fuzzy::rank(query, names.iter().map(|name| name.as_str()), ROWS)
-            .into_iter()
-            .map(|(index, fit)| {
-                let name = names[index];
-                let cut = name.rfind('/').map_or(0, |at| at + 1);
-                let path = name
-                    .split('/')
-                    .fold(project.folder.clone(), |path, part| path.join(part));
-                let mark = self.mark_of(&path);
-                let at: Vec<usize> = fit.at.iter().filter_map(|at| at.checked_sub(cut)).collect();
-                Item {
-                    mark,
-                    icon: Icon::File,
-                    at: runs(&name[cut..], &at),
-                    ..Item::new(&name[cut..], Choice::File(path))
-                        .note(name[..cut].trim_end_matches('/'))
-                }
-            })
-            .collect()
+        Rows::Files(names, fits)
+    }
+
+    fn file_item(&self, name: &str, fit: &Fit) -> Option<Item> {
+        let folder = self.project.as_ref()?.folder.clone();
+        let cut = name.rfind('/').map_or(0, |at| at + 1);
+        let path = name.split('/').fold(folder, |path, part| path.join(part));
+        let at: Vec<usize> = fit.at.iter().filter_map(|at| at.checked_sub(cut)).collect();
+        Some(Item {
+            mark: self.mark_of(&path),
+            icon: Icon::File,
+            ..Item::new(&name[cut..], Choice::File(path))
+                .at(&at)
+                .note(name[..cut].trim_end_matches('/'))
+        })
     }
 
     fn command_items(&self) -> Vec<Item> {
@@ -461,62 +611,122 @@ impl Workbench {
             .collect()
     }
 
-    fn branch_items(&self, offer: Offer) -> Vec<Item> {
+    /// The rows of one kind of branches, the tabs of all kinds, and the kind that
+    /// shows.
+    fn divided(
+        &self,
+        offer: Offer,
+        query: &str,
+        wanted: Kind,
+    ) -> (Vec<Item>, Vec<(Kind, usize)>, Kind) {
+        let is_typed = !query.trim().is_empty();
+        let commands = match offer {
+            Offer::Branches => branch_actions(),
+            Offer::HistoryBranches => ranked(query, every_branch()),
+            _ => Vec::new(),
+        };
+        let mut lists: Vec<(Kind, Vec<Item>)> = Kind::ALL
+            .into_iter()
+            .map(|kind| (kind, self.branch_items(offer, kind)))
+            // The first tab has the commands, so it is there without branches.
+            .filter(|(kind, items)| {
+                !items.is_empty() || (*kind == Kind::Local && !commands.is_empty())
+            })
+            .map(|(kind, items)| (kind, ranked(query, items)))
+            .collect();
+        let fits = |kind: Kind| {
+            let list = lists.iter().find(|(known, _)| *known == kind);
+            list.is_some_and(|(_, items)| !items.is_empty())
+        };
+        let shown = if (is_typed || commands.is_empty()) && !fits(wanted) {
+            Kind::ALL.into_iter().find(|kind| fits(*kind))
+        } else {
+            None
+        };
+        let shown = shown.unwrap_or(wanted);
+        let mut kinds: Vec<(Kind, usize)> = lists
+            .iter()
+            .map(|(kind, items)| (*kind, items.len()))
+            .collect();
+        if kinds.len() < 2 {
+            kinds.clear();
+        }
+        let list = lists.iter_mut().find(|(kind, _)| *kind == shown);
+        let mut items = list.map_or_else(Vec::new, |(_, items)| std::mem::take(items));
+        if shown == Kind::Local || items.is_empty() {
+            // They stand on top until something is typed, and below what fits
+            // after that.
+            let at = if is_typed { items.len() } else { 0 };
+            items.splice(at..at, commands);
+        }
+        (items, kinds, shown)
+    }
+
+    fn branch_items(&self, offer: Offer, kind: Kind) -> Vec<Item> {
         let Some(refs) = self.refs() else {
             return Vec::new();
         };
-        let local: Vec<&str> = refs.local().map(|branch| branch.name.as_str()).collect();
-        let act = |name: String| match offer {
-            Offer::MergeBranches => Act::MergeBranch(name),
-            Offer::MergeCommits => Act::MergeCommit(name),
-            Offer::RebaseBranches => Act::RebaseOnto(name),
-            Offer::DeleteBranches => Act::DeleteBranch(name),
-            Offer::BranchFrom => Act::BranchFrom(name),
-            Offer::Detach => Act::CheckOut(name),
-            _ => Act::Switch(name),
+        let item = |name: &str, icon: &'static str, note: String| {
+            let name = name.to_string();
+            let act = match offer {
+                Offer::MergeBranches => Act::MergeBranch(name.clone()),
+                Offer::MergeCommits => Act::MergeCommit(name.clone()),
+                Offer::RebaseBranches => Act::RebaseOnto(name.clone()),
+                Offer::DeleteBranches => Act::DeleteBranch(name.clone()),
+                Offer::BranchFrom => Act::BranchFrom(name.clone()),
+                Offer::Detach => Act::CheckOut(name.clone()),
+                Offer::HistoryBranches => Act::Narrow(Narrow::Branch(Some(name.clone()))),
+                _ => Act::Switch(name.clone()),
+            };
+            Item::new(name, Choice::Do(act)).icon(icon).note(note)
         };
-        // The branch one is on can be the beginning of another one, not more.
-        let own = matches!(offer, Offer::BranchFrom | Offer::Detach);
-        let branches = refs
-            .branches
-            .iter()
-            .filter(|branch| own || !branch.current)
-            .filter(|branch| !(branch.remote && offer == Offer::DeleteBranches))
-            // A remote branch that is here already would be listed twice.
-            .filter(|branch| {
-                let name = branch.name.split_once('/').map(|(_, name)| name);
-                offer != Offer::Branches
-                    || !branch.remote
-                    || !name.is_some_and(|name| local.contains(&name))
-            })
-            .map(|branch| {
-                let (icon, note) = if branch.remote {
-                    ("cloud", format!("remote branch at {}", branch.hash))
-                } else {
-                    ("branch", branch.hash.clone())
+        match kind {
+            Kind::Local => {
+                // The branch one is on can be the beginning of another one and
+                // has commits to show, not more.
+                let own = matches!(
+                    offer,
+                    Offer::BranchFrom | Offer::Detach | Offer::HistoryBranches
+                );
+                refs.local()
+                    .filter(|branch| own || !branch.current)
+                    .map(|branch| item(&branch.name, "branch", branch.hash.clone()))
+                    .collect()
+            }
+            Kind::Remote if offer != Offer::DeleteBranches => {
+                let remote = refs.branches.iter().filter(|branch| branch.remote);
+                let note = |branch: &Branch| match refs.here_as(&branch.name) {
+                    Some(own) if offer == Offer::Branches => {
+                        format!("{}, here as {}", branch.hash, own.name)
+                    }
+                    _ => branch.hash.clone(),
                 };
-                Item::new(branch.name.clone(), Choice::Do(act(branch.name.clone())))
-                    .icon(icon)
-                    .note(note)
-            });
-        let tags = refs
-            .tags
-            .iter()
-            .filter(|_| !matches!(offer, Offer::DeleteBranches))
-            .map(|tag| {
-                Item::new(tag.name.clone(), Choice::Do(act(tag.name.clone())))
-                    .icon("tag")
-                    .note(if tag.text.is_empty() {
-                        format!("tag at {}", tag.hash)
-                    } else {
-                        format!("tag at {}, {}", tag.hash, tag.text)
-                    })
-            });
-        let mut items: Vec<Item> = branches.collect();
-        // Local branches first, then those of the servers.
-        items.sort_by_key(|item| item.icon == Icon::Own("cloud"));
-        items.extend(tags);
-        items
+                remote
+                    .map(|branch| item(&branch.name, "cloud", note(branch)))
+                    .collect()
+            }
+            Kind::Tags if !matches!(offer, Offer::DeleteBranches | Offer::HistoryBranches) => {
+                let tags = refs.tags.iter();
+                tags.map(|tag| item(&tag.name, "tag", tag_note(tag)))
+                    .collect()
+            }
+            _ => Vec::new(),
+        }
+    }
+
+    fn tag_items(&self, offer: Offer) -> Vec<Item> {
+        let tags = self.refs().into_iter().flat_map(|refs| &refs.tags);
+        tags.map(|tag| {
+            let name = tag.name.clone();
+            let act = match offer {
+                Offer::PushTags => Act::PushTag(name),
+                Offer::DeleteTags => Act::DeleteTag(name),
+                _ => Act::CheckOut(name),
+            };
+            let item = Item::new(tag.name.clone(), Choice::Do(act)).icon("tag");
+            item.note(tag_note(tag))
+        })
+        .collect()
     }
 
     fn repository_items(&self) -> Vec<Item> {
@@ -569,10 +779,9 @@ impl Workbench {
         let Some(view) = &self.palette else {
             return;
         };
-        let Some(Choice::Line(line)) = view.items.get(view.chosen).map(|item| &item.choice) else {
+        let Some(Choice::Line(line)) = self.offered(view.chosen).map(|item| item.choice) else {
             return;
         };
-        let line = *line;
         if let Some(huge) = self.huge_mut() {
             let place = Place {
                 line: line as u64,
@@ -591,6 +800,91 @@ impl Workbench {
         editing::center(&editor, line, cx);
     }
 
+    /// Show another tab of the list. What was typed stays.
+    fn show_kind(&mut self, kind: Kind, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(view) = &mut self.palette else {
+            return;
+        };
+        view.wanted = kind;
+        let query = view.query.clone();
+        query.update(cx, |query, cx| query.focus(window, cx));
+        self.fill_palette(window, cx);
+    }
+
+    /// The next tab or the one before, past those where nothing fits.
+    pub(super) fn turn_kind(&mut self, on: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(view) = &self.palette else {
+            return;
+        };
+        let is_typed = !view.query.read(cx).value().trim().is_empty();
+        let open = |(kind, count): &&(Kind, usize)| *kind == view.kind || *count > 0 || !is_typed;
+        let kinds: Vec<Kind> = view
+            .kinds
+            .iter()
+            .filter(open)
+            .map(|(kind, _)| *kind)
+            .collect();
+        let Some(at) = kinds.iter().position(|kind| *kind == view.kind) else {
+            return;
+        };
+        let step = if on { 1 } else { kinds.len() - 1 };
+        let next = kinds[(at + step) % kinds.len()];
+        if next != view.kind {
+            self.show_kind(next, window, cx);
+        }
+    }
+
+    /// The tabs of a list of branches, each with the number of what fits.
+    fn kind_tabs(&self, view: &PaletteView, cx: &mut Context<Self>) -> Div {
+        let p = palette(cx);
+        let is_typed = !view.query.read(cx).value().trim().is_empty();
+        let tab = |(kind, count): &(Kind, usize)| {
+            let (kind, count) = (*kind, *count);
+            let shown = kind == view.kind;
+            let is_open = shown || count > 0 || !is_typed;
+            let ink = hsla(if shown { p.text } else { p.muted });
+            div()
+                .id(kind.title())
+                .debug_selector(move || format!("kind.{}", kind.title()))
+                .h_full()
+                .px(u(10.))
+                .flex()
+                .items_center()
+                .gap(u(6.))
+                .border_b_2()
+                .border_color(if shown {
+                    hsla(p.tab)
+                } else {
+                    transparent_black()
+                })
+                .text_color(if is_open { ink } else { ink.opacity(0.5) })
+                .when(is_open, |tab| {
+                    tab.cursor_pointer()
+                        .when(!shown, |tab| tab.hover(move |style| style.bg(p.hover())))
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.show_kind(kind, window, cx);
+                        }))
+                })
+                .child(kind.title())
+                .child(
+                    div()
+                        .text_size(u(11.))
+                        .font_features(tabular_numbers())
+                        .text_color(hsla(p.muted).opacity(if is_open { 1. } else { 0.5 }))
+                        .child(grouped(count)),
+                )
+        };
+        div()
+            .h(u(TABS))
+            .px(u(8.))
+            .mb(u(4.))
+            .flex()
+            .gap(u(4.))
+            .border_b_1()
+            .border_color(hsla(p.line))
+            .children(view.kinds.iter().map(tab))
+    }
+
     pub(super) fn move_in_palette(
         &mut self,
         down: bool,
@@ -600,7 +894,7 @@ impl Workbench {
         let Some(view) = &mut self.palette else {
             return;
         };
-        let count = view.items.len();
+        let count = view.rows.len();
         if count == 0 {
             return;
         }
@@ -636,15 +930,17 @@ impl Workbench {
     }
 
     pub(super) fn accept_in_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(view) = self.palette.take() else {
+        let chosen = self.palette.as_ref().map_or(0, |view| view.chosen);
+        let item = self.offered(chosen);
+        if self.palette.take().is_none() {
             return;
-        };
+        }
         self.focus_active(window, cx);
         cx.notify();
-        let Some(item) = view.items.get(view.chosen) else {
+        let Some(item) = item else {
             return;
         };
-        match item.choice.clone() {
+        match item.choice {
             Choice::Run(cmd) => self.run(cmd, window, cx),
             Choice::Do(act) => self.act(act, window, cx),
             Choice::Offer(offer) => self.offer(offer, window, cx),
@@ -681,7 +977,7 @@ impl Workbench {
     ) -> Option<Deferred> {
         let view = self.palette.as_ref()?;
         let p = palette(cx);
-        let count = view.items.len();
+        let count = view.rows.len();
         let nothing = match view.offer {
             Offer::Files if self.project.is_none() && count == 0 => {
                 "Open a folder to find its files"
@@ -692,22 +988,24 @@ impl Workbench {
             Offer::Authors | Offer::RebaseFrom if view.waited.is_none() => "Reading the history...",
             _ => "Nothing fits",
         };
+        let scale = window.rem_size() / px(16.);
+        let has_tabs = !view.kinds.is_empty();
+        let tabs = has_tabs.then(|| self.kind_tabs(view, cx));
+        let above = if has_tabs { AROUND + TABS + 4. } else { AROUND };
+        let room = window.viewport_size().height / px(1.) / scale - above;
         let rows = uniform_list(
             "palette-rows",
             count,
             cx.processor(move |this, range: Range<usize>, _, cx| {
-                let Some(view) = &this.palette else {
-                    return Vec::new();
-                };
+                let chosen = this.palette.as_ref().map(|view| view.chosen);
                 range
-                    .filter_map(|index| Some((index, view.items.get(index)?)))
-                    .map(|(index, item)| this.palette_row(index, item, index == view.chosen, cx))
+                    .filter_map(|index| Some((index, this.offered(index)?)))
+                    .map(|(index, item)| this.palette_row(index, &item, Some(index) == chosen, cx))
                     .collect()
             }),
         )
         .track_scroll(&view.scroll)
-        .h(u(28. * count.min(12) as f32));
-        let scroll = view.scroll.clone();
+        .h(u(height(count, room)));
         let panel = div()
             .debug_selector(|| "palette".into())
             .occlude()
@@ -726,6 +1024,7 @@ impl Workbench {
                     .p(u(8.))
                     .child(field(&view.query, false, window, cx)),
             )
+            .children(tabs)
             .when(count == 0, |panel| {
                 panel.child(
                     div()
@@ -742,7 +1041,7 @@ impl Workbench {
                         .relative()
                         .pb(u(6.))
                         .child(rows)
-                        .vertical_scrollbar(&scroll),
+                        .child(steady_scrollbar("palette-bar", &view.scroll)),
                 )
             });
         Some(deferred(
@@ -778,7 +1077,7 @@ impl Workbench {
         div()
             .id(("palette-row", index))
             .debug_selector(move || format!("palette.{index}"))
-            .h(u(28.))
+            .h(u(ROW))
             .w_full()
             .px(u(6.))
             .cursor_pointer()
@@ -898,6 +1197,17 @@ mod tests {
         assert_eq!(Offer::of_prefix("@"), Some((Offer::Symbols, "")));
         assert_eq!(Offer::of_prefix("main.rs"), None);
         assert_eq!(Offer::of_prefix(""), None);
+    }
+
+    #[test]
+    fn a_longer_list_shows_half_a_row_and_fits_the_window() {
+        let rows = |count, room| height(count, room) / ROW;
+        assert!((rows(3, 900.) - 3.).abs() < 0.01);
+        assert!((rows(SHOWN, 900.) - 12.).abs() < 0.01);
+        assert!((rows(SHOWN + 1, 900.) - 12.5).abs() < 0.01);
+        assert!((rows(5000, 900.) - 12.5).abs() < 0.01);
+        assert!(height(5000, 200.) <= 200.);
+        assert!((rows(5000, -50.) - 1.5).abs() < 0.01);
     }
 
     #[test]

@@ -121,6 +121,25 @@ pub fn receive(wish: Wish, cx: &mut App) -> Option<Quitting> {
             }
             None
         }
+        Wish::Compare { paths, how, wait } => {
+            let windows = workbenches(cx);
+            let in_front = front(&windows, cx).and_then(|window| windows.get(window).cloned());
+            match in_front {
+                Some(workbench) => {
+                    let handle = workbench.read(cx).window;
+                    let _ = handle.update(cx, |_, window, cx| {
+                        window.activate_window();
+                        workbench.update(cx, |this, cx| {
+                            this.receive_compare(paths, how, wait, window, cx)
+                        });
+                    });
+                }
+                None => super::show_window(None, None, cx, move |this, window, cx| {
+                    this.receive_compare(paths, how, wait, window, cx);
+                }),
+            }
+            None
+        }
         Wish::Quit => Some(quit(cx)),
         // The installer's own launches do these.
         Wish::RegisterTypes | Wish::RemoveTypes => None,
@@ -192,6 +211,7 @@ impl Workbench {
         if window.is_window_active() {
             cx.set_global(Front(cx.weak_entity()));
             super::frame::used(self.frame, cx);
+            self.check_cut(cx);
         }
     }
 

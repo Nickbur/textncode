@@ -53,7 +53,7 @@ fn main() -> Result<()> {
         let file = PathBuf::from(arguments.next().unwrap_or_default());
         std::process::exit(i32::from(!git::editor::ask(&file)));
     }
-    let wish = instance::wish_from_args(std::env::args_os().skip(1));
+    let mut wish = instance::wish_from_args(std::env::args_os().skip(1));
     #[cfg(windows)]
     match wish {
         Wish::RegisterTypes => return associations::install(&std::env::current_exe()?),
@@ -78,7 +78,34 @@ fn main() -> Result<()> {
     let mut _guard = None;
     if sandbox.is_none() {
         let id = config::instance_id(&data);
+        // `--wait`: this launch lasts as long as the comparison is open, which
+        // the running program deletes a file to tell.
+        let mut waits = None;
+        if let Wish::Compare {
+            wait: Some(token), ..
+        } = &mut wish
+            && token.as_os_str().is_empty()
+        {
+            *token = instance::token(&data)?;
+            waits = Some(token.clone());
+        }
         _guard = instance::claim(&id, &data, &wish)?;
+        if let Some(token) = &waits {
+            if _guard.take().is_some() {
+                // Nothing runs yet: the program starts on its own with the
+                // comparison, and this launch only waits.
+                let mut args: Vec<std::ffi::OsString> = std::env::args_os()
+                    .skip(1)
+                    .filter(|arg| arg != "--wait")
+                    .collect();
+                args.splice(0..0, ["--done".into(), token.clone().into_os_string()]);
+                std::process::Command::new(std::env::current_exe()?)
+                    .args(args)
+                    .spawn()?;
+            }
+            instance::wait_for(&id, token, QUIT_WAIT);
+            return Ok(());
+        }
         if _guard.is_none() {
             let is_gone = wish != Wish::Quit || instance::wait_for_exit(&id, QUIT_WAIT);
             anyhow::ensure!(is_gone, "the running copy did not quit");
@@ -87,9 +114,12 @@ fn main() -> Result<()> {
         // Left over from a run that ended badly.
         let _ = instance::take(&data);
     }
-    let Wish::Open { mut paths, apart } = wish else {
+    // A comparison asked for on the first launch comes after the windows.
+    let (mut paths, apart, comparing) = match wish {
+        Wish::Open { paths, apart } => (paths, apart, None),
+        compare @ Wish::Compare { .. } => (Vec::new(), false, Some(compare)),
         // Nothing runs, so there is nothing to quit.
-        return Ok(());
+        _ => return Ok(()),
     };
     if let Some(folder) = &sandbox {
         // The values of the switches of debug builds are no files.
@@ -121,7 +151,7 @@ fn main() -> Result<()> {
             stage.begin(cx);
             return;
         }
-        ui::restore_windows(paths, apart, cx);
+        ui::restore_windows(paths, apart, comparing, cx);
         if sandbox.is_none() {
             ui::updates::watch(cx);
         }

@@ -4,6 +4,7 @@
 
 use super::act::Act;
 use super::moves::Paragraph;
+use super::tree_keys::TreeStep;
 use crate::text::columns::Way;
 use crate::text::lines::LineCommand;
 use gpui_kit::{
@@ -80,6 +81,11 @@ pub enum Cmd {
     ShowSearch,
     ShowChanges,
     ShowScripts,
+    ShowCompare,
+    /// In a comparison: the picked rows or the change of the caret to the
+    /// other side.
+    CopyRight,
+    CopyLeft,
     RunScript,
     Preview,
     PreviewAside,
@@ -96,6 +102,11 @@ pub enum Cmd {
     Unfold,
     Columns(Way),
     Paragraph(Paragraph),
+    /// The keys of the tree.
+    Tree(TreeStep),
+    DeleteFiles,
+    DeleteFilesForGood,
+    RenameInTree,
     CopyStyled,
     UnfoldAll,
     ZoomIn,
@@ -141,6 +152,8 @@ pub enum Cmd {
     // Lists and dialogs
     Up,
     Down,
+    NextKind,
+    PreviousKind,
     Accept,
     Cancel,
 }
@@ -152,6 +165,12 @@ enum Where {
     Window,
     /// In the text of a file.
     Code,
+    /// In the text of a file, and in the tree for its files.
+    CodeOrTree,
+    /// In the tree.
+    Tree,
+    /// In a comparison of files or folders.
+    Compare,
     /// In a Markdown file and in its preview.
     Markdown,
     /// In the palette.
@@ -167,6 +186,9 @@ impl Where {
         match self {
             Where::Window => &["Workbench", "Workbench > Input"],
             Where::Code => &["Code > Input"],
+            Where::CodeOrTree => &["Code > Input", "Tree"],
+            Where::Tree => &["Tree"],
+            Where::Compare => &["Compare"],
             Where::Markdown => &["Markdown > Code > Input", "Preview"],
             Where::List => &["List > Input"],
             Where::Searches => &["Searches > Input"],
@@ -175,7 +197,7 @@ impl Where {
 }
 
 use LineCommand as L;
-use Where::{Code, List, Markdown, Searches, Window};
+use Where::{Code, CodeOrTree, Compare, List, Markdown, Searches, Tree, Window};
 
 /// Ctrl with an arrow goes by paragraphs on Windows; on macOS these keys mean
 /// other things everywhere.
@@ -187,6 +209,22 @@ const PARAGRAPHS: [&str; 4] = if cfg!(windows) {
 
 /// In a file and in the project. Cmd+H hides the program on macOS, so replacing
 /// has the keys there that it has in VS Code.
+/// Deleting files: macOS has no Delete key of its own, and Finder takes
+/// these.
+const DELETING: [&str; 2] = if cfg!(target_os = "macos") {
+    ["mod-backspace", "mod-alt-backspace"]
+} else {
+    ["delete", "shift-delete"]
+};
+
+/// Carrying across in a comparison, as WinMerge does; on macOS Option with an
+/// arrow goes by words.
+const CARRYING: [&str; 2] = if cfg!(target_os = "macos") {
+    ["ctrl-alt-right", "ctrl-alt-left"]
+} else {
+    ["alt-right", "alt-left"]
+};
+
 const REPLACING: [&str; 2] = if cfg!(target_os = "macos") {
     ["mod-alt-f", "mod-alt-shift-f"]
 } else {
@@ -219,13 +257,13 @@ const COMMANDS: &[(Cmd, &str, &str, Where)] = &[
     (Cmd::About, "About", "", Window),
     (Cmd::Quit, "Quit", "mod-q", Window),
 
-    (Cmd::Undo, "Undo", "mod-z", Code),
+    (Cmd::Undo, "Undo", "mod-z", CodeOrTree),
     (Cmd::Redo, "Redo", "mod-shift-z", Code),
-    (Cmd::Cut, "Cut", "mod-x", Code),
-    (Cmd::Copy, "Copy", "mod-c", Code),
-    (Cmd::Paste, "Paste", "mod-v", Code),
+    (Cmd::Cut, "Cut", "mod-x", CodeOrTree),
+    (Cmd::Copy, "Copy", "mod-c", CodeOrTree),
+    (Cmd::Paste, "Paste", "mod-v", CodeOrTree),
     (Cmd::PasteIndented, "Paste and indent", "mod-shift-v", Code),
-    (Cmd::SelectAll, "Select all", "mod-a", Code),
+    (Cmd::SelectAll, "Select all", "mod-a", CodeOrTree),
     (Cmd::SelectLine, "Select line", "mod-l", Code),
     (Cmd::SelectBlock, "Select block", "mod-shift-a", Code),
     (Cmd::ExpandToBracket, "Go to matching bracket", "mod-shift-m", Code),
@@ -268,6 +306,9 @@ const COMMANDS: &[(Cmd, &str, &str, Where)] = &[
     (Cmd::ShowSearch, "Show search", "mod-2", Window),
     (Cmd::ShowChanges, "Show git", "mod-3", Window),
     (Cmd::ShowScripts, "Show npm scripts", "mod-4", Window),
+    (Cmd::ShowCompare, "Show compare", "mod-5", Window),
+    (Cmd::CopyRight, "Copy to the right", CARRYING[0], Compare),
+    (Cmd::CopyLeft, "Copy to the left", CARRYING[1], Compare),
     (Cmd::RunScript, "Run an npm script...", "", Window),
     (Cmd::Preview, "Markdown preview", "mod-shift-v", Markdown),
     (Cmd::PreviewAside, "Markdown preview beside the text", "mod-k v", Markdown),
@@ -297,6 +338,9 @@ const COMMANDS: &[(Cmd, &str, &str, Where)] = &[
     (Cmd::ZoomReset, "Standard text size", "mod-0", Window),
     (Cmd::RevealInTree, "Show the file in the tree", "", Window),
     (Cmd::CopyPath, "Copy path", "mod-k p", Window),
+    (Cmd::DeleteFiles, "Delete the chosen files", DELETING[0], Tree),
+    (Cmd::DeleteFilesForGood, "Delete the chosen files for good", DELETING[1], Tree),
+    (Cmd::RenameInTree, "Rename in the tree", "f2", Tree),
     (Cmd::CopyRelativePath, "Copy relative path", "mod-k mod-shift-c", Window),
 
     (Cmd::History, "Git Graph", "mod-shift-h", Window),
@@ -340,9 +384,20 @@ const FIXED: &[(Cmd, &str, Where)] = &[
     (Cmd::Cancel, "escape", Window),
     (Cmd::Up, "up", List),
     (Cmd::Down, "down", List),
+    (Cmd::NextKind, "tab", List),
+    (Cmd::PreviousKind, "shift-tab", List),
     (Cmd::Up, "up", Searches),
     (Cmd::Down, "down", Searches),
     (Cmd::Accept, "enter", List),
+    (Cmd::Tree(TreeStep::Up), "up", Tree),
+    (Cmd::Tree(TreeStep::Down), "down", Tree),
+    (Cmd::Tree(TreeStep::ChooseUp), "shift-up", Tree),
+    (Cmd::Tree(TreeStep::ChooseDown), "shift-down", Tree),
+    (Cmd::Tree(TreeStep::Close), "left", Tree),
+    (Cmd::Tree(TreeStep::Open), "right", Tree),
+    (Cmd::Tree(TreeStep::First), "home", Tree),
+    (Cmd::Tree(TreeStep::Last), "end", Tree),
+    (Cmd::Tree(TreeStep::Enter), "enter", Tree),
     (Cmd::Redo, "mod-y", Code),
 ];
 

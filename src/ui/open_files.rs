@@ -89,7 +89,8 @@ impl Workbench {
             }
             div()
                 .id("open-files-list")
-                .max_h(u(ROW * SHOWN as f32))
+                // Half a row more says that the list goes on.
+                .max_h(u(ROW * (SHOWN as f32 + 0.5)))
                 .flex()
                 .flex_col()
                 .children(rows)

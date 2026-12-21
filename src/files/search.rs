@@ -152,7 +152,7 @@ fn parts(list: &str) -> impl Iterator<Item = &str> {
     .filter(|part| !part.is_empty())
 }
 
-fn globs(list: &str) -> Result<Option<GlobSet>, String> {
+pub(crate) fn globs(list: &str) -> Result<Option<GlobSet>, String> {
     let mut set = GlobSetBuilder::new();
     let mut any = false;
     for glob in parts(list) {

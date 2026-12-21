@@ -125,6 +125,8 @@ pub enum Mark {
     Modified,
     /// Lines were removed before this one.
     Deleted,
+    /// Lines that only moved, in a comparison of files (spec 18.4).
+    Moved,
 }
 
 /// The marks of `new`, each with its lines from 0.

@@ -65,6 +65,17 @@ impl Refs {
     pub fn local(&self) -> impl Iterator<Item = &Branch> {
         self.branches.iter().filter(|branch| !branch.remote)
     }
+
+    /// The local branch that stands for one of a server: the one that follows
+    /// it, or else the one of the same name.
+    pub fn here_as(&self, remote: &str) -> Option<&Branch> {
+        let same = remote.split_once('/').map(|(_, name)| name);
+        let follows = |branch: &&Branch| branch.upstream.as_deref() == Some(remote);
+        let mut local = self.local();
+        self.local()
+            .find(follows)
+            .or_else(|| local.find(|branch| Some(branch.name.as_str()) == same))
+    }
 }
 
 const POINTS: &str = "--format=%gd%x00%H%x00%gs%x00%ct";
@@ -176,6 +187,10 @@ mod tests {
         let main = refs.local().find(|branch| branch.name == "main").unwrap();
         assert!(main.current && main.upstream.as_deref() == Some("origin/main"));
         assert_eq!(refs.local().count(), 2);
+        let here = |remote: &str| refs.here_as(remote).map(|branch| branch.name.as_str());
+        assert_eq!(here("origin/main"), Some("main"), "it follows this one");
+        assert_eq!(here("origin/feature/search"), Some("feature/search"));
+        assert_eq!(here("origin/search"), None);
         assert!(
             refs.branches
                 .iter()

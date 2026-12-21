@@ -7,6 +7,7 @@ use crate::files::icons;
 use crate::git::status::Change;
 use gpui_kit::component::Sizable as _;
 use gpui_kit::component::input::{Input, InputState};
+use gpui_kit::component::scroll::{Scrollbar, ScrollbarHandle, ScrollbarMode};
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -18,6 +19,17 @@ pub fn drawing(name: &str, size: f32, colour: Hsla) -> Svg {
         .size(u(size))
         .flex_none()
         .text_color(colour)
+}
+
+/// A bar that stays in sight, for a list that opens over the window: one that
+/// comes with the pointer lets a long list look like a short one.
+pub fn steady_scrollbar(id: &'static str, scroll: &(impl ScrollbarHandle + Clone)) -> Div {
+    div().absolute().inset_0().child(
+        Scrollbar::vertical(scroll)
+            .id(id)
+            .mode(ScrollbarMode::Always)
+            .viewport_from_layout(),
+    )
 }
 
 /// The icon of a file by its name, in its own colours.

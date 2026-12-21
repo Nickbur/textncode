@@ -7619,6 +7619,7 @@ dependencies = [
  "arboard",
  "cargo-packager-updater",
  "chardetng",
+ "clipboard-win",
  "directories",
  "encoding_rs",
  "env_logger",

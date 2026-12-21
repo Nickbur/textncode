@@ -26,14 +26,21 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 mod caret;
+mod choosing;
+mod comparing;
 mod git_work;
+mod graph;
 mod huge;
 mod keeping;
+mod lists;
 mod moving;
+mod nesting;
 mod pages;
+mod pasting;
 mod rebasing;
 mod receiving;
 mod several;
+mod tree_keys;
 mod updates;
 
 const STORE: &str = "src/ledger/store.rs";
@@ -57,6 +64,10 @@ impl Drop for Window {
 
 /// The key that does on this system what `stroke` does on Windows.
 fn here(stroke: &str) -> String {
+    // Option and an arrow go by words there, so a comparison copies with Ctrl.
+    if cfg!(target_os = "macos") && matches!(stroke, "alt-left" | "alt-right") {
+        return format!("ctrl-{stroke}");
+    }
     let Some(rest) = stroke.strip_prefix("ctrl-") else {
         return stroke.to_string();
     };
@@ -520,11 +531,11 @@ fn files_of_the_tree_are_made_renamed_and_deleted() {
     let moved = window.path("source/water.rs");
     assert!(window.read(|this| this.tabs().any(|tab| tab.path() == Some(moved.as_path()))));
     window.set(|settings| settings.confirm_delete = true);
-    window.act(Act::Delete(window.path("docs/quay.md")));
+    window.act(Act::Delete(vec![window.path("docs/quay.md")]));
     window.keys("escape");
     assert!(window.path("docs/quay.md").exists());
     window.set(|settings| settings.confirm_delete = false);
-    window.act(Act::Delete(window.path("docs/quay.md")));
+    window.act(Act::Delete(vec![window.path("docs/quay.md")]));
     assert!(!window.path("docs/quay.md").exists());
     assert_eq!(
         window.tab(|tab, _| tab.trouble.clone()),
@@ -970,7 +981,7 @@ fn what_the_bin_does_not_take_is_deleted_for_good_after_a_question() {
     let folder = window.path("ladybird");
     let refuse = |window: &mut Window, why: Kept| {
         let folder = window.path("ladybird");
-        window.update(|this, _, cx| this.not_in_the_bin(folder, why, cx));
+        window.update(|this, _, cx| this.not_in_the_bin(vec![(folder, why)], cx));
     };
     refuse(&mut window, Kept::Forbidden);
     assert_eq!(
@@ -987,7 +998,7 @@ fn what_the_bin_does_not_take_is_deleted_for_good_after_a_question() {
     window.click("Delete for good");
     assert!(!folder.exists());
     assert!(!window.is_drawn("dialog") && !window.is_drawn("tree.ladybird"));
-    window.act(Act::DeleteForGood(folder));
+    window.act(Act::DeleteForGood(vec![folder]));
     window.wait(2000);
     assert!(window.notice().starts_with("Couldn't delete ladybird: "));
 }
@@ -1064,14 +1075,17 @@ fn a_folder_of_the_tree_is_searched_on_its_own() {
             names.collect::<Vec<_>>()
         })
     };
-    window.act(Act::SearchIn(window.path("src")));
+    window.act(Act::SearchIn(vec![window.path("src")]));
     assert!(window.is_drawn("search-results"));
     window.type_in("port");
     assert_eq!(found(&mut window), ["src/a.rs", "src/deep/b.rs"]);
-    window.act(Act::SearchIn(window.path("web")));
+    window.act(Act::SearchIn(vec![window.path("web")]));
     assert_eq!(found(&mut window), ["web/src/c.rs"], "the query stays");
-    window.act(Act::SearchIn(window.folder.clone()));
+    window.act(Act::SearchIn(vec![window.folder.clone()]));
     assert_eq!(found(&mut window).len(), 3, "the project is all of it");
+    let places = ["web", "src/a.rs"].map(|name| window.path(name));
+    window.act(Act::SearchIn(places.into()));
+    assert_eq!(found(&mut window), ["src/a.rs", "web/src/c.rs"]);
 }
 
 #[test]
@@ -1843,7 +1857,7 @@ fn a_window_begins_with_an_empty_tab_or_with_what_it_was_given() {
     let mut window = Window::plain("begin", &[("a.txt", "a")]);
     let (folder, file) = (window.folder.clone(), window.path("a.txt"));
     let begin = |window: &mut Window, paths: Vec<PathBuf>| {
-        window.update(|this, window, cx| this.begin(paths, window, cx));
+        window.update(|this, window, cx| this.begin(paths, None, window, cx));
         window.titles()
     };
     assert_eq!(begin(&mut window, vec![folder.clone()]), ["Untitled-1"]);
@@ -1934,6 +1948,21 @@ fn settings_work_at_once_and_are_written_down() {
     settings.cx.simulate_input(" and nothing else");
     settings.cx.run_until_parked();
     assert!(settings.cx.debug_bounds("Minimap").is_none());
+}
+
+#[test]
+fn git_is_told_to_compare_and_merge_here_after_a_second_press() {
+    let mut settings = SettingsOf::new("settings-git-tool");
+    let file = settings._folder.0.join("gitconfig");
+    settings.click("Use text\\ncode");
+    assert!(settings.cx.debug_bounds("git-tool.lines").is_some());
+    assert!(!file.exists(), "the first press only shows the lines");
+    settings.click("Press again to write");
+    let written = std::fs::read_to_string(&file).unwrap();
+    assert!(written.contains("[difftool \"textncode\"]"), "{written}");
+    assert!(written.contains("--merge --wait"));
+    assert!(settings.cx.debug_bounds("git-tool.lines").is_none());
+    assert!(settings.cx.debug_bounds("settings.said").is_some());
 }
 
 #[test]

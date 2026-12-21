@@ -30,24 +30,99 @@ pub enum Wish {
     RegisterTypes,
     /// `--remove-file-types`, from the uninstaller.
     RemoveTypes,
+    /// Files or folders to compare (spec 18.6).
+    Compare {
+        paths: Vec<PathBuf>,
+        how: Comparing,
+        /// A file that is deleted once the comparison is closed: `--wait`
+        /// waits for it.
+        wait: Option<PathBuf>,
+    },
+}
+
+/// What a launch wants done with the files it names.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Comparing {
+    /// `--diff`: two or three sides.
+    Now,
+    /// `--merge`: the left, the right, the base and the file of the result.
+    Merge,
+    /// From the menu of Explorer, which starts the program once for every
+    /// file chosen there; what comes together is compared.
+    Gather,
+    /// `Choose for comparing` in Explorer.
+    Choose,
+    /// `Compare with the chosen` in Explorer.
+    WithChosen,
 }
 
 /// Read the command line, without the program's name. Other words that begin
 /// with "--" mean nothing here; after a lone "--" everything is a path.
 pub fn wish_from_args(args: impl IntoIterator<Item = OsString>) -> Wish {
     let (mut paths, mut apart, mut only_paths) = (Vec::new(), false, false);
+    let (mut how, mut wait) = (None, None);
+    // A switch whose value comes next.
+    let mut value_of = None;
     for arg in args {
+        match value_of.take() {
+            Some("--done") => {
+                wait = Some(PathBuf::from(&arg));
+                continue;
+            }
+            // The data folder of a debug build is not a path to open.
+            Some(_) => continue,
+            None => {}
+        }
         match arg.to_str().filter(|_| !only_paths) {
             Some("--quit") => return Wish::Quit,
             Some("--register-file-types") => return Wish::RegisterTypes,
             Some("--remove-file-types") => return Wish::RemoveTypes,
             Some("--new-window") => apart = true,
+            Some("--diff") => how = Some(Comparing::Now),
+            Some("--merge") => how = Some(Comparing::Merge),
+            Some("--compare") => how = Some(Comparing::Gather),
+            Some("--choose") => how = Some(Comparing::Choose),
+            Some("--compare-with-chosen") => how = Some(Comparing::WithChosen),
+            // Filled in by the launch with a file of its own.
+            Some("--wait") => wait = Some(PathBuf::new()),
+            Some("--done") => value_of = Some("--done"),
+            Some("--data") => value_of = Some("--data"),
             Some("--") => only_paths = true,
             Some(switch) if switch.starts_with("--") => {}
             _ => paths.push(complete(Path::new(&arg))),
         }
     }
-    Wish::Open { paths, apart }
+    match how {
+        Some(how) => Wish::Compare { paths, how, wait },
+        None => Wish::Open { paths, apart },
+    }
+}
+
+/// The file a waiting launch watches, in the data folder.
+pub fn token(data: &Path) -> Result<PathBuf> {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |since| since.as_nanos());
+    let token = data.join(format!("{nanos:024}-{}.waits", std::process::id()));
+    std::fs::write(&token, "").with_context(|| format!("cannot write {}", token.display()))?;
+    Ok(token)
+}
+
+/// Wait until the comparison is closed, or the program that shows it ends;
+/// a program that was just started has `starting` to show up.
+pub fn wait_for(id: &str, token: &Path, starting: Duration) {
+    // A probe that finds nobody holds the name for a moment: a copy starting
+    // meanwhile hands its wish over and takes the name back when the probe
+    // is gone (`claim`).
+    let runs = || SingleInstance::new(id).is_ok_and(|probe| !probe.is_single());
+    let deadline = Instant::now() + starting;
+    while !runs() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    while token.exists() && runs() {
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    let _ = std::fs::remove_file(token);
 }
 
 /// The whole path: the running copy has another working directory. The
@@ -215,6 +290,63 @@ mod tests {
         );
         // A file that isn't there yet is named in full, too.
         assert!(paths[1].is_absolute() && paths[1].ends_with("--quit"));
+    }
+
+    #[test]
+    fn comparisons_are_told_by_their_switches() {
+        let folder = Folder::new("instance-compare");
+        let (a, b) = (folder.write("a.rs", ""), folder.write("b.rs", ""));
+        let named = [
+            a.to_string_lossy().into_owned(),
+            b.to_string_lossy().into_owned(),
+        ];
+        let compare = |switches: &[&str]| -> Wish {
+            let mut args: Vec<&str> = switches.to_vec();
+            args.extend(named.iter().map(String::as_str));
+            wish(&args)
+        };
+        let expected = |how, wait| Wish::Compare {
+            paths: vec![a.clone(), b.clone()],
+            how,
+            wait,
+        };
+        assert_eq!(compare(&["--diff"]), expected(Comparing::Now, None));
+        assert_eq!(
+            compare(&["--diff", "--wait"]),
+            expected(Comparing::Now, Some(PathBuf::new()))
+        );
+        assert_eq!(compare(&["--merge"]), expected(Comparing::Merge, None));
+        assert_eq!(compare(&["--compare"]), expected(Comparing::Gather, None));
+        assert_eq!(compare(&["--choose"]), expected(Comparing::Choose, None));
+        assert_eq!(
+            compare(&["--compare-with-chosen"]),
+            expected(Comparing::WithChosen, None)
+        );
+        assert_eq!(
+            compare(&["--diff", "--done", "x.waits"]),
+            expected(Comparing::Now, Some(PathBuf::from("x.waits")))
+        );
+        assert_eq!(
+            compare(&["--data", "elsewhere", "--diff"]),
+            expected(Comparing::Now, None)
+        );
+        let token = token(&folder.0).unwrap();
+        assert!(token.exists() && token.to_string_lossy().ends_with(".waits"));
+        // Nobody holds this name, so nobody shows the comparison.
+        wait_for("textncode-test-nobody-runs", &token, Duration::ZERO);
+        assert!(!token.exists());
+        // The program runs: the wait ends when the tab is closed.
+        let id = "textncode-test-a-tab-closes";
+        let _running = SingleInstance::new(id).unwrap();
+        let token = super::token(&folder.0).unwrap();
+        let closing = token.clone();
+        let closes = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(300));
+            std::fs::remove_file(closing).unwrap();
+        });
+        wait_for(id, &token, PATIENCE);
+        closes.join().unwrap();
+        assert!(!token.exists());
     }
 
     #[cfg(windows)]

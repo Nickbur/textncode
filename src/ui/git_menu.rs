@@ -5,13 +5,14 @@ use super::act::Act;
 use super::command::{Cmd, Do, Run};
 use super::commit::{After, How, Takes};
 use super::files_view::{SEARCH_HERE, TERMINAL_HERE};
+use super::palette::Offer;
 use crate::git::Operation;
 use crate::git::refs::Refs;
 use gpui_kit::component::native_menu::NativeMenu;
 use gpui_kit::*;
 
-/// Entries of a submenu that lists stashes, tags or remotes.
-const MOST: usize = 25;
+/// More tags than this stand in a list to choose from and not in the menu.
+const MOST_TAGS: usize = 25;
 
 fn act(act: Act) -> Box<Do> {
     Box::new(Do(act))
@@ -90,7 +91,7 @@ fn ways(refs: &Refs) -> NativeMenu {
     let from = |remote: &String| remote.clone();
     let mut push = NativeMenu::new();
     let mut fetch = NativeMenu::new();
-    for remote in refs.remotes.iter().take(MOST) {
+    for remote in &refs.remotes {
         push = push.menu(remote.clone(), act(Act::PushTo(from(remote))));
         fetch = fetch.menu(remote.clone(), act(Act::FetchFrom(from(remote))));
     }
@@ -132,7 +133,7 @@ fn branches(current: Option<&String>) -> NativeMenu {
 
 fn remotes(refs: &Refs) -> NativeMenu {
     let mut remove = NativeMenu::new();
-    for remote in refs.remotes.iter().take(MOST) {
+    for remote in &refs.remotes {
         remove = remove.menu(remote.clone(), act(Act::RemoveRemote(remote.clone())));
     }
     let menu = NativeMenu::new().menu("Add...", act(Act::AddRemote));
@@ -155,7 +156,7 @@ fn stashes(refs: &Refs) -> NativeMenu {
         .menu("Apply the latest", act(Act::StashApply(0)))
         .menu("Pop the latest", run(Cmd::StashPop))
         .separator();
-    let entries = refs.stash.iter().enumerate().take(MOST);
+    let entries = refs.stash.iter().enumerate();
     entries.fold(menu, |menu, (index, point)| {
         let entry = NativeMenu::new()
             .menu("Pop", act(Act::StashPop(index)))
@@ -167,8 +168,14 @@ fn stashes(refs: &Refs) -> NativeMenu {
 
 fn tags(refs: &Refs) -> NativeMenu {
     let menu = NativeMenu::new().menu("Create...", act(Act::TagAt("HEAD".into())));
-    let newest = refs.tags.iter().take(MOST);
-    let entries = newest.map(|tag| {
+    if refs.tags.len() > MOST_TAGS {
+        return menu
+            .separator()
+            .menu("Check out...", act(Act::Offer(Offer::CheckOutTags)))
+            .menu("Push...", act(Act::Offer(Offer::PushTags)))
+            .menu("Delete...", act(Act::Offer(Offer::DeleteTags)));
+    }
+    let entries = refs.tags.iter().map(|tag| {
         let entry = NativeMenu::new()
             .menu("Check out", act(Act::CheckOut(tag.name.clone())))
             .menu("Push", act(Act::PushTag(tag.name.clone())))
@@ -245,7 +252,7 @@ impl Workbench {
             .separator()
             .menu("Git Graph", run(Cmd::History))
             .menu("Reflog", run(Cmd::Reflog))
-            .menu(SEARCH_HERE, act(Act::SearchIn(root.clone())))
+            .menu(SEARCH_HERE, act(Act::SearchIn(vec![root.clone()])))
             .menu(TERMINAL_HERE, act(Act::Terminal(root)))
             .separator()
             .menu("Clone a repository...", run(Cmd::Clone))

@@ -3,6 +3,7 @@
 //! it is read.
 
 use crate::text::encoding::{Charset, LineEnding};
+use crate::text::sameness::Leniency;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -131,6 +132,65 @@ impl TreeOrder {
     }
 }
 
+/// Where the details of a commit stand in the graph, and how large they are.
+/// Each of the two places keeps sizes of its own.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct CommitPanel {
+    /// Right of the commits instead of below them.
+    pub aside: bool,
+    pub height: f32,
+    pub width: f32,
+    /// The part the message takes below the commits; the files have the rest.
+    pub about_below: f32,
+    /// The same right of the commits.
+    pub about_aside: f32,
+}
+
+impl Default for CommitPanel {
+    fn default() -> CommitPanel {
+        CommitPanel {
+            aside: false,
+            height: 230.,
+            width: 420.,
+            about_below: 0.5,
+            about_aside: 0.4,
+        }
+    }
+}
+
+impl CommitPanel {
+    pub const LEAST_HEIGHT: f32 = 120.;
+    pub const LEAST_WIDTH: f32 = 240.;
+    /// The message and the files both stay in sight.
+    pub const ABOUT: std::ops::RangeInclusive<f32> = 0.15..=0.85;
+
+    /// The part of the message where the details stand now.
+    pub fn about(&self) -> f32 {
+        if self.aside {
+            self.about_aside
+        } else {
+            self.about_below
+        }
+    }
+
+    pub fn set_about(&mut self, part: f32) {
+        let part = part.clamp(*Self::ABOUT.start(), *Self::ABOUT.end());
+        if self.aside {
+            self.about_aside = part;
+        } else {
+            self.about_below = part;
+        }
+    }
+
+    fn is_whole(&self) -> bool {
+        (Self::LEAST_HEIGHT..=10_000.).contains(&self.height)
+            && (Self::LEAST_WIDTH..=10_000.).contains(&self.width)
+            && Self::ABOUT.contains(&self.about_below)
+            && Self::ABOUT.contains(&self.about_aside)
+    }
+}
+
 const WINDOW_TITLE: &str =
     "${folderName}: ${activeEditorShort} | ${activeEditorMedium} - ${appName}";
 
@@ -198,6 +258,8 @@ pub struct Settings {
     pub nest: bool,
     /// Which file hides which: "package.json: package-lock.json".
     pub nesting: String,
+    /// A test hides under the file it is about.
+    pub nest_tests: bool,
     pub show_ignored: bool,
     pub tree_order: TreeOrder,
     /// The open tabs as a list below the tree.
@@ -232,6 +294,17 @@ pub struct Settings {
     /// Files every search of a project leaves out.
     pub search_leave_out: String,
     pub search_cap: usize,
+    /// Left out of folder comparisons, besides what `.gitignore` leaves out.
+    pub compare_leave_out: String,
+    /// Folders compared by size and time instead of what the files hold.
+    pub compare_quick: bool,
+    /// What does not count as a difference.
+    pub compare: Leniency,
+    /// Regular expressions for lines that never count.
+    pub compare_patterns: String,
+    pub compare_moved: bool,
+    /// The sides of the last comparisons, the newest first.
+    pub compare_recent: Vec<Vec<PathBuf>>,
     /// Where npm scripts run: the name of a terminal, see `terminal.rs`.
     pub terminal: String,
     pub terminal_program: String,
@@ -241,6 +314,7 @@ pub struct Settings {
     /// When GitHub has answered last, in seconds since 1970.
     pub updates_asked: i64,
     pub sidebar_width: f32,
+    pub commit_panel: CommitPanel,
     pub recent_folders: Vec<PathBuf>,
     pub recent_files: Vec<PathBuf>,
     /// The user's own keys by the name of their command; an empty one takes
@@ -287,6 +361,7 @@ impl Default for Settings {
             file_types: "*.tpl = HTML".into(),
             nest: true,
             nesting: NESTING.into(),
+            nest_tests: true,
             show_ignored: true,
             tree_order: TreeOrder::default(),
             open_files: true,
@@ -312,6 +387,12 @@ impl Default for Settings {
             search_unsaved: true,
             search_leave_out: "node_modules, vendor".into(),
             search_cap: 50_000,
+            compare_leave_out: "node_modules, target, dist, build, .DS_Store".into(),
+            compare_quick: false,
+            compare: Leniency::default(),
+            compare_patterns: String::new(),
+            compare_moved: false,
+            compare_recent: Vec::new(),
             terminal: String::new(),
             terminal_program: String::new(),
             terminal_arguments: String::new(),
@@ -319,6 +400,7 @@ impl Default for Settings {
             updates_every: Every::default(),
             updates_asked: 0,
             sidebar_width: 260.,
+            commit_panel: CommitPanel::default(),
             recent_folders: Vec::new(),
             recent_files: Vec::new(),
             keys: BTreeMap::new(),
@@ -401,6 +483,16 @@ impl Settings {
             "sidebar width",
             (200. ..=480.).contains(&self.sidebar_width),
             &mut || self.sidebar_width = standard.sidebar_width,
+        );
+        check(
+            "sizes in Git Graph",
+            self.commit_panel.is_whole(),
+            &mut || {
+                self.commit_panel = CommitPanel {
+                    aside: self.commit_panel.aside,
+                    ..standard.commit_panel
+                };
+            },
         );
         repaired
     }
@@ -498,11 +590,11 @@ mod tests {
     fn values_out_of_range_are_repaired_and_named() {
         let folder = Folder::new("settings-repair");
         let path = folder.0.join("settings.json");
-        let text = r#"{"scale":40,"font_size":2,"line_height":3,"tab_width":0,"encoding":"klingon","search_cap":0,"sidebar_width":9}"#;
+        let text = r#"{"scale":40,"font_size":2,"line_height":3,"tab_width":0,"encoding":"klingon","search_cap":0,"sidebar_width":9,"commit_panel":{"width":-4,"about_aside":3}}"#;
         std::fs::write(&path, text).unwrap();
         let (settings, repaired) = Settings::load(&path);
         assert_eq!(settings, Settings::default());
-        assert_eq!(repaired.len(), 7);
+        assert_eq!(repaired.len(), 8);
         assert_eq!(settings.charset(), Charset::UTF8);
     }
 
@@ -540,6 +632,18 @@ mod tests {
         assert_eq!(Settings::default().ruler_columns(), [80, 120]);
         assert_eq!(with("72; 100,").ruler_columns(), [72, 100]);
         assert!(with("wide, 0, 99999, -4").ruler_columns().is_empty());
+    }
+
+    #[test]
+    fn each_place_of_the_details_keeps_its_own_sizes() {
+        let mut panel = CommitPanel::default();
+        panel.set_about(0.3);
+        panel.aside = true;
+        assert!((panel.about() - 0.4).abs() < f32::EPSILON);
+        panel.set_about(7.);
+        assert!((panel.about() - 0.85).abs() < f32::EPSILON);
+        panel.aside = false;
+        assert!((panel.about() - 0.3).abs() < f32::EPSILON);
     }
 
     #[test]

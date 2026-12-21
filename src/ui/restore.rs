@@ -42,6 +42,32 @@ impl Workbench {
             // Some tabs are not kept, so the active one gets another number.
             let mut last = 0;
             for (index, tab) in group.tabs.iter_mut().enumerate() {
+                if let Content::Pair(pair) = &tab.content {
+                    if index <= group.active {
+                        last = tabs.len();
+                    }
+                    let mut kept = Tab {
+                        name: pair.title(),
+                        ..Tab::default()
+                    };
+                    for (side, text) in pair.sides.iter().enumerate() {
+                        let Some((side_kept, unsaved)) = kept_text(text, keep, cx) else {
+                            continue;
+                        };
+                        kept.sides.push(side_kept);
+                        texts.extend(unsaved.map(|text| KeptText {
+                            group: groups.len(),
+                            index: tabs.len(),
+                            tab: pair_key(tab.id, side),
+                            side: Some(side),
+                            text,
+                        }));
+                    }
+                    if kept.sides.len() == 2 {
+                        tabs.push(kept);
+                    }
+                    continue;
+                }
                 if let Some((kept, unsaved)) = kept_tab(tab, keep, cx) {
                     if index <= group.active {
                         last = tabs.len();
@@ -50,6 +76,7 @@ impl Workbench {
                         group: groups.len(),
                         index: tabs.len(),
                         tab: tab.id,
+                        side: None,
                         text,
                     }));
                     tabs.push(kept);
@@ -93,9 +120,7 @@ impl Workbench {
         if let Some(folder) = session.folder.filter(|folder| folder.is_dir()) {
             self.open_folder(folder, window, cx);
             if let Some(project) = &mut self.project {
-                for folder in session.open_folders {
-                    project.tree.reveal(&folder.join("."));
-                }
+                project.tree.reopen(session.open_folders);
                 project.chosen = session.repositories.into_iter().collect();
             }
         }
@@ -110,10 +135,52 @@ impl Workbench {
         }
         let mut unsaved = 0;
         let mut huge = Vec::new();
+        let mut comparisons = Vec::new();
+        let mut pairs = Vec::new();
         let mut groups = Vec::new();
         for (index, tabs) in session.groups.iter().enumerate() {
             let mut group = Group::default();
             for kept in tabs {
+                if kept.sides.len() == 2 {
+                    let mut texts = Vec::new();
+                    for side in &kept.sides {
+                        let found = side
+                            .unsaved
+                            .as_ref()
+                            .and_then(|name| store.read_unsaved(name).ok());
+                        let opened = open_kept(side, found, window, cx).into_iter().next();
+                        if let Some(Content::Text(text)) = opened {
+                            texts.push(text);
+                        }
+                    }
+                    if let (Some(right), Some(left)) = (texts.pop(), texts.pop()) {
+                        let pair = self.new_pair(left, right, window, cx);
+                        let id = self.new_id();
+                        let tab = OpenTab {
+                            id,
+                            preview: false,
+                            content: Content::Pair(Box::new(pair)),
+                        };
+                        unsaved += usize::from(tab.is_dirty());
+                        group.tabs.push(tab);
+                        pairs.push(id);
+                    }
+                    continue;
+                }
+                // Folders are compared again: they may have changed meanwhile.
+                if !kept.compare.is_empty() {
+                    if kept.compare.iter().all(|side| side.is_dir()) {
+                        let id = self.new_id();
+                        let folders = super::folders::FoldersTab::new(kept.compare.clone(), cx);
+                        group.tabs.push(OpenTab {
+                            id,
+                            preview: false,
+                            content: Content::Folders(Box::new(folders)),
+                        });
+                        comparisons.push(id);
+                    }
+                    continue;
+                }
                 if kept.preview {
                     let path = kept.path.as_deref();
                     if let Some(preview) = path.and_then(|path| self.new_preview(path, cx)) {
@@ -157,6 +224,13 @@ impl Workbench {
         for id in huge {
             self.read_rest(id, cx);
         }
+        for id in comparisons {
+            self.read_folders(id, cx);
+            self.listen_to_folders(id, cx);
+        }
+        for id in pairs {
+            self.compare_pair(id, cx);
+        }
         self.focus_active(window, cx);
         self.read_bases(cx);
         if unsaved > 0 {
@@ -190,8 +264,22 @@ pub(super) fn kept_tab(
         )),
         Content::Text(text) if text.waiting.is_none() => kept_text(text, keep, cx),
         Content::Huge(huge) => huge.kept(keep, cx),
+        Content::Folders(folders) => Some((
+            Tab {
+                compare: folders.sides.clone(),
+                name: folders.title(),
+                ..Tab::default()
+            },
+            None,
+        )),
         _ => None,
     }
+}
+
+/// The keeper's name for a text of a comparison: apart from the numbers of
+/// tabs, one for each side.
+fn pair_key(tab: u64, side: usize) -> u64 {
+    u64::MAX / 2 + tab * 2 + side as u64
 }
 
 fn kept_text(text: &TextTab, keep: bool, cx: &App) -> Option<(Tab, Option<Unsaved>)> {

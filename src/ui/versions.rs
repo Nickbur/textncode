@@ -861,13 +861,13 @@ impl Workbench {
         choose: impl Fn(&mut Self, &Touched, bool, &mut Context<Self>) + Clone + 'static,
         cx: &mut Context<Self>,
     ) -> Vec<AnyElement> {
-        use crate::files::folders::{Node, tree};
+        use crate::files::folders::{Node, Place, tree};
         let mut rows: Vec<AnyElement> = Vec::new();
         let own = first.and_then(|first| files.iter().find(|file| file.name == first));
         if let Some(own) = own.filter(|_| files.len() > 1) {
             let place = own.name.rsplit_once('/').map_or("", |(folder, _)| folder);
             let on = shown == own.name;
-            let row = self.committed_file(own, 0, on, Some(place), choose.clone(), cx);
+            let row = self.committed_file(own, (0, None), on, Some(place), choose.clone(), cx);
             rows.push(row.into_any_element());
             rows.push(
                 div()
@@ -879,13 +879,18 @@ impl Workbench {
             );
         }
         let names: Vec<&str> = files.iter().map(|file| file.name.as_str()).collect();
-        let folded = &self.folded_commits;
-        for node in tree(&names, |path| !folded.contains(path)) {
+        let turned = &self.turned_commits;
+        let is_open = |place: Place| match place {
+            Place::Folder(path) => !turned.contains(path),
+            Place::File(name) => turned.contains(name),
+        };
+        let nesting = super::project::nesting(config::settings(cx));
+        for node in tree(&names, &nesting, is_open) {
             rows.push(match node {
-                Node::File { index, depth } => {
+                Node::File { index, depth, open } => {
                     let file = &files[index];
                     let on = shown == file.name;
-                    self.committed_file(file, depth, on, None, choose.clone(), cx)
+                    self.committed_file(file, (depth, open), on, None, choose.clone(), cx)
                         .into_any_element()
                 }
                 Node::Folder {
@@ -920,21 +925,25 @@ impl Workbench {
             .gap(u(4.))
             .hover(move |style| style.bg(p.hover()))
             .cursor_pointer()
-            .on_click(cx.listener(move |this, _, _, cx| {
-                if !this.folded_commits.remove(&path) {
-                    this.folded_commits.insert(path.clone());
-                }
-                cx.notify();
-            }))
+            .on_click(cx.listener(move |this, _, _, cx| this.turn_committed(&path, cx)))
             .child(drawing(super::change_rows::arrow(open), 14., hsla(p.muted)))
             .child(super::controls::folder_icon(&name, open, cx))
             .child(div().min_w_0().truncate().child(label))
     }
 
+    /// Fold a folder of committed files, or open a file others hide under.
+    fn turn_committed(&mut self, name: &str, cx: &mut Context<Self>) {
+        if !self.turned_commits.remove(name) {
+            self.turned_commits.insert(name.to_string());
+        }
+        cx.notify();
+    }
+
     fn committed_file(
         &self,
         file: &Touched,
-        depth: usize,
+        // With whether the files under it show, if there are any.
+        (depth, open): (usize, Option<bool>),
         on: bool,
         // The folder, for the one that stands apart from the tree.
         place: Option<&str>,
@@ -945,12 +954,19 @@ impl Workbench {
         let name = name_of(Path::new(&file.name));
         let key = if place.is_some() { "own" } else { "touched" };
         let selector = format!("{key}.{}", file.name);
-        let (chosen, menu) = (file.clone(), file.name.clone());
+        let (chosen, menu, turned) = (file.clone(), file.name.clone(), file.name.clone());
+        let arrow = super::change_rows::arrow_place(open, format!("arrow.{selector}"), cx);
+        let arrow = arrow.when(open.is_some(), |arrow| {
+            arrow.on_click(cx.listener(move |this, _, _, cx| {
+                cx.stop_propagation();
+                this.turn_committed(&turned, cx);
+            }))
+        });
         div()
             .id(SharedString::from(selector.clone()))
             .debug_selector(move || selector)
             .h(u(24.))
-            .pl(u(28. + 12. * depth as f32))
+            .pl(u(8. + 12. * depth as f32))
             .pr(u(10.))
             .flex()
             .items_center()
@@ -975,6 +991,7 @@ impl Workbench {
                         .show(event.position, window, cx);
                 }),
             )
+            .child(arrow)
             .child(super::controls::file_icon(&name, cx))
             .child(
                 div()
