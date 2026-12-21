@@ -300,6 +300,11 @@ impl Workbench {
         let Some(tab) = self.tab(id) else {
             return Saving::Done;
         };
+        if matches!(tab.content, super::tabs::Content::Pair(_)) {
+            self.save_pair(id, window, cx);
+            let left = self.tab(id).is_some_and(super::tabs::Tab::is_dirty);
+            return if left { Saving::Failed } else { Saving::Done };
+        }
         if !matches!(tab.content, super::tabs::Content::Merge(_)) {
             return self.save_tab(id, window, cx);
         }

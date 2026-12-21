@@ -11,6 +11,7 @@ mod change_rows;
 mod changes;
 pub mod command;
 mod commit;
+mod compare_view;
 pub mod config;
 mod controls;
 mod dialogs;
@@ -21,6 +22,7 @@ mod editing;
 mod files;
 mod files_view;
 mod find_bar;
+mod folders;
 mod frame;
 mod git_menu;
 mod history;
@@ -37,6 +39,7 @@ mod notices;
 mod open_files;
 mod overlay;
 mod paint;
+mod pair;
 mod palette;
 mod pasting;
 mod path_line;
@@ -71,6 +74,7 @@ mod welcome;
 mod window_tests;
 mod working;
 
+use crate::instance::Wish;
 use crate::keeping::Keeper;
 use crate::session::{Session, Store};
 use crate::settings::CommitPanel;
@@ -96,15 +100,17 @@ pub(crate) enum Section {
     Files,
     Search,
     Changes,
+    Compare,
     Scripts,
 }
 
 impl Section {
-    const ALL: [Section; 4] = [
+    const ALL: [Section; 5] = [
         Section::Files,
         Section::Search,
         Section::Changes,
         Section::Scripts,
+        Section::Compare,
     ];
 }
 
@@ -146,6 +152,7 @@ pub(crate) struct Workbench {
     pub(crate) search: search_view::SearchView,
     changes: changes::ChangesView,
     pub(crate) scripts: scripts::ScriptsView,
+    pub(crate) compare: compare_view::CompareView,
     /// The colours the open comparisons were painted with.
     look: theme::Look,
 
@@ -179,10 +186,23 @@ pub(crate) struct Workbench {
     last_fetch: std::time::Instant,
     watch: Option<watch::Watch>,
     drag: Option<Drag>,
+    /// The file a waiting launch watches, for the comparison that comes next
+    /// (spec 18.6).
+    next_done: Option<PathBuf>,
+    /// The same for the tabs of comparisons that are open, by their number:
+    /// two launches may wait for one tab.
+    waiters: std::collections::HashMap<u64, Vec<PathBuf>>,
     /// The terminals a test would have seen, with what runs in them.
     #[cfg(test)]
     started: Vec<(PathBuf, String)>,
     _subscriptions: Vec<Subscription>,
+}
+
+/// A closed window lets every launch go that waits for one of its tabs.
+impl Drop for Workbench {
+    fn drop(&mut self) {
+        self.let_all_waiting_go();
+    }
 }
 
 impl Workbench {
@@ -217,6 +237,7 @@ impl Workbench {
         let search = search_view::SearchView::new(window, cx);
         let changes = changes::ChangesView::new();
         let scripts = scripts::ScriptsView::new(window, cx);
+        let compare = compare_view::CompareView::new(window, cx);
         let find = find_bar::FindBar::new(window, cx);
         let sidebar_width = config::settings(cx).sidebar_width;
         let mut this = Workbench {
@@ -236,6 +257,7 @@ impl Workbench {
             search,
             changes,
             scripts,
+            compare,
             look: theme::look(),
             groups: vec![tabs::Group::default()],
             turned_commits: std::collections::HashSet::new(),
@@ -259,6 +281,8 @@ impl Workbench {
             last_fetch: std::time::Instant::now(),
             watch: None,
             drag: None,
+            next_done: None,
+            waiters: std::collections::HashMap::new(),
             #[cfg(test)]
             started: Vec::new(),
             _subscriptions: vec![appearance, settings, lost, moved, monitor, used],
@@ -270,16 +294,22 @@ impl Workbench {
 
     /// The first thing a window shows: what it had, what the program was
     /// started with, or an empty tab.
+    /// Bring back the tabs, then open what the launch named: files and
+    /// folders, or a comparison.
     pub(crate) fn begin(
         &mut self,
         files: Vec<PathBuf>,
+        wish: Option<Wish>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         self.restore(window, cx);
         // A file is read beside the window and gets its tab a little later.
-        let comes = files.iter().any(|path| !path.is_dir());
+        let comes = wish.is_some() || files.iter().any(|path| !path.is_dir());
         self.open_paths(files, window, cx);
+        if let Some(Wish::Compare { paths, how, wait }) = wish {
+            self.receive_compare(paths, how, wait, window, cx);
+        }
         if !comes && self.tabs().next().is_none() && config::settings(cx).start_empty {
             self.new_file(window, cx);
         }
@@ -343,19 +373,25 @@ impl Workbench {
 
 /// Open a window with a folder of its own, files, or nothing yet.
 pub fn open_window(paths: Vec<PathBuf>, cx: &mut App) {
+    open_window_with(paths, None, cx);
+}
+
+fn open_window_with(paths: Vec<PathBuf>, wish: Option<Wish>, cx: &mut App) {
     let sessions = crate::config::sessions_dir(&config::shared(cx).read(cx).data);
     let store = Store::new(&sessions)
         .inspect_err(|e| log::error!("the tabs of this window can't be kept: {e}"))
         .ok();
     let frame = frame::next(cx);
     show_window(store, frame, cx, move |workbench, window, cx| {
-        workbench.begin(paths, window, cx);
+        workbench.begin(paths, wish, window, cx);
     });
 }
 
 /// Open the windows of the last run again, each with its folder, and those
-/// that `paths` need beside them.
-pub fn restore_windows(paths: Vec<PathBuf>, apart: bool, cx: &mut App) {
+/// that `paths` need beside them. A comparison the launch asked for goes to
+/// the window opened last: windows open a little later, so it can't be
+/// handed to one afterwards.
+pub fn restore_windows(paths: Vec<PathBuf>, apart: bool, wish: Option<Wish>, cx: &mut App) {
     let sessions = crate::config::sessions_dir(&config::shared(cx).read(cx).data);
     let stores: Vec<(Store, Session)> = Store::all(&sessions)
         .into_iter()
@@ -371,15 +407,26 @@ pub fn restore_windows(paths: Vec<PathBuf>, apart: bool, cx: &mut App) {
         shares.push((0, Vec::new()));
     }
     let there = stores.len();
+    let fresh: Vec<Vec<PathBuf>> = shares
+        .iter()
+        .filter(|share| share.0 >= there)
+        .map(|share| share.1.clone())
+        .collect();
+    let mut wish = wish;
     for (index, (store, session)) in stores.into_iter().enumerate() {
         let own = shares.iter_mut().find(|share| share.0 == index);
         let paths = own.map(|share| std::mem::take(&mut share.1));
+        let then = (fresh.is_empty() && index + 1 == there)
+            .then(|| wish.take())
+            .flatten();
         show_window(Some(store), session.frame, cx, |workbench, window, cx| {
-            workbench.begin(paths.unwrap_or_default(), window, cx);
+            workbench.begin(paths.unwrap_or_default(), then, window, cx);
         });
     }
-    for (_, paths) in shares.into_iter().filter(|share| share.0 >= there) {
-        open_window(paths, cx);
+    let count = fresh.len();
+    for (index, paths) in fresh.into_iter().enumerate() {
+        let then = (index + 1 == count).then(|| wish.take()).flatten();
+        open_window_with(paths, then, cx);
     }
 }
 

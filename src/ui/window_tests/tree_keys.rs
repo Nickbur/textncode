@@ -227,14 +227,15 @@ fn two_files_are_compared_with_what_is_typed() {
     window.keys("ctrl-end");
     window.type_in("\nmore");
     let (a, b) = (window.path("a.rs"), window.path("b.rs"));
-    window.act(Act::CompareFiles(a, b));
+    window.act(Act::Compare(vec![a, b]));
     window.wait(600);
-    let (title, said, new) = window.read(|this| match &this.active_tab().unwrap().content {
-        Content::Diff(diff) => (diff.title(), diff.said(), diff.new_text()),
-        _ => panic!("a comparison"),
+    let (title, new, dirty) = window.workbench.read_with(&window.cx, |this, cx| {
+        match &this.active_tab().unwrap().content {
+            Content::Pair(pair) => (pair.title(), pair.sides[1].text(cx), pair.sides[1].dirty),
+            _ => panic!("a comparison"),
+        }
     });
     assert_eq!(title, "a.rs - b.rs");
-    assert_eq!(said, "a.rs against b.rs", "named from the project");
-    assert!(window.is_drawn("diff.said"));
     assert_eq!(new, "b\nmore", "the unsaved text counts");
+    assert!(dirty);
 }

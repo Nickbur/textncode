@@ -27,6 +27,7 @@ use std::time::Duration;
 
 mod caret;
 mod choosing;
+mod comparing;
 mod git_work;
 mod graph;
 mod huge;
@@ -1852,7 +1853,7 @@ fn a_window_begins_with_an_empty_tab_or_with_what_it_was_given() {
     let mut window = Window::plain("begin", &[("a.txt", "a")]);
     let (folder, file) = (window.folder.clone(), window.path("a.txt"));
     let begin = |window: &mut Window, paths: Vec<PathBuf>| {
-        window.update(|this, window, cx| this.begin(paths, window, cx));
+        window.update(|this, window, cx| this.begin(paths, None, window, cx));
         window.titles()
     };
     assert_eq!(begin(&mut window, vec![folder.clone()]), ["Untitled-1"]);
@@ -1943,6 +1944,21 @@ fn settings_work_at_once_and_are_written_down() {
     settings.cx.simulate_input(" and nothing else");
     settings.cx.run_until_parked();
     assert!(settings.cx.debug_bounds("Minimap").is_none());
+}
+
+#[test]
+fn git_is_told_to_compare_and_merge_here_after_a_second_press() {
+    let mut settings = SettingsOf::new("settings-git-tool");
+    let file = settings._folder.0.join("gitconfig");
+    settings.click("Use text\\ncode");
+    assert!(settings.cx.debug_bounds("git-tool.lines").is_some());
+    assert!(!file.exists(), "the first press only shows the lines");
+    settings.click("Press again to write");
+    let written = std::fs::read_to_string(&file).unwrap();
+    assert!(written.contains("[difftool \"textncode\"]"), "{written}");
+    assert!(written.contains("--merge --wait"));
+    assert!(settings.cx.debug_bounds("git-tool.lines").is_none());
+    assert!(settings.cx.debug_bounds("settings.said").is_some());
 }
 
 #[test]

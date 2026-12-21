@@ -87,6 +87,16 @@ impl Tints {
     }
 }
 
+/// The colour of a mark beside a line: what was removed, what was added or
+/// changed, and in a comparison what only moved.
+pub(crate) fn mark_colour(mark: Mark, p: super::theme::Palette) -> u32 {
+    match mark {
+        Mark::Deleted => p.remove,
+        Mark::Moved => p.accent,
+        Mark::Added | Mark::Modified => p.add,
+    }
+}
+
 impl LineDecorationProvider for Tints {
     fn line_decorations(&self, rows: Range<usize>, cx: &App) -> Vec<LineDecoration> {
         let p = palette(cx);
@@ -95,11 +105,7 @@ impl LineDecorationProvider for Tints {
             .iter()
             .filter(|(lines, _)| lines.start < rows.end && lines.end > rows.start)
             .flat_map(|(lines, mark)| {
-                let colour = hsla(match mark {
-                    Mark::Deleted => p.remove,
-                    _ => p.add,
-                })
-                .opacity(0.1);
+                let colour = hsla(mark_colour(*mark, p)).opacity(0.1);
                 (lines.start.max(rows.start)..lines.end.min(rows.end))
                     .map(move |row| LineDecoration::new(row).with_background(colour))
             })
@@ -145,6 +151,8 @@ pub(crate) struct TextTab {
     /// Set by an edit: the marks are out of date.
     pub stale: bool,
     pub hits: RangeDecorationCollection,
+    /// The words that differ, in a comparison of files.
+    pub words: RangeDecorationCollection,
     /// The symbols with the version of the text they were read from.
     pub outline: RefCell<(u64, Symbols)>,
     /// The tag at the caret and its partner, when they have one name.
@@ -286,7 +294,7 @@ impl TextTab {
         });
         let tints = Tints::default();
         let sheet = super::paint::sheet();
-        let (hits, pair, ruler) = editor.update(cx, |editor, cx| {
+        let (hits, words, pair, ruler) = editor.update(cx, |editor, cx| {
             let shown = if tier == Tier::Full {
                 language
             } else {
@@ -295,6 +303,7 @@ impl TextTab {
             editor.set_highlighter_factory(super::paint::factory(shown, sheet.clone()), cx);
             editor.create_line_decorations_collection(Rc::new(tints.clone()), cx);
             (
+                editor.create_range_decorations_collection(Vec::new(), cx),
                 editor.create_range_decorations_collection(Vec::new(), cx),
                 editor.create_range_decorations_collection(Vec::new(), cx),
                 editor.create_overview_ruler_decorations_collection(Vec::new(), cx),
@@ -336,6 +345,7 @@ impl TextTab {
             layer: super::overlay::Layer::default(),
             stale: false,
             hits,
+            words,
             outline: RefCell::new((u64::MAX, Rc::default())),
             linked: None,
             pair,
@@ -377,11 +387,7 @@ impl TextTab {
                 let end = start_of(&rope, lines.end.max(lines.start + 1));
                 OverviewRulerDecoration::new(start..end.max(start))
                     .with_lane(OverviewRulerLane::Left)
-                    .with_color(hsla(if mark == Mark::Deleted {
-                        p.remove
-                    } else {
-                        p.add
-                    }))
+                    .with_color(hsla(mark_colour(mark, p)))
             })
             .collect();
         // More marks than the scrollbar has pixels only cost time.
@@ -552,6 +558,9 @@ impl Workbench {
         cx: &mut Context<Self>,
     ) {
         match event {
+            InputEvent::Change if let Some((id, side)) = self.pair_of_editor(editor) => {
+                self.pair_changed(id, side, window, cx);
+            }
             InputEvent::Change => {
                 let Some(tab) = self.tab_of_editor(editor) else {
                     return;
@@ -580,7 +589,10 @@ impl Workbench {
                 self.settle(window, cx);
                 cx.notify();
             }
-            InputEvent::Focus => self.focused_editor(editor, cx),
+            InputEvent::Focus => {
+                self.pair_focused(editor);
+                self.focused_editor(editor, cx);
+            }
             _ => {}
         }
     }

@@ -594,6 +594,8 @@ impl Workbench {
     pub(super) fn count_marks(&mut self, cx: &mut Context<Self>) {
         let wanted: Vec<_> = self
             .tabs()
+            // The sides of a comparison are colored by it, not by git.
+            .filter(|tab| !matches!(tab.content, Content::Pair(_)))
             .filter_map(|tab| {
                 let text = tab.text_tab().filter(|text| text.stale)?;
                 let rope = text.editor.read(cx).text().clone();

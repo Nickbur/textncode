@@ -35,6 +35,7 @@ pub(super) enum Page {
     Files,
     Search,
     Git,
+    Compare,
     Npm,
     Keyboard,
     Updates,
@@ -42,12 +43,13 @@ pub(super) enum Page {
 }
 
 impl Page {
-    const ALL: [Page; 9] = [
+    const ALL: [Page; 10] = [
         Page::Appearance,
         Page::Editor,
         Page::Files,
         Page::Search,
         Page::Git,
+        Page::Compare,
         Page::Npm,
         Page::Keyboard,
         Page::Updates,
@@ -61,6 +63,7 @@ impl Page {
             Page::Files => "Files",
             Page::Search => "Search",
             Page::Git => "Git",
+            Page::Compare => "Compare",
             Page::Npm => "npm",
             Page::Keyboard => "Keyboard",
             Page::Updates => "Updates",
@@ -84,6 +87,8 @@ enum Control {
     Theme,
     Recovery,
     TryTerminal,
+    /// text\ncode as git difftool and mergetool (spec 18.6).
+    GitTool,
     /// What is known about a newer version.
     Updates,
 }
@@ -302,6 +307,17 @@ const SETTINGS: &[Setting] = &[
     row(Page::Git, "Delete unmerged branches", "How the question about a branch starts", Control::Switch(|s| &mut s.force_branch)),
     row(Page::Git, "Ask before discarding", "Undo brings them back until the window closes", Control::Switch(|s| &mut s.confirm_discard)),
     row(Page::Git, "Type the branch for a hard reset", "When it would leave commits behind", Control::Switch(|s| &mut s.typed_reset)),
+    row(Page::Git, "Use for git difftool and mergetool", "Writes text\\ncode into the global settings of git", Control::GitTool),
+
+    row(Page::Compare, "Leave out of folders", "Besides what .gitignore leaves out", Control::Text(|s| &mut s.compare_leave_out)),
+    row(Page::Compare, "Folders by size and date", "Quick, without reading the files", Control::Switch(|s| &mut s.compare_quick)),
+    row(Page::Compare, "Line endings and encoding", "CRLF, LF and a byte order mark are no difference", Control::Switch(|s| &mut s.compare.endings)),
+    row(Page::Compare, "Spaces", "How many spaces and tabs is no difference", Control::Switch(|s| &mut s.compare.spaces)),
+    row(Page::Compare, "Blank lines", "Blank lines are no difference", Control::Switch(|s| &mut s.compare.blank)),
+    row(Page::Compare, "Case", "Hello and hello are the same", Control::Switch(|s| &mut s.compare.case)),
+    row(Page::Compare, "Lines by pattern", "Lines that match a pattern below are no difference", Control::Switch(|s| &mut s.compare.patterns)),
+    row(Page::Compare, "Patterns", "Regular expressions, apart by ;", Control::Text(|s| &mut s.compare_patterns)),
+    row(Page::Compare, "Moved blocks", "Lines that only moved have a color of their own", Control::Switch(|s| &mut s.compare_moved)),
 
     row(Page::Npm, "Terminal", "Where scripts run", Control::Choice(Choice::Terminal)),
     row(Page::Npm, "Custom program", "When Custom is chosen", Control::Text(|s| &mut s.terminal_program)),
@@ -326,6 +342,8 @@ pub(super) struct SettingsWindow {
     said: Option<String>,
     /// The next press deletes what is kept.
     clearing: bool,
+    /// The lines for git are shown; the next press writes them.
+    tooling: bool,
     /// The section the next press sets back.
     resetting: Option<Page>,
     scroll: ScrollHandle,
@@ -334,6 +352,45 @@ pub(super) struct SettingsWindow {
     /// The fields of the settings that are written by hand, by their rows.
     fields: BTreeMap<usize, Entity<InputState>>,
     _subscriptions: Vec<Subscription>,
+}
+
+/// What git is told: the keys of its global settings and their values. git
+/// runs the commands through its shell, so the path has forward slashes.
+fn tool_lines(exe: &std::path::Path) -> Vec<(String, String)> {
+    let exe = exe.display().to_string().replace('\\', "/");
+    [
+        ("diff.tool", "textncode".to_string()),
+        (
+            "difftool.textncode.cmd",
+            format!("\"{exe}\" --diff --wait \"$LOCAL\" \"$REMOTE\""),
+        ),
+        ("merge.tool", "textncode".to_string()),
+        (
+            "mergetool.textncode.cmd",
+            format!("\"{exe}\" --merge --wait \"$LOCAL\" \"$REMOTE\" \"$BASE\" \"$MERGED\""),
+        ),
+        ("mergetool.textncode.trustExitCode", "false".to_string()),
+    ]
+    .into_iter()
+    .map(|(key, value)| (key.to_string(), value))
+    .collect()
+}
+
+/// Write the lines with git itself, to `place`: its global settings, or a file
+/// of a test's own.
+fn write_tool(lines: &[(String, String)], place: &[String]) -> Result<(), String> {
+    for (key, value) in lines {
+        let done = std::process::Command::new("git")
+            .arg("config")
+            .args(place)
+            .args([key, value])
+            .output()
+            .map_err(|e| e.to_string())?;
+        if !done.status.success() {
+            return Err(String::from_utf8_lossy(&done.stderr).trim().to_string());
+        }
+    }
+    Ok(())
 }
 
 /// The one Settings window there is.
@@ -431,6 +488,7 @@ impl SettingsWindow {
             filter,
             recording: None,
             said: None,
+            tooling: false,
             clearing: false,
             resetting: None,
             scroll: ScrollHandle::new(),
@@ -452,6 +510,28 @@ impl SettingsWindow {
                 input.update(cx, |input, cx| input.set_value(value, window, cx));
             }
         }
+    }
+
+    /// The first press shows the lines, the second one writes them.
+    fn use_for_git(&mut self, cx: &mut Context<Self>) {
+        self.tooling = !self.tooling;
+        if self.tooling {
+            cx.notify();
+            return;
+        }
+        let exe = std::env::current_exe().unwrap_or_default();
+        // A test must not change the settings of the computer it runs on.
+        let place = if cfg!(test) {
+            let file = config::shared(cx).read(cx).data.join("gitconfig");
+            vec!["--file".to_string(), file.display().to_string()]
+        } else {
+            vec!["--global".to_string()]
+        };
+        self.said = Some(match write_tool(&tool_lines(&exe), &place) {
+            Ok(()) => "git difftool and git mergetool open text\\ncode now".into(),
+            Err(why) => format!("git refused: {why}"),
+        });
+        cx.notify();
     }
 
     fn try_terminal(&mut self, cx: &mut Context<Self>) {
@@ -731,6 +811,46 @@ impl SettingsWindow {
                 .child(field(&self.fields[&index], false, window, cx))
                 .into_any_element(),
             Control::Updates => super::updates::row(cx).into_any_element(),
+            Control::GitTool => {
+                let lines = tool_lines(&std::env::current_exe().unwrap_or_default());
+                let shown = lines
+                    .iter()
+                    .map(|(key, value)| div().child(format!("git config --global {key} {value}")));
+                // The lines name the program's path: they wrap instead of
+                // pushing the button out of the window.
+                div()
+                    .w(u(320.))
+                    .flex_none()
+                    .flex()
+                    .flex_col()
+                    .items_end()
+                    .gap(u(4.))
+                    .child(
+                        button(
+                            if self.tooling {
+                                "Press again to write"
+                            } else {
+                                "Use text\\ncode"
+                            },
+                            cx,
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| this.use_for_git(cx))),
+                    )
+                    .when(self.tooling, |column| {
+                        column.child(
+                            div()
+                                .debug_selector(|| "git-tool.lines".into())
+                                .w_full()
+                                .flex()
+                                .flex_col()
+                                .gap(u(2.))
+                                .font_family(super::theme::mono(cx))
+                                .text_size(u(11.))
+                                .children(shown),
+                        )
+                    })
+                    .into_any_element()
+            }
             Control::TryTerminal => button("Open terminal", cx)
                 .on_click(cx.listener(|this, _, _, cx| this.try_terminal(cx)))
                 .into_any_element(),
@@ -852,7 +972,7 @@ fn reset(settings: &mut Settings, page: Page) {
             }
             Control::Text(words) => words(settings).clone_from(words(&mut standard)),
             Control::Theme => settings.appearance = standard.appearance,
-            Control::Recovery | Control::TryTerminal | Control::Updates => {}
+            Control::Recovery | Control::TryTerminal | Control::GitTool | Control::Updates => {}
         }
     }
 }

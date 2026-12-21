@@ -4,6 +4,7 @@
 
 pub mod choice;
 pub mod clipboard;
+pub mod compare;
 pub mod copying;
 pub mod disk;
 pub mod folders;

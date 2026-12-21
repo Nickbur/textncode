@@ -3,6 +3,7 @@
 //! it is read.
 
 use crate::text::encoding::{Charset, LineEnding};
+use crate::text::sameness::Leniency;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -293,6 +294,17 @@ pub struct Settings {
     /// Files every search of a project leaves out.
     pub search_leave_out: String,
     pub search_cap: usize,
+    /// Left out of folder comparisons, besides what `.gitignore` leaves out.
+    pub compare_leave_out: String,
+    /// Folders compared by size and time instead of what the files hold.
+    pub compare_quick: bool,
+    /// What does not count as a difference.
+    pub compare: Leniency,
+    /// Regular expressions for lines that never count.
+    pub compare_patterns: String,
+    pub compare_moved: bool,
+    /// The sides of the last comparisons, the newest first.
+    pub compare_recent: Vec<Vec<PathBuf>>,
     /// Where npm scripts run: the name of a terminal, see `terminal.rs`.
     pub terminal: String,
     pub terminal_program: String,
@@ -375,6 +387,12 @@ impl Default for Settings {
             search_unsaved: true,
             search_leave_out: "node_modules, vendor".into(),
             search_cap: 50_000,
+            compare_leave_out: "node_modules, target, dist, build, .DS_Store".into(),
+            compare_quick: false,
+            compare: Leniency::default(),
+            compare_patterns: String::new(),
+            compare_moved: false,
+            compare_recent: Vec::new(),
             terminal: String::new(),
             terminal_program: String::new(),
             terminal_arguments: String::new(),

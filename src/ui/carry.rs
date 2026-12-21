@@ -119,6 +119,9 @@ impl Workbench {
             Content::History(_) => Cargo::Run(Cmd::History),
             Content::Reflog(_) => Cargo::Run(Cmd::Reflog),
             Content::Refused(refused) => Cargo::Act(Act::Open(refused.path.clone())),
+            Content::Folders(folders) => Cargo::Act(Act::Compare(folders.sides.clone())),
+            Content::Pair(pair) if pair.is_dirty() => return Err("Save both sides first"),
+            Content::Pair(pair) => Cargo::Act(Act::Compare(pair.paths())),
             Content::Preview(preview) => Cargo::Act(Act::Preview(preview.path.clone(), false)),
         })
     }

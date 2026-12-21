@@ -392,30 +392,9 @@ impl Workbench {
         let Some(tab) = self.tab(id).and_then(|tab| tab.text_tab()) else {
             return div();
         };
-        let settings = config::settings(cx);
-        let size = settings.font_size as f32;
-        let minimap = settings.minimap;
-        let p = palette(cx);
+        let minimap = config::settings(cx).minimap;
         let marks = self.script_marks(tab, cx);
-        let view = cx.weak_entity();
-        let editor = Editor::new(&tab.editor)
-            .appearance(false)
-            .bordered(false)
-            .size_full()
-            .font_family(mono(cx))
-            .text_size(px(size))
-            .line_height(px(settings.line_height as f32))
-            .gutter_style(
-                GutterStyle::default()
-                    .with_gap(px(12.))
-                    .with_line_number_color(hsla(p.gutter))
-                    .with_active_line_number_color(hsla(p.text))
-                    .with_line_number_font_size(px((size - 1.).max(8.))),
-            )
-            .context_menu(move |menu, _, cx| {
-                view.update(cx, |this, cx| this.editor_menu(menu, cx))
-                    .unwrap_or_else(|_| NativeMenu::new())
-            });
+        let editor = self.code_editor(tab, cx);
         div()
             .flex_1()
             .min_h_0()
@@ -460,6 +439,37 @@ impl Workbench {
                     )
                     .when(minimap, |row| row.child(self.minimap_view(tab, cx))),
             )
+    }
+
+    /// The editor of a text as every view of one draws it: the tab, and the
+    /// sides of a comparison.
+    pub(super) fn code_editor(
+        &self,
+        tab: &super::text_tab::TextTab,
+        cx: &mut Context<Self>,
+    ) -> Editor {
+        let settings = config::settings(cx);
+        let size = settings.font_size as f32;
+        let p = palette(cx);
+        let view = cx.weak_entity();
+        Editor::new(&tab.editor)
+            .appearance(false)
+            .bordered(false)
+            .size_full()
+            .font_family(mono(cx))
+            .text_size(px(size))
+            .line_height(px(settings.line_height as f32))
+            .gutter_style(
+                GutterStyle::default()
+                    .with_gap(px(12.))
+                    .with_line_number_color(hsla(p.gutter))
+                    .with_active_line_number_color(hsla(p.text))
+                    .with_line_number_font_size(px((size - 1.).max(8.))),
+            )
+            .context_menu(move |menu, _, cx| {
+                view.update(cx, |this, cx| this.editor_menu(menu, cx))
+                    .unwrap_or_else(|_| NativeMenu::new())
+            })
     }
 
     pub(super) fn editor_menu(&self, menu: NativeMenu, cx: &Context<Self>) -> NativeMenu {

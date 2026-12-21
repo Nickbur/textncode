@@ -81,6 +81,11 @@ pub enum Cmd {
     ShowSearch,
     ShowChanges,
     ShowScripts,
+    ShowCompare,
+    /// In a comparison: the picked rows or the change of the caret to the
+    /// other side.
+    CopyRight,
+    CopyLeft,
     RunScript,
     Preview,
     PreviewAside,
@@ -164,6 +169,8 @@ enum Where {
     CodeOrTree,
     /// In the tree.
     Tree,
+    /// In a comparison of files or folders.
+    Compare,
     /// In a Markdown file and in its preview.
     Markdown,
     /// In the palette.
@@ -181,6 +188,7 @@ impl Where {
             Where::Code => &["Code > Input"],
             Where::CodeOrTree => &["Code > Input", "Tree"],
             Where::Tree => &["Tree"],
+            Where::Compare => &["Compare"],
             Where::Markdown => &["Markdown > Code > Input", "Preview"],
             Where::List => &["List > Input"],
             Where::Searches => &["Searches > Input"],
@@ -189,7 +197,7 @@ impl Where {
 }
 
 use LineCommand as L;
-use Where::{Code, CodeOrTree, List, Markdown, Searches, Tree, Window};
+use Where::{Code, CodeOrTree, Compare, List, Markdown, Searches, Tree, Window};
 
 /// Ctrl with an arrow goes by paragraphs on Windows; on macOS these keys mean
 /// other things everywhere.
@@ -207,6 +215,14 @@ const DELETING: [&str; 2] = if cfg!(target_os = "macos") {
     ["mod-backspace", "mod-alt-backspace"]
 } else {
     ["delete", "shift-delete"]
+};
+
+/// Carrying across in a comparison, as WinMerge does; on macOS Option with an
+/// arrow goes by words.
+const CARRYING: [&str; 2] = if cfg!(target_os = "macos") {
+    ["ctrl-alt-right", "ctrl-alt-left"]
+} else {
+    ["alt-right", "alt-left"]
 };
 
 const REPLACING: [&str; 2] = if cfg!(target_os = "macos") {
@@ -290,6 +306,9 @@ const COMMANDS: &[(Cmd, &str, &str, Where)] = &[
     (Cmd::ShowSearch, "Show search", "mod-2", Window),
     (Cmd::ShowChanges, "Show git", "mod-3", Window),
     (Cmd::ShowScripts, "Show npm scripts", "mod-4", Window),
+    (Cmd::ShowCompare, "Show compare", "mod-5", Window),
+    (Cmd::CopyRight, "Copy to the right", CARRYING[0], Compare),
+    (Cmd::CopyLeft, "Copy to the left", CARRYING[1], Compare),
     (Cmd::RunScript, "Run an npm script...", "", Window),
     (Cmd::Preview, "Markdown preview", "mod-shift-v", Markdown),
     (Cmd::PreviewAside, "Markdown preview beside the text", "mod-k v", Markdown),

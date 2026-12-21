@@ -113,12 +113,6 @@ impl DiffTab {
         }
     }
 
-    /// The text of the new side, as a test reads it.
-    #[cfg(test)]
-    pub fn new_text(&self) -> String {
-        self.new.to_string()
-    }
-
     pub fn title(&self) -> String {
         let name = name_of(Path::new(&self.name));
         match &self.source {
@@ -140,7 +134,7 @@ impl DiffTab {
         self.name == name && self.source == source
     }
 
-    pub(super) fn said(&self) -> String {
+    fn said(&self) -> String {
         let commit = |hash: &str| {
             if hash == EMPTY_TREE {
                 "nothing".to_string()
@@ -199,18 +193,6 @@ impl Workbench {
         };
         let staged = is_in(status.map(|s| &s.staged)) && !is_in(status.map(|s| &s.changed));
         self.show_change(&name, staged, false, window, cx);
-    }
-
-    /// Two files of the tree against each other.
-    pub(super) fn compare_files(
-        &mut self,
-        old: PathBuf,
-        new: PathBuf,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let name = name_of(&new);
-        self.show_diff(&name, None, Source::Files { old, new }, false, window, cx);
     }
 
     pub(super) fn compare_with_disk(
@@ -412,6 +394,14 @@ impl Workbench {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if let Some(id) = self.active_folders() {
+            self.turn_folders(id, forward, cx);
+            return;
+        }
+        if let Some(id) = self.active_pair() {
+            self.turn_pair(id, forward, window, cx);
+            return;
+        }
         match self.active_tab_mut().map(|tab| &mut tab.content) {
             Some(Content::Diff(diff)) => {
                 let count = diff.changes.len();

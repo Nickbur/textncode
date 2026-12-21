@@ -739,16 +739,9 @@ fn question_for_good(kept: Vec<(PathBuf, Kept)>) -> Question {
 /// The reasons stand in a list, each beside its file.
 fn why_several_stay(kept: &[(PathBuf, Kept)]) -> (String, Vec<String>) {
     let bin = super::act::trash_name();
-    let reason = |why: &Kept| match why {
-        Kept::InUse => "another program has something in it open".to_string(),
-        Kept::TooLarge => "too large".into(),
-        Kept::NoBin => format!("no {bin} on this drive, or it is turned off"),
-        Kept::Forbidden => "no rights".into(),
-        Kept::Other(said) => said.clone(),
-    };
     let items = kept
         .iter()
-        .map(|(path, why)| format!("{}: {}", name_of(path), reason(why)))
+        .map(|(path, why)| format!("{}: {}", name_of(path), why.said(bin)))
         .collect();
     let paths: Vec<PathBuf> = kept.iter().map(|(path, _)| path.clone()).collect();
     (

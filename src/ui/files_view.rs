@@ -134,11 +134,12 @@ fn acts_on(chosen: &[PathBuf], here: &Path, root: &Path) -> Vec<Vec<(String, Act
         .filter(|path| !path.is_dir())
         .cloned()
         .collect();
-    // Two files and nothing else can be compared.
-    let compare = match files.as_slice() {
-        [old, new] if chosen.len() == 2 => Some((
-            "Compare 2 files".to_string(),
-            Act::CompareFiles(old.clone(), new.clone()),
+    // Two or three of one kind can be compared.
+    let folders = chosen.len() - files.len();
+    let compare = match chosen.len() {
+        2 | 3 if folders == 0 || files.is_empty() => Some((
+            format!("Compare {}", counted_paths(chosen)),
+            Act::Compare(chosen.to_vec()),
         )),
         _ => None,
     };
@@ -670,8 +671,13 @@ impl Workbench {
         let mut acts = clipboard_acts(std::slice::from_ref(&folder), &folder, "");
         // The project itself is only pasted into.
         acts.retain(|(_, act)| !is_root || matches!(act, Act::PasteInto(_)));
-        let mut menu = with_acts(menu, acts, can_paste())
-            .separator()
+        let menu = with_acts(menu, acts, can_paste()).separator();
+        let menu = if is_root {
+            menu
+        } else {
+            Self::comparing_items(menu, &folder, cx).separator()
+        };
+        let mut menu = menu
             .menu(
                 "Open in a new window",
                 act(Act::OpenFolderAside(folder.clone())),
@@ -728,7 +734,8 @@ impl Workbench {
             .as_ref()
             .map(|project| relative(&project.folder, &path));
         let acts = clipboard_acts(std::slice::from_ref(&path), &path, "");
-        with_acts(menu, acts, can_paste())
+        let menu = with_acts(menu, acts, can_paste()).separator();
+        Self::comparing_items(menu, &path, cx)
             .separator()
             .menu(
                 "Copy path",
@@ -743,6 +750,26 @@ impl Workbench {
             .menu("Rename...", act(Act::Rename(path.clone())))
             .menu("Delete", act(Act::Delete(vec![path])))
             .show(at, window, cx);
+    }
+
+    /// `Choose for comparing`, and `Compare with the chosen` once something
+    /// else is chosen.
+    fn comparing_items(menu: NativeMenu, path: &Path, cx: &App) -> NativeMenu {
+        let act = |act: Act| Box::new(Do(act));
+        let chosen = Self::chosen_for_comparing(cx).filter(|chosen| chosen != path);
+        let label = match &chosen {
+            Some(chosen) => format!("Compare with {}", name_of(chosen)),
+            None => "Compare with the chosen".to_string(),
+        };
+        menu.menu(
+            "Choose for comparing",
+            act(Act::ChooseForComparing(path.to_path_buf())),
+        )
+        .menu_with_disabled(
+            label,
+            chosen.is_none(),
+            act(Act::CompareWithChosen(path.to_path_buf())),
+        )
     }
 
     pub(super) fn open_aside(&mut self, path: &Path, window: &mut Window, cx: &mut Context<Self>) {
@@ -807,18 +834,24 @@ mod tests {
         assert!(acts[7].1 == Act::Copy("docs\ndocs/map.md\nb.rs".into()));
         assert!(acts[8].1 == Act::Delete(highest));
         let folders = offered(&[&docs, &root.join("src")]);
-        assert_eq!(folders[0].0, "Search in 2 folders", "nothing to open");
-        // Two files, and only two, are compared.
+        assert_eq!(folders[0].0, "Compare 2 folders", "nothing to open");
+        // Two or three of one kind are compared.
         let a = root.join("src/a.rs");
         let two = offered(&[&a, &b]);
         assert!(
             two[1]
                 == (
                     "Compare 2 files".into(),
-                    Act::CompareFiles(a.clone(), b.clone())
+                    Act::Compare(vec![a.clone(), b.clone()])
                 )
         );
-        assert_eq!(offered(&[&a, &b, &map])[1].0, "Search in 3 files");
-        assert_eq!(offered(&[&a, &docs])[1].0, "Search in 2 items");
+        assert_eq!(offered(&[&a, &b, &map])[1].0, "Compare 3 files");
+        assert_eq!(
+            offered(&[&a, &docs])[1].0,
+            "Search in 2 items",
+            "not of one kind"
+        );
+        let four = offered(&[&a, &b, &map, &root.join("src")]);
+        assert_eq!(four[1].0, "Search in 4 items");
     }
 }

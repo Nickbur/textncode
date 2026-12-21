@@ -64,10 +64,13 @@ impl Workbench {
                 !self.tree_targets().is_empty()
             }
             Cmd::ReopenTab => !self.closed.is_empty(),
-            Cmd::Blame | Cmd::LineHistory => text && repository,
-            Cmd::DiffFile | Cmd::FileHistory | Cmd::NextChange | Cmd::PreviousChange => {
-                repository && self.active_tab().is_some()
+            Cmd::CopyRight | Cmd::CopyLeft => {
+                self.active_folders().is_some() || self.active_pair().is_some()
             }
+            Cmd::Blame | Cmd::LineHistory => text && repository,
+            Cmd::DiffFile | Cmd::FileHistory => repository && self.active_tab().is_some(),
+            // Comparisons of files and folders have changes without git.
+            Cmd::NextChange | Cmd::PreviousChange => self.active_tab().is_some(),
             Cmd::History
             | Cmd::Reflog
             | Cmd::StageAll
@@ -231,6 +234,11 @@ impl Workbench {
             Cmd::ShowSearch => self.show_section(Section::Search, window, cx),
             Cmd::ShowChanges => self.show_section(Section::Changes, window, cx),
             Cmd::ShowScripts => self.show_section(Section::Scripts, window, cx),
+            Cmd::ShowCompare => self.show_section(Section::Compare, window, cx),
+            Cmd::CopyRight | Cmd::CopyLeft if self.active_pair().is_some() => {
+                self.carry_at_caret(cmd == Cmd::CopyRight, window, cx);
+            }
+            Cmd::CopyRight | Cmd::CopyLeft => self.copy_in_comparison(cmd == Cmd::CopyRight, cx),
             Cmd::RunScript => self.offer(Offer::Scripts, window, cx),
             Cmd::Preview => self.toggle_preview(false, window, cx),
             Cmd::PreviewAside => self.toggle_preview(true, window, cx),

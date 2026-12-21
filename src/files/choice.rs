@@ -4,6 +4,24 @@ use super::tree::Row;
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
+/// A row of a list that can be chosen: of the tree, or of a comparison of
+/// folders.
+pub trait Placed {
+    fn place(&self) -> &Path;
+}
+
+impl Placed for Row {
+    fn place(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Placed for PathBuf {
+    fn place(&self) -> &Path {
+        self
+    }
+}
+
 #[derive(Debug, Default)]
 pub struct Choice {
     chosen: HashSet<PathBuf>,
@@ -67,15 +85,18 @@ impl Choice {
 
     /// Choose everything between the row clicked last and this one, with the
     /// mouse or with an arrow.
-    pub fn reach(&mut self, path: &Path, rows: &[Row]) {
-        let place = |path: &Path| rows.iter().position(|row| row.path == path);
+    pub fn reach<T: Placed>(&mut self, path: &Path, rows: &[T]) {
+        let place = |path: &Path| rows.iter().position(|row| row.place() == path);
         let Some(to) = place(path) else {
             return;
         };
         let from = self.last.as_deref().and_then(place).unwrap_or(to);
         let between = &rows[from.min(to)..=from.max(to)];
-        self.chosen = between.iter().map(|row| row.path.clone()).collect();
-        self.last = Some(rows[from].path.clone());
+        self.chosen = between
+            .iter()
+            .map(|row| row.place().to_path_buf())
+            .collect();
+        self.last = Some(rows[from].place().to_path_buf());
         self.current = Some(path.to_path_buf());
         self.begins = false;
     }
@@ -90,9 +111,9 @@ impl Choice {
 
     /// Forget what is on no row any more: nothing may happen to a file that
     /// nobody sees marked.
-    pub fn keep(&mut self, rows: &[Row]) {
+    pub fn keep<T: Placed>(&mut self, rows: &[T]) {
         if !self.chosen.is_empty() {
-            let shown: HashSet<&Path> = rows.iter().map(|row| row.path.as_path()).collect();
+            let shown: HashSet<&Path> = rows.iter().map(Placed::place).collect();
             self.chosen.retain(|path| shown.contains(path.as_path()));
         }
     }

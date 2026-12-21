@@ -77,17 +77,20 @@ pub fn carry(
     moving: bool,
     go_on: &mut dyn FnMut(u64, u64) -> bool,
 ) -> Carried {
+    // The top of a drive has no folder to be copied beside, and counting its
+    // files would read the whole drive.
+    let paths: Vec<(&PathBuf, &Path)> = paths
+        .iter()
+        .filter_map(|path| Some((path, folder.or(path.parent())?)))
+        .collect();
     let mut progress = Progress {
         done: 0,
-        total: paths.iter().map(|path| count(path)).sum(),
+        total: paths.iter().map(|(path, _)| count(path)).sum(),
         go_on,
         refused: Vec::new(),
     };
     let mut carried = Carried::default();
-    for path in paths {
-        let Some(folder) = folder.or(path.parent()) else {
-            continue;
-        };
+    for (path, folder) in paths {
         // It would copy what it has just made, without an end.
         if folder.starts_with(path) {
             let why = "it can't go into itself".to_string();
@@ -126,6 +129,46 @@ pub fn carry(
                 }
                 carried.made.push((path.clone(), to));
             }
+        }
+    }
+    carried.refused = progress.refused;
+    carried
+}
+
+/// Copy each file or folder onto its place, which may be on another drive. What
+/// is there already goes to the bin first (spec 18.3); what the bin doesn't
+/// take stays, and the copy with it.
+pub fn copy_over(pairs: &[(PathBuf, PathBuf)], go_on: &mut dyn FnMut(u64, u64) -> bool) -> Carried {
+    let mut progress = Progress {
+        done: 0,
+        total: pairs.iter().map(|(from, _)| count(from)).sum(),
+        go_on,
+        refused: Vec::new(),
+    };
+    let mut carried = Carried::default();
+    for (from, to) in pairs {
+        if fs::symlink_metadata(to).is_ok()
+            && let Err(why) = removal::to_bin(to)
+        {
+            progress.refused.push((to.clone(), why.said("trash")));
+            continue;
+        }
+        if let Some(folder) = to.parent()
+            && let Err(e) = fs::create_dir_all(folder)
+        {
+            progress.refused.push((to.clone(), disk::reason(&e)));
+            continue;
+        }
+        match progress.copy(from, to) {
+            Step::Failed => {}
+            Step::Stopped => {
+                if from.is_dir() {
+                    let _ = removal::for_good(to);
+                }
+                carried.stopped = true;
+                break;
+            }
+            Step::Made => carried.made.push((from.clone(), to.clone())),
         }
     }
     carried.refused = progress.refused;
@@ -316,6 +359,31 @@ mod tests {
         );
         assert!(root.join("docs copy/empty").is_dir());
         assert_eq!(fs::read_to_string(root.join("a copy.rs")).unwrap(), "a");
+    }
+
+    #[test]
+    fn a_copy_over_puts_the_old_one_in_the_bin_first() {
+        let folder = Folder::new("copy-over");
+        folder.write("left/a.rs", "new");
+        folder.write("left/docs/map.md", "map");
+        folder.write("right/a.rs", "old");
+        let root = &folder.0;
+        let pairs = [
+            (root.join("left/a.rs"), root.join("right/a.rs")),
+            (root.join("left/docs"), root.join("right/deep/docs")),
+            (root.join("left/gone.rs"), root.join("right/gone.rs")),
+        ];
+        let carried = copy_over(&pairs, &mut always);
+        assert_eq!(carried.made.len(), 2);
+        assert_eq!(carried.refused.len(), 1, "gone.rs was never there");
+        assert_eq!(fs::read_to_string(root.join("right/a.rs")).unwrap(), "new");
+        assert!(root.join("right/deep/docs/map.md").exists());
+        let stopped = copy_over(&pairs[1..2], &mut |_, _| false);
+        assert!(stopped.stopped && !root.join("right/deep/docs").exists());
+        // A file where its folder should go is in the way.
+        folder.write("right/blocked", "x");
+        let blocked = [(root.join("left/a.rs"), root.join("right/blocked/a.rs"))];
+        assert_eq!(copy_over(&blocked, &mut always).refused.len(), 1);
     }
 
     #[test]

@@ -14,8 +14,10 @@ pub mod markdown;
 pub mod matcher;
 pub mod outline;
 pub mod painted;
+pub mod sameness;
 pub mod syntax;
 pub mod tags;
+pub mod three;
 
 /// The line `offset` is in, from 0, and the byte offset that line starts at.
 pub fn line_at(text: &str, offset: usize) -> (usize, usize) {

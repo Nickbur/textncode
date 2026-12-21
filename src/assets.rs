@@ -22,6 +22,7 @@ icons![
     "branch",
     "check",
     "chevron-down",
+    "chevron-left",
     "chevron-right",
     "close",
     "cloud",

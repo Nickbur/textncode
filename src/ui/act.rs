@@ -49,8 +49,20 @@ pub enum Act {
     PasteInto(PathBuf),
     /// A copy beside each.
     Duplicate(Vec<PathBuf>),
-    /// The first file against the second.
-    CompareFiles(PathBuf, PathBuf),
+    /// Two or three files or folders, from the left (spec 18.1).
+    Compare(Vec<PathBuf>),
+    ChooseForComparing(PathBuf),
+    CompareWithChosen(PathBuf),
+    // A comparison of folders, by the number of its tab
+    CompareOpen(u64),
+    /// From one side to another.
+    CompareCopy(u64, usize, usize),
+    /// Asks first, then makes the second side like the first: the picked
+    /// rows, or everything with `true`.
+    CompareAlike(u64, usize, usize, bool),
+    CompareAlikeNow(u64, usize, usize, bool),
+    CompareDelete(u64, usize),
+    CompareReveal(u64, usize),
     Delete(Vec<PathBuf>),
     /// Past the bin, which didn't take it.
     DeleteForGood(Vec<PathBuf>),
@@ -177,6 +189,7 @@ impl Workbench {
             then: act.clone(),
         };
         match act {
+            Act::CompareAlike(id, from, to, whole) => self.ask_alike(*id, *from, *to, *whole),
             Act::Delete(paths) if settings.confirm_delete => Some(Question {
                 items: self.several(paths),
                 ..ask(
@@ -367,7 +380,29 @@ impl Workbench {
             Act::CopyFiles(paths) => self.put_on_clipboard(paths, false, window, cx),
             Act::PasteInto(place) => self.paste_into(&place, window, cx),
             Act::Duplicate(paths) => self.carry(paths, None, false, cx),
-            Act::CompareFiles(old, new) => self.compare_files(old, new, window, cx),
+            Act::Compare(sides) => self.start_compare(sides, window, cx),
+            Act::ChooseForComparing(path) => self.choose_for_comparing(path, cx),
+            Act::CompareWithChosen(path) => {
+                if let Some(chosen) = Self::chosen_for_comparing(cx) {
+                    self.start_compare(vec![chosen, path], window, cx);
+                }
+            }
+            Act::CompareOpen(id) => self.open_picked(id, window, cx),
+            Act::CompareCopy(id, from, to) => self.copy_across(id, from, to, cx),
+            Act::CompareAlike(id, from, to, whole) | Act::CompareAlikeNow(id, from, to, whole) => {
+                self.make_alike(id, from, to, whole, cx);
+            }
+            Act::CompareDelete(id, side) => {
+                let paths = self.picked_on(id, side);
+                if !paths.is_empty() {
+                    self.act(Act::Delete(paths), window, cx);
+                }
+            }
+            Act::CompareReveal(id, side) => {
+                if let Some(path) = self.picked_on(id, side).first() {
+                    cx.reveal_path(path);
+                }
+            }
             Act::Delete(paths) => self.delete(paths, cx),
             Act::DeleteForGood(paths) => self.delete_for_good(paths, cx),
             Act::Move(paths, folder) => drop(self.move_all(paths, &folder, cx)),

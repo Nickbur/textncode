@@ -19,6 +19,19 @@ pub enum Kept {
     Other(String),
 }
 
+impl Kept {
+    /// Why, in a few words, with the name of the bin of this system.
+    pub fn said(&self, bin: &str) -> String {
+        match self {
+            Kept::InUse => "another program has something in it open".into(),
+            Kept::TooLarge => format!("too large for the {bin}"),
+            Kept::NoBin => format!("no {bin} on this drive, or it is turned off"),
+            Kept::Forbidden => "no rights to it".into(),
+            Kept::Other(said) => said.clone(),
+        }
+    }
+}
+
 /// What Windows answers when the bin doesn't take something (`sherrors.h` and
 /// `winerror.h`).
 mod code {

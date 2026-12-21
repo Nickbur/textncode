@@ -54,6 +54,10 @@ pub struct Tab {
     pub mark: bool,
     pub ending: LineEnding,
     pub language: Option<String>,
+    /// The sides of a comparison of folders.
+    pub compare: Vec<PathBuf>,
+    /// The two texts of a comparison of files, each kept like a tab.
+    pub sides: Vec<Tab>,
 }
 
 /// An unsaved text as it was kept.
@@ -125,10 +129,12 @@ impl Store {
             &self.folder.join("session.json"),
             serde_json::to_string_pretty(session)?.as_bytes(),
         )?;
+        // The sides of a comparison of two files keep texts of their own.
         let kept: Vec<u64> = session
             .groups
             .iter()
             .flatten()
+            .flat_map(|tab| std::iter::once(tab).chain(&tab.sides))
             .filter_map(|tab| number_of(tab.unsaved.as_ref()?))
             .collect();
         for entry in std::fs::read_dir(&self.folder)?.flatten() {
@@ -238,8 +244,17 @@ mod tests {
             selection: (4, 9),
             ..Tab::default()
         };
+        let side = |unsaved: &str| Tab {
+            unsaved: Some(unsaved.into()),
+            ..Tab::default()
+        };
+        let pair = Tab {
+            name: "tide.rs - tide.rs".into(),
+            sides: vec![side("4.text"), side("5.text")],
+            ..Tab::default()
+        };
         let session = Session {
-            groups: vec![vec![tab]],
+            groups: vec![vec![tab, pair]],
             active: vec![0],
             ratio: 0.5,
             ..Session::default()
@@ -249,6 +264,8 @@ mod tests {
         };
         write("1.text", "half a thought");
         write("2.text", "of a closed tab");
+        write("4.text", "the left side");
+        write("5.text", "the right side");
         store.save(&session).unwrap();
         let again = Store::all(&folder.0);
         assert_eq!(again, std::slice::from_ref(&store));
@@ -258,9 +275,13 @@ mod tests {
         };
         assert_eq!(text, "half a thought");
         assert!(again[0].read_unsaved("2.text").is_err());
+        assert!(
+            again[0].read_unsaved("5.text").is_ok(),
+            "a side keeps its text"
+        );
         write("3.pieces", "no journal");
         assert!(again[0].read_unsaved("3.pieces").is_err());
-        assert_eq!(store.last_number(), 3);
+        assert_eq!(store.last_number(), 5);
         assert!(Store::size(&folder.0) > 14);
     }
 

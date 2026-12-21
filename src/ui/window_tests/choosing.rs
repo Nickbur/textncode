@@ -224,7 +224,12 @@ fn one_question_names_everything_the_bin_does_not_take() {
         "Couldn't delete b.rs and e.rs: you have no rights to them"
     );
     assert!(window.is_drawn("item.docs: another program has something in it open"));
-    assert!(window.is_drawn("item.a.rs: too large"));
+    let large = if cfg!(windows) {
+        "item.a.rs: too large for the Recycle Bin"
+    } else {
+        "item.a.rs: too large for the Trash"
+    };
+    assert!(window.is_drawn(large));
     assert!(window.is_drawn("item.b.rs: no such bin"));
     assert!(window.is_drawn("Try again"));
     window.click("Delete for good");

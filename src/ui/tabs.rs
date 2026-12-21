@@ -53,6 +53,10 @@ pub(crate) enum Content {
     Versions(Box<VersionsTab>),
     Preview(Box<PreviewTab>),
     Merge(Box<MergeTab>),
+    /// Two or three folders side by side.
+    Folders(Box<super::folders::FoldersTab>),
+    /// Two files side by side, both of them edited.
+    Pair(Box<super::pair::PairTab>),
     Refused(Refused),
 }
 
@@ -77,6 +81,8 @@ impl Tab {
             Content::Preview(preview) => format!("Preview {}", name_of(&preview.path)),
             Content::Reflog(_) => "Reflog".into(),
             Content::Merge(merge) => format!("{} (merge)", name_of(Path::new(&merge.name))),
+            Content::Folders(folders) => folders.title(),
+            Content::Pair(pair) => pair.title(),
             Content::Refused(refused) => name_of(&refused.path),
         }
     }
@@ -103,6 +109,8 @@ impl Tab {
             Content::Preview(preview) => file(&name_of(&preview.path)),
             Content::Reflog(_) => own("reflog"),
             Content::Merge(merge) => file(&merge.name),
+            Content::Folders(_) => own("diff"),
+            Content::Pair(pair) => file(&pair.sides[0].name),
             Content::Refused(refused) => file(&name_of(&refused.path)),
         }
     }
@@ -116,9 +124,11 @@ impl Tab {
         }
     }
 
+    /// The text of the tab; of a comparison of files, the side with the caret.
     pub fn text_tab(&self) -> Option<&TextTab> {
         match &self.content {
             Content::Text(text) => Some(text),
+            Content::Pair(pair) => Some(&pair.sides[pair.focused]),
             _ => None,
         }
     }
@@ -126,6 +136,7 @@ impl Tab {
     pub fn text_tab_mut(&mut self) -> Option<&mut TextTab> {
         match &mut self.content {
             Content::Text(text) => Some(text),
+            Content::Pair(pair) => Some(&mut pair.sides[pair.focused]),
             _ => None,
         }
     }
@@ -158,6 +169,7 @@ impl Tab {
             Content::Text(text) => text.dirty,
             Content::Huge(huge) => huge.dirty,
             Content::Merge(merge) => merge.dirty,
+            Content::Pair(pair) => pair.is_dirty(),
             _ => false,
         }
     }
@@ -423,6 +435,13 @@ impl Workbench {
         cx: &mut Context<Self>,
     ) -> u64 {
         let id = self.new_id();
+        // A launch that waits for a comparison waits for this tab.
+        if matches!(
+            content,
+            Content::Folders(_) | Content::Pair(_) | Content::Merge(_)
+        ) {
+            self.wait_on(id);
+        }
         let tab = Tab {
             id,
             preview,
@@ -781,6 +800,9 @@ impl Workbench {
             };
             let held = &mut self.groups[group];
             let tab = held.tabs.remove(index);
+            for token in self.waiters.remove(id).into_iter().flatten() {
+                let _ = std::fs::remove_file(token);
+            }
             if held.active > index || held.active >= held.tabs.len() {
                 held.active = held.active.saturating_sub(1);
             }
@@ -913,6 +935,8 @@ impl Workbench {
             Some(Content::Versions(_)) => self.versions_view(id, cx),
             Some(Content::Preview(_)) => self.preview_view(id, cx),
             Some(Content::Merge(_)) => self.merge_view(id, window, cx),
+            Some(Content::Folders(_)) => self.folders_view(id, window, cx),
+            Some(Content::Pair(_)) => self.pair_view(id, window, cx),
             Some(Content::Refused(refused)) => self.refused_view(id, refused, cx),
             None => div(),
         }
@@ -1268,6 +1292,11 @@ impl Workbench {
 }
 
 /// What the system calls showing a file in its folder.
+/// Where a file is shown: "Explorer" or "Finder".
+pub(super) fn reveal_place() -> &'static str {
+    if cfg!(windows) { "Explorer" } else { "Finder" }
+}
+
 pub(super) fn reveal_label() -> &'static str {
     if cfg!(windows) {
         "Show in Explorer"
