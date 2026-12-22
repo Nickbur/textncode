@@ -83,8 +83,9 @@ fn here(stroke: &str) -> String {
         return stroke.to_string();
     }
     match rest {
-        // Cmd+Tab belongs to the system, so tabs turn with Ctrl there too.
-        "tab" | "shift-tab" => stroke.to_string(),
+        // Cmd+Tab and Cmd+Space belong to the system, so tabs turn and words
+        // are offered with Ctrl there too.
+        "tab" | "shift-tab" | "space" => stroke.to_string(),
         "home" => "cmd-up".into(),
         "end" => "cmd-down".into(),
         "h" => "cmd-alt-f".into(),

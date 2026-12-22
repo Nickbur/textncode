@@ -43,6 +43,15 @@ impl Window {
         (name, self.line())
     }
 
+    /// Back and Forward by the keys they have here. On macOS those are Ctrl+-
+    /// and Ctrl+Shift+-, which `keys` cannot write the Windows way: Alt with an
+    /// arrow there carries across a comparison.
+    fn walk(&mut self, way: Cmd) {
+        let keys = way.keys().expect("Back and Forward have keys");
+        self.cx.simulate_keystrokes(&keys);
+        self.settle();
+    }
+
     fn side_button(&mut self, way: NavigationDirection) {
         let at = self.place("editor").center();
         let button = MouseButton::Navigate(way);
@@ -66,19 +75,19 @@ fn a_name_leads_to_its_definition_and_back_again() {
     window.wait(400);
     assert_eq!(window.here(), ("find.ts".into(), 1));
     // The variable of the function goes before anything outside.
-    window.keys("alt-left");
+    window.walk(Cmd::Back);
     assert_eq!(window.here(), ("store.ts".into(), 3));
     window.caret(4, 16);
     window.keys("f12");
     window.wait(400);
     assert_eq!(window.here(), ("store.ts".into(), 3));
     assert_eq!(window.selected(), "row");
-    window.keys("alt-left");
+    window.walk(Cmd::Back);
     assert_eq!(window.here(), ("main.ts".into(), 3));
-    window.keys("alt-right");
+    window.walk(Cmd::Forward);
     assert_eq!(window.here().0, "store.ts");
-    window.keys("alt-left");
-    window.keys("alt-left");
+    window.walk(Cmd::Back);
+    window.walk(Cmd::Back);
     assert_eq!(window.here().0, "main.ts", "there is nothing before it");
 }
 
@@ -265,11 +274,11 @@ fn the_way_back_goes_over_files_and_far_lines() {
     });
     window.open("b.txt");
     window.run(Cmd::NewFile);
-    window.keys("alt-left");
+    window.walk(Cmd::Back);
     assert_eq!(window.here(), ("b.txt".into(), 1));
-    window.keys("alt-left");
+    window.walk(Cmd::Back);
     assert_eq!(window.here(), ("a.txt".into(), 150));
-    window.keys("alt-left");
+    window.walk(Cmd::Back);
     assert_eq!(window.here(), ("a.txt".into(), 1));
     // The side buttons of the mouse do the same.
     window.side_button(NavigationDirection::Forward);
@@ -283,8 +292,8 @@ fn the_way_back_goes_over_files_and_far_lines() {
     });
     window.update(|this, window, cx| this.close_tabs(vec![id], window, cx));
     std::fs::remove_file(window.path("b.txt")).unwrap();
-    window.keys("alt-right");
+    window.walk(Cmd::Forward);
     assert_eq!(window.here(), ("a.txt".into(), 150));
-    window.keys("alt-right");
+    window.walk(Cmd::Forward);
     assert!(window.read(|this| this.active_tab().unwrap().path().is_none()));
 }
