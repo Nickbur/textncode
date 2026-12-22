@@ -1,7 +1,7 @@
 # Building text\ncode
 
 Rust 1.100 or newer, a C compiler for the grammars and the regular expressions (Visual Studio Build Tools on Windows,
-Xcode on macOS), and git on the `PATH` (tested with 2.54). The first build compiles about 460 crates.
+Xcode on macOS), and git 2.35 or newer on the `PATH` (tested with 2.54). The first build compiles about 500 crates.
 
 ## Run
 
@@ -32,13 +32,18 @@ three authors and a remote beside it, so every command can be tried: staging, me
 | --- | --- |
 | `editor`, `clean`, `split`, `cursors`, `columns`, `comment`, `vue`, `colors`, `long-name`, `open-files` | the editor and the tree |
 | `huge`, `huge-find`, `huge-replace`, `huge-diff`, `huge-line` | files that are read in parts |
-| `markdown`, `markdown-aside` | the Markdown preview |
+| `markdown`, `markdown-aside`, `svg` | the previews of Markdown and SVG |
+| `picture`, `picture-diff` | pictures, and two versions of one |
+| `words` | words of the open files while typing |
+| `review`, `compare-branches`, `compare-copy` | going through changes, two branches, a text without a file |
+| `notes`, `note-field`, `note-card` | notes on lines, and an agent that waits for them |
 | `scripts`, `run-script` | npm scripts |
 | `welcome`, `welcome-folder` | a window without tabs |
-| `find`, `replace`, `search`, `search-empty`, `searches` | searching |
+| `find`, `replace`, `search`, `search-lines`, `search-empty`, `searches` | searching |
 | `finder`, `palette`, `symbols`, `project-symbols` | the palette |
-| `changes`, `several`, `branches`, `switch-blocked`, `no-git`, `git-error`, `pushing`, `new-tag` | git, with one repository and with five |
-| `diff`, `blame`, `author`, `history`, `history-filter`, `commit`, `file-history`, `line-history`, `reflog` | changes and history |
+| `changes`, `several`, `branches`, `switch-blocked`, `pick`, `pushing`, `new-tag` | git, with one repository and with five |
+| `no-git`, `old-git`, `git-error`, `sign-in` | what git refuses |
+| `diff`, `blame`, `author`, `history`, `history-filter`, `commit`, `file-history`, `kept-copies`, `line-history`, `reflog` | changes and history |
 | `conflict`, `abort`, `rebase`, `rebase-stopped` | a merge that stopped, an interactive rebase |
 | `changed-on-disk`, `deleted`, `binary`, `unsaved` | trouble with a file |
 | `settings`, `about` | the Settings window |
@@ -61,8 +66,8 @@ npm run license-check    # regenerate THIRD-PARTY-NOTICES
 2. `cargo fmt --check`, `cargo clippy` with warnings as errors
 3. `cargo deny check licenses bans sources`: permissive licences only, plus MPL-2.0 for crates used unmodified
 4. Vitest for the scripts, at 80% coverage for each file
-5. `cargo llvm-cov` for the Rust code: 80% of all lines and regions, 90% for text, files, git and the huge files
-   (`scripts/coverage-check.mjs`)
+5. `cargo llvm-cov` for the Rust code: 80% of all lines and regions, 90% for text, files, git, the huge files and
+   the notes (`scripts/coverage-check.mjs`)
 6. `cargo build --release`
 
 It needs three cargo tools, installed once:
@@ -78,7 +83,14 @@ cargo install cargo-llvm-cov --locked
 `cargo test` runs everything. Not with `--release`: the window tests find buttons by their names, which GPUI records in
 debug builds only. Those tests (`src/ui/window_tests.rs` and the folder beside it) open the real window off screen, press
 its keys and buttons where they are drawn, and look at the files and the repository afterwards. They need git, and take
-about four minutes: most of that is git making the repositories.
+about five minutes: most of that is git making the repositories.
+
+One test is left out of that. It writes a file of 1 GB into the temp folder, opens it, types into it, compares the times
+with what the editor promises, and deletes the file. Run it before a release and after a change in `src/huge`:
+
+```bash
+cargo test one_gigabyte -- --ignored --nocapture
+```
 
 ## Packages and releases
 

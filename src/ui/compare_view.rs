@@ -1,17 +1,21 @@
 //! The Compare section of the rail (spec 18.1): the sides of a comparison,
 //! typed, chosen or dropped, and the recent comparisons.
 
+use super::act::Act;
+use super::command::Do;
 use super::controls::{button, field, icon_button, main_button};
 use super::files::{Asked, ask};
 use super::theme::{hsla, palette, u};
 use super::{Workbench, config};
 use crate::files::compare::{BASE, LEFT, RIGHT};
 use crate::files::name_of;
-use crate::instance::Comparing;
+use crate::instance::{Comparing, Waiter};
 use gpui_kit::component::input::{InputEvent, InputState};
+use gpui_kit::component::native_menu::NativeMenu;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use std::path::PathBuf;
+use std::rc::Rc;
 use std::time::Duration;
 
 /// So many comparisons are offered again.
@@ -20,6 +24,8 @@ const RECENT: usize = 10;
 pub(crate) struct CompareView {
     /// The left, the right and the base.
     pub fields: [Entity<InputState>; 3],
+    /// What a field stands for, as long as it has the name of that.
+    loose: [Option<(Loose, String)>; 3],
     pub three: bool,
     _subscriptions: Vec<Subscription>,
 }
@@ -64,8 +70,45 @@ struct Gathered {
 
 impl Global for Gathered {}
 
-/// A side chosen in the tree, waiting for the other one, in any window.
-pub(super) struct ChosenForComparing(pub PathBuf);
+/// What a side of a comparison is made of.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum Given {
+    /// A file or a folder.
+    Path(PathBuf),
+    /// A text without a file: a copy of a tab that was never saved, of an old
+    /// version, or of the clipboard (spec 18.7).
+    Text { name: String, text: String },
+}
+
+impl Given {
+    pub fn name(&self) -> String {
+        match self {
+            Given::Path(path) => name_of(path),
+            Given::Text { name, .. } => name.clone(),
+        }
+    }
+
+    pub fn path(&self) -> Option<&PathBuf> {
+        match self {
+            Given::Path(path) => Some(path),
+            Given::Text { .. } => None,
+        }
+    }
+}
+
+/// A side of the section that is no path. It is read when the comparison
+/// starts: the clipboard and the tab may have changed until then.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Loose {
+    Clipboard,
+    Tab(u64),
+}
+
+const CLIPBOARD: &str = "Clipboard";
+
+/// A side chosen in the tree or in the menu of a tab, waiting for the other
+/// one, in any window.
+pub(super) struct ChosenForComparing(pub Given);
 
 impl Global for ChosenForComparing {}
 
@@ -91,10 +134,19 @@ impl CompareView {
             .collect();
         CompareView {
             fields,
+            loose: [None, None, None],
             three: false,
             _subscriptions: subscriptions,
         }
     }
+}
+
+fn of_clipboard(cx: &App) -> Option<Given> {
+    let text = cx.read_from_clipboard()?.text()?;
+    (!text.is_empty()).then(|| Given::Text {
+        name: CLIPBOARD.into(),
+        text: text.replace("\r\n", "\n"),
+    })
 }
 
 /// "harbor - harbor-fork" for a list of sides.
@@ -109,24 +161,117 @@ impl Workbench {
         left.update(cx, |input, cx| input.focus(window, cx));
     }
 
-    /// The sides the fields name, the empty ones left out.
-    fn typed_sides(&self, cx: &App) -> Vec<PathBuf> {
+    /// The sides the fields name, the empty ones left out; the reason when one
+    /// of them is not there.
+    fn typed_sides(&self, cx: &App) -> Result<Vec<Given>, String> {
         let count = if self.compare.three { 3 } else { 2 };
-        self.compare.fields[..count]
+        let mut sides = Vec::new();
+        for (field, loose) in self
+            .compare
+            .fields
             .iter()
-            .map(|input| input.read(cx).value().trim().trim_matches('"').to_string())
-            .filter(|text| !text.is_empty())
-            .map(PathBuf::from)
-            .collect()
+            .zip(&self.compare.loose)
+            .take(count)
+        {
+            let value = field.read(cx).value().to_string();
+            match loose {
+                Some((loose, name)) if *name == value => sides.push(self.given(*loose, name, cx)?),
+                _ => {
+                    let path = value.trim().trim_matches('"');
+                    if !path.is_empty() {
+                        sides.push(Given::Path(PathBuf::from(path)));
+                    }
+                }
+            }
+        }
+        Ok(sides)
+    }
+
+    fn given(&self, loose: Loose, name: &str, cx: &App) -> Result<Given, String> {
+        match loose {
+            Loose::Clipboard => {
+                of_clipboard(cx).ok_or_else(|| "There is no text on the clipboard".to_string())
+            }
+            Loose::Tab(id) => self
+                .given_of_tab(id, cx)
+                .ok_or_else(|| format!("{name} is not open any more")),
+        }
+    }
+
+    /// A tab as a side: its file, or a copy of its text when it has none.
+    pub(super) fn given_of_tab(&self, id: u64, cx: &App) -> Option<Given> {
+        let tab = self.tab(id)?;
+        if let Some(path) = tab.path() {
+            return Some(Given::Path(path.to_path_buf()));
+        }
+        match &tab.content {
+            super::tabs::Content::Text(text) => Some(Given::Text {
+                name: tab.title(),
+                text: text.text(cx),
+            }),
+            _ => None,
+        }
     }
 
     pub(super) fn compare_typed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let sides = self.typed_sides(cx);
-        if sides.len() < 2 {
-            self.notify("Name the left side and the right one", None, cx);
-            return;
+        match self.typed_sides(cx) {
+            Ok(sides) if sides.len() < 2 => {
+                self.notify("Name the left side and the right one", None, cx);
+            }
+            Ok(sides) => self.compare_given(sides, window, cx),
+            Err(why) => self.notify(why, None, cx),
         }
-        self.start_compare(sides, window, cx);
+    }
+
+    /// The clipboard on the left and a tab on the right.
+    pub(super) fn compare_with_clipboard(
+        &mut self,
+        id: u64,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(tab) = self.given_of_tab(id, cx) else {
+            return;
+        };
+        match self.given(Loose::Clipboard, CLIPBOARD, cx) {
+            Ok(clipboard) => self.compare_given(vec![clipboard, tab], window, cx),
+            Err(why) => self.notify(why, None, cx),
+        }
+    }
+
+    pub(super) fn compare_with_chosen(
+        &mut self,
+        other: Given,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(chosen) = Self::chosen_for_comparing(cx) {
+            self.compare_given(vec![chosen, other], window, cx);
+        }
+    }
+
+    /// Compare sides that may be texts without a file.
+    pub(super) fn compare_given(
+        &mut self,
+        sides: Vec<Given>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let paths: Vec<PathBuf> = sides.iter().filter_map(Given::path).cloned().collect();
+        if paths.len() == sides.len() {
+            self.start_compare(paths, window, cx);
+        } else if sides.len() != 2 {
+            self.notify("A text without a file has one other side", None, cx);
+        } else if let Some(other) = paths.iter().find(|path| !path.is_file()) {
+            let said = if other.is_dir() {
+                "A text is compared with a file, not with a folder".to_string()
+            } else {
+                format!("{} is not there", other.display())
+            };
+            self.notify(said, None, cx);
+        } else {
+            self.compare_two(sides, false, window, cx);
+        }
     }
 
     /// Compare files or folders, from wherever the sides come.
@@ -166,7 +311,7 @@ impl Workbench {
         if sides.iter().all(|side| side.is_dir()) {
             self.compare_folders(sides, window, cx);
         } else {
-            self.compare_files(sides, window, cx);
+            self.compare_files(sides, false, window, cx);
         }
     }
 
@@ -245,6 +390,51 @@ impl Workbench {
         );
         left.update(cx, |input, cx| input.set_value(b, window, cx));
         right.update(cx, |input, cx| input.set_value(a, window, cx));
+        self.compare.loose.swap(LEFT, RIGHT);
+    }
+
+    /// What a side can be besides a path: the clipboard, and the tabs that
+    /// have no file.
+    fn loose_menu(
+        &mut self,
+        side: usize,
+        at: Point<Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let act = |loose: Loose| Box::new(Do(Act::FillSide(side, loose)));
+        let mut menu = NativeMenu::new().menu(CLIPBOARD, act(Loose::Clipboard));
+        let untitled: Vec<(u64, String)> = self
+            .tabs()
+            .filter(|tab| tab.path().is_none())
+            .filter(|tab| matches!(tab.content, super::tabs::Content::Text(_)))
+            .map(|tab| (tab.id, tab.title()))
+            .collect();
+        if !untitled.is_empty() {
+            menu = menu.separator();
+        }
+        for (id, title) in untitled {
+            menu = menu.menu(title, act(Loose::Tab(id)));
+        }
+        menu.show(at, window, cx);
+    }
+
+    pub(super) fn fill_loose(
+        &mut self,
+        side: usize,
+        loose: Loose,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let name = match loose {
+            Loose::Clipboard => CLIPBOARD.to_string(),
+            Loose::Tab(id) => match self.tab(id) {
+                Some(tab) => tab.title(),
+                None => return,
+            },
+        };
+        self.fill_side(side, std::path::Path::new(&name), window, cx);
+        self.compare.loose[side] = Some((loose, name));
     }
 
     /// What another launch asks for (spec 18.6).
@@ -252,16 +442,13 @@ impl Workbench {
         &mut self,
         mut paths: Vec<PathBuf>,
         how: Comparing,
-        wait: Option<PathBuf>,
+        wait: Option<Rc<Waiter>>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         // Only `--diff` and `--merge` can wait.
-        self.let_waiting_go();
-        self.next_done = wait;
-        if !matches!(how, Comparing::Now | Comparing::Merge) {
-            self.let_waiting_go();
-        }
+        let can_wait = matches!(how, Comparing::Now | Comparing::Merge);
+        self.next_done = wait.filter(|_| can_wait).into_iter().collect();
         match how {
             Comparing::Now => self.start_compare(paths, window, cx),
             Comparing::Merge if paths.len() == 4 => {
@@ -279,11 +466,13 @@ impl Workbench {
             Comparing::Gather => self.gather(paths, window, cx),
             Comparing::Choose => {
                 if let Some(path) = paths.pop() {
-                    self.choose_for_comparing(path, cx);
+                    self.choose_for_comparing(Given::Path(path), cx);
                 }
             }
             Comparing::WithChosen => match (Self::chosen_for_comparing(cx), paths.pop()) {
-                (Some(chosen), Some(path)) => self.start_compare(vec![chosen, path], window, cx),
+                (Some(chosen), Some(path)) => {
+                    self.compare_given(vec![chosen, Given::Path(path)], window, cx);
+                }
                 _ => self.notify("Choose a file or a folder for comparing first", None, cx),
             },
         }
@@ -291,24 +480,15 @@ impl Workbench {
 
     /// The launch that waits for a comparison that never came goes.
     pub(super) fn let_waiting_go(&mut self) {
-        if let Some(token) = self.next_done.take() {
-            let _ = std::fs::remove_file(token);
-        }
+        self.next_done.clear();
     }
 
     /// The launch that waits for the comparison that comes next waits for
     /// this tab.
     pub(super) fn wait_on(&mut self, id: u64) {
-        if let Some(token) = self.next_done.take() {
-            self.waiters.entry(id).or_default().push(token);
-        }
-    }
-
-    /// Every launch that waits for a comparison of this window goes.
-    pub(super) fn let_all_waiting_go(&mut self) {
-        self.let_waiting_go();
-        for token in self.waiters.drain().flat_map(|(_, tokens)| tokens) {
-            let _ = std::fs::remove_file(token);
+        if !self.next_done.is_empty() {
+            let waiters = std::mem::take(&mut self.next_done);
+            self.waiters.entry(id).or_default().extend(waiters);
         }
     }
 
@@ -335,26 +515,23 @@ impl Workbench {
         paths.dedup();
         match paths.len() {
             0 => {}
-            1 => self.choose_for_comparing(paths.remove(0), cx),
+            1 => self.choose_for_comparing(Given::Path(paths.remove(0)), cx),
             2 | 3 => self.start_compare(paths, window, cx),
             _ => self.notify("Choose two or three files or folders to compare", None, cx),
         }
     }
 
-    /// The first side of a comparison, chosen in the tree.
-    pub(super) fn choose_for_comparing(&mut self, path: PathBuf, cx: &mut Context<Self>) {
-        self.notify(
-            format!("{} is chosen for comparing", name_of(&path)),
-            None,
-            cx,
-        );
-        cx.set_global(ChosenForComparing(path));
+    /// The first side of a comparison, chosen in the tree or in a tab.
+    pub(super) fn choose_for_comparing(&mut self, side: Given, cx: &mut Context<Self>) {
+        let said = format!("{} is chosen for comparing", side.name());
+        self.notify(said, None, cx);
+        cx.set_global(ChosenForComparing(side));
     }
 
-    pub(super) fn chosen_for_comparing(cx: &App) -> Option<PathBuf> {
+    pub(super) fn chosen_for_comparing(cx: &App) -> Option<Given> {
         cx.try_global::<ChosenForComparing>()
             .map(|chosen| chosen.0.clone())
-            .filter(|path| path.exists())
+            .filter(|side| side.path().is_none_or(|path| path.exists()))
     }
 
     pub(super) fn compare_sidebar(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Div {
@@ -436,6 +613,19 @@ impl Workbench {
                             .on_click(cx.listener(
                                 move |this, _, window, cx| {
                                     this.choose_side(side, true, window, cx);
+                                },
+                            )),
+                        )
+                        .child(
+                            icon_button(
+                                format!("compare.loose.{side}"),
+                                "more",
+                                "The clipboard or a tab without a file",
+                                cx,
+                            )
+                            .on_click(cx.listener(
+                                move |this, event: &ClickEvent, window, cx| {
+                                    this.loose_menu(side, event.position(), window, cx);
                                 },
                             )),
                         ),

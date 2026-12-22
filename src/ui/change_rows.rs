@@ -11,7 +11,8 @@ use super::controls::{
 };
 use super::files_view::{SEARCH_HERE, TERMINAL_HERE};
 use super::project::{Repository, under};
-use super::tabs::{Content, reveal_label};
+use super::reviewing::{Stop, view_label, viewed_mark};
+use super::tabs::{BESIDE_BRANCH, Content, reveal_label};
 use super::theme::{CONTROL, hsla, palette, tabular_numbers, u};
 use super::{Workbench, config};
 use crate::files::name_of;
@@ -717,6 +718,8 @@ impl Workbench {
             .group_hover(group.clone(), |style| style.opacity(1.))
             .when(entry.change != Change::Deleted, |row| row.child(open))
             .child(self.row_buttons(index, list, &name, vec![name.clone()], cx));
+        let is_viewed =
+            list != List::Conflicts && repository.reviewed.has(list == List::Staged, &name);
         let left = if as_tree { 29. } else { 17. };
         let fold = Fold::File(root.clone(), list, name.clone());
         let arrow = arrow_place(stand.open, format!("arrow.{key}"), cx);
@@ -768,6 +771,7 @@ impl Workbench {
                     .min_w_0()
                     .truncate()
                     .when(entry.change == Change::Deleted, Styled::line_through)
+                    .when(is_viewed, |name| name.text_color(hsla(p.muted)))
                     .child(file.to_string()),
             )
             .child(
@@ -780,7 +784,34 @@ impl Workbench {
                     .when(!as_tree, |place| place.child(folder.to_string())),
             )
             .child(buttons)
+            .children(is_viewed.then(|| {
+                let selector = format!("viewed.{}", entry.name);
+                div()
+                    .debug_selector(move || selector)
+                    .flex_none()
+                    .child(viewed_mark(cx))
+            }))
             .child(change_letter(entry.change, cx))
+    }
+
+    /// The menu item that marks files of a list as viewed, or takes the marks
+    /// away when all of them have one.
+    fn view_item(&self, menu: NativeMenu, list: List, names: &[String]) -> NativeMenu {
+        if list == List::Conflicts || names.is_empty() {
+            return menu;
+        }
+        let root = self.root();
+        let stops: Vec<Stop> = names
+            .iter()
+            .map(|name| Stop::Change {
+                root: root.clone(),
+                staged: list == List::Staged,
+                name: name.clone(),
+            })
+            .collect();
+        let is_viewed = stops.iter().all(|stop| self.is_viewed(stop));
+        let act = Act::View(stops, !is_viewed);
+        menu.menu(view_label(is_viewed), Box::new(Do(act)))
     }
 
     /// Everything about a folder of changed files.
@@ -801,8 +832,8 @@ impl Workbench {
             .into_iter()
             .fold(NativeMenu::new(), |menu, (label, what)| {
                 menu.menu(label, act(what))
-            })
-            .separator();
+            });
+        menu = self.view_item(menu, list, &names).separator();
         // It is gone when all of its files were deleted.
         let is_there = folder.is_dir();
         if is_there {
@@ -853,11 +884,13 @@ impl Workbench {
                 .menu("Delete", act(Act::Discard(one)))
                 .menu("Add to .gitignore", act(Act::Ignore(name.clone()))),
         };
+        menu = self.view_item(menu, list, std::slice::from_ref(&name));
         if let Some(path) = self.path_in_repository(&name) {
             menu = menu
                 .separator()
                 .menu("Open the file", act(Act::Open(path.clone())))
-                .menu("History of this file", act(Act::FileHistory(name)))
+                .menu("History of this file", act(Act::FileHistory(name.clone())))
+                .menu(BESIDE_BRANCH, act(Act::ChooseBranchForFile(name)))
                 .menu("Show in the tree", act(Act::ShowInTree(path.clone())))
                 .menu(reveal_label(), act(Act::Reveal(path)));
         }

@@ -66,6 +66,8 @@ struct Waiting {
 pub(crate) struct HugeTab {
     /// A version out of git has none.
     pub path: Option<PathBuf>,
+    /// Where the file lies, when a link led to it.
+    pub link: Option<PathBuf>,
     pub name: String,
     pub editor: Entity<HugeEditor>,
     pub format: Format,
@@ -172,6 +174,7 @@ impl HugeTab {
         let events = cx.subscribe_in(&editor, window, Workbench::huge_event);
         HugeTab {
             name: packed.name,
+            link: packed.path.as_deref().and_then(disk::leads_to),
             path: packed.path,
             editor,
             format: packed.format,
@@ -670,14 +673,19 @@ impl Workbench {
             self.save_as(id, window, cx);
             return Saving::Failed;
         };
-        let original = huge.original(cx);
+        if huge.trouble == Some(Trouble::ChangedOnDisk) {
+            let name = huge.name.clone();
+            self.tell_overtaken(&name, cx);
+            return Saving::Failed;
+        }
+        let (original, known) = (huge.original(cx), huge.stamp);
         huge.busy = Some(Busy::Saving);
         let label = format!("Saving {}", huge.name);
         let job = self.begin_working(label, cx);
         cx.spawn_in(window, async move |this, cx| {
             let looking = cx.background_spawn({
                 let path = path.clone();
-                async move { before_saving(&original, &path) }
+                async move { before_saving(&original, &path, known) }
             });
             let found = looking.await;
             let begun = this.update(cx, |this, cx| this.begin_saving(id, found, cx));
@@ -720,8 +728,9 @@ impl Workbench {
         cx: &mut Context<Self>,
     ) -> Result<(Text, Format), Trouble> {
         let grown = match found {
-            Ok(Outside::Changed) => None,
+            Ok(Outside::Nothing) => None,
             Ok(Outside::Longer(grown)) => Some(Arc::new(grown)),
+            Ok(Outside::Changed) => return Err(Trouble::ChangedOnDisk),
             Ok(_) => return Err(Trouble::Overwritten),
             Err(e) => return Err(Trouble::ReadFailed(disk::reason(&e))),
         };
@@ -743,9 +752,17 @@ impl Workbench {
 
     fn cannot_save(&mut self, id: u64, trouble: Trouble, cx: &mut Context<Self>) {
         self.closing = None;
-        if let Some(huge) = self.huge_tab_mut(id) {
-            huge.busy = None;
-            huge.trouble = Some(trouble);
+        let is_overtaken = trouble == Trouble::ChangedOnDisk;
+        let Some(huge) = self.huge_tab_mut(id) else {
+            return;
+        };
+        huge.busy = None;
+        huge.trouble = Some(trouble);
+        if is_overtaken {
+            let now = huge.path.as_deref().and_then(Stamp::of);
+            huge.stamp = now.unwrap_or(huge.stamp);
+            let name = huge.name.clone();
+            self.tell_overtaken(&name, cx);
         }
         cx.notify();
     }
@@ -881,7 +898,7 @@ impl Workbench {
                     .as_deref()
                     .map(|path| self.path_line(path, Vec::new(), cx)),
             )
-            .children(self.trouble_view(id, trouble, huge.format.charset, cx))
+            .children(self.trouble_view(id, 0, trouble, huge.format.charset, cx))
             .children(find)
             .child(
                 div()
@@ -904,6 +921,7 @@ impl Workbench {
 
 /// What another program did to a file.
 enum Outside {
+    Nothing,
     /// It wrote something behind what was there, as into a log.
     Longer(Original),
     /// The file is another one, opened and read up to the line of the caret.
@@ -940,17 +958,25 @@ fn changed_outside(
 }
 
 /// What is not read yet would be lost, and what another program has just put
-/// behind it as well.
-fn before_saving(original: &Original, path: &Path) -> std::io::Result<Outside> {
+/// behind it as well. `known` is the file the user has seen or agreed to write
+/// over.
+fn before_saving(original: &Original, path: &Path, known: Stamp) -> std::io::Result<Outside> {
     read_to_line(original, u64::MAX)?;
-    if original.is_same() {
-        return Ok(Outside::Changed);
+    let is_known = Stamp::of(path).is_none_or(|now| now == known);
+    if is_known && original.is_same() {
+        return Ok(Outside::Nothing);
     }
-    let Some(grown) = original.grown(path)? else {
-        return Ok(Outside::Overwritten);
-    };
-    read_to_line(&grown, u64::MAX)?;
-    Ok(Outside::Longer(grown))
+    if path.exists()
+        && let Some(grown) = original.grown(path)?
+    {
+        read_to_line(&grown, u64::MAX)?;
+        return Ok(Outside::Longer(grown));
+    }
+    Ok(if original.is_same() {
+        Outside::Changed
+    } else {
+        Outside::Overwritten
+    })
 }
 
 /// Look through a file until a line is known, or to its end.

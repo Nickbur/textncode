@@ -10,11 +10,37 @@ use crate::files::name_of;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
+/// The number on an item of the rail.
+fn badge(count: usize, cx: &App) -> Option<Div> {
+    let p = palette(cx);
+    (count > 0).then(|| {
+        div()
+            .absolute()
+            .top(u(3.))
+            .left(u(24.))
+            .px(u(4.))
+            .whitespace_nowrap()
+            .rounded_full()
+            .border_1()
+            .border_color(hsla(p.deep))
+            .bg(hsla(p.badge))
+            .text_color(hsla(p.badge_fg))
+            .text_size(u(9.))
+            .child(if count > 999 {
+                "999+".to_string()
+            } else {
+                count.to_string()
+            })
+    })
+}
+
 impl Workbench {
     pub(super) fn rail(&self, cx: &mut Context<Self>) -> Div {
         let p = palette(cx);
         let waiting = self.waiting();
         let shown = |section: Section| self.sidebar && self.section == section;
+        let notes = self.open_notes(cx);
+        let has_notes = notes > 0 || self.waiting_agents(cx).is_some() || shown(Section::Notes);
         div()
             .w(u(60.))
             .h_full()
@@ -43,27 +69,7 @@ impl Workbench {
                     shown(Section::Changes),
                     cx,
                 )
-                .when(waiting > 0, |item| {
-                    item.child(
-                        div()
-                            .absolute()
-                            .top(u(3.))
-                            .left(u(24.))
-                            .px(u(4.))
-                            .whitespace_nowrap()
-                            .rounded_full()
-                            .border_1()
-                            .border_color(hsla(p.deep))
-                            .bg(hsla(p.badge))
-                            .text_color(hsla(p.badge_fg))
-                            .text_size(u(9.))
-                            .child(if waiting > 999 {
-                                "999+".to_string()
-                            } else {
-                                waiting.to_string()
-                            }),
-                    )
-                }),
+                .children(badge(waiting, cx)),
             )
             .child(self.rail_item(
                 Cmd::ShowCompare,
@@ -80,6 +86,11 @@ impl Workbench {
                     shown(Section::Scripts),
                     cx,
                 ))
+            })
+            .when(has_notes, |rail| {
+                let item =
+                    self.rail_item(Cmd::ShowNotes, "note", "Notes", shown(Section::Notes), cx);
+                rail.child(item.children(badge(notes, cx)))
             })
             .child(div().flex_1())
             .child(self.rail_item(Cmd::Settings, "settings", "Settings", false, cx))
@@ -139,6 +150,7 @@ impl Workbench {
                 Section::Search => self.search.focus(window, cx),
                 Section::Changes => self.focus_message(window, cx),
                 Section::Compare => self.focus_compare(window, cx),
+                Section::Notes => self.refresh_note_places(cx),
                 Section::Scripts => {
                     let filter = self.scripts.filter.clone();
                     filter.update(cx, |input, cx| input.focus(window, cx));
@@ -162,6 +174,7 @@ impl Workbench {
             Section::Changes => self.changes_sidebar(window, cx),
             Section::Compare => self.compare_sidebar(window, cx),
             Section::Scripts => self.scripts_sidebar(window, cx),
+            Section::Notes => self.notes_sidebar(cx),
         };
         div()
             .id("sidebar")
@@ -291,8 +304,10 @@ impl Workbench {
         match self.drag.take() {
             None => return,
             Some(Drag::Sidebar) => {
+                // This window keeps it, and a new one begins with it.
                 let width = self.sidebar_width;
                 config::update(cx, |settings| settings.sidebar_width = width);
+                self.keep_session(cx);
             }
             Some(Drag::Details(_) | Drag::About(_)) => {
                 if let Some(panel) = self.held_panel.take() {

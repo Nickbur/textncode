@@ -368,6 +368,14 @@ impl Workbench {
 
     /// The branches moved: the open histories and the reflog are out of date.
     pub(super) fn refresh_changes(&mut self, root: &Path, moved: bool, cx: &mut Context<Self>) {
+        let between: Vec<u64> = self
+            .tabs()
+            .filter(|tab| self.belongs(tab, root) && matches!(tab.content, Content::Between(_)))
+            .map(|tab| tab.id)
+            .collect();
+        for id in between.into_iter().filter(|_| moved) {
+            self.read_between(id, cx);
+        }
         let ids: Vec<(u64, bool)> = self
             .tabs()
             .filter(|tab| self.belongs(tab, root))

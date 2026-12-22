@@ -52,7 +52,10 @@ pub(crate) enum Content {
     Reflog(Box<ReflogTab>),
     Versions(Box<VersionsTab>),
     Preview(Box<PreviewTab>),
+    Picture(Box<super::picture_tab::PictureTab>),
     Merge(Box<MergeTab>),
+    /// Two branches, with the comparison of one file.
+    Between(Box<super::between::BetweenTab>),
     /// Two or three folders side by side.
     Folders(Box<super::folders::FoldersTab>),
     /// Two files side by side, both of them edited.
@@ -79,8 +82,15 @@ impl Tab {
             Content::History(_) => "Git Graph".into(),
             Content::Versions(versions) => versions.title(),
             Content::Preview(preview) => format!("Preview {}", name_of(&preview.path)),
+            Content::Picture(picture)
+                if picture.version.is_none() && super::picture_tab::is_svg_file(&picture.path) =>
+            {
+                format!("Preview {}", picture.title())
+            }
+            Content::Picture(picture) => picture.title(),
             Content::Reflog(_) => "Reflog".into(),
             Content::Merge(merge) => format!("{} (merge)", name_of(Path::new(&merge.name))),
+            Content::Between(between) => between.title(),
             Content::Folders(folders) => folders.title(),
             Content::Pair(pair) => pair.title(),
             Content::Refused(refused) => name_of(&refused.path),
@@ -107,8 +117,10 @@ impl Tab {
                 subject => file(subject.name()),
             },
             Content::Preview(preview) => file(&name_of(&preview.path)),
+            Content::Picture(picture) => file(&picture.title()),
             Content::Reflog(_) => own("reflog"),
             Content::Merge(merge) => file(&merge.name),
+            Content::Between(_) => own("branch"),
             Content::Folders(_) => own("diff"),
             Content::Pair(pair) => file(&pair.sides[0].name),
             Content::Refused(refused) => file(&name_of(&refused.path)),
@@ -120,6 +132,12 @@ impl Tab {
             Content::Text(text) => text.path.as_deref(),
             Content::Huge(huge) => huge.path.as_deref(),
             Content::Refused(refused) => Some(&refused.path),
+            // The file of an SVG is its text, wherever that is open.
+            Content::Picture(picture)
+                if picture.version.is_none() && !super::picture_tab::is_svg_file(&picture.path) =>
+            {
+                Some(&picture.path)
+            }
             _ => None,
         }
     }
@@ -137,6 +155,48 @@ impl Tab {
         match &mut self.content {
             Content::Text(text) => Some(text),
             Content::Pair(pair) => Some(&mut pair.sides[pair.focused]),
+            _ => None,
+        }
+    }
+
+    /// Every text of the tab: one, or both sides of a comparison of files.
+    pub fn texts(&self) -> &[Box<TextTab>] {
+        match &self.content {
+            Content::Text(text) => std::slice::from_ref(text),
+            Content::Pair(pair) => &pair.sides,
+            _ => &[],
+        }
+    }
+
+    pub fn texts_mut(&mut self) -> &mut [Box<TextTab>] {
+        match &mut self.content {
+            Content::Text(text) => std::slice::from_mut(text),
+            Content::Pair(pair) => &mut pair.sides,
+            _ => &mut [],
+        }
+    }
+
+    /// The place among [`Tab::texts`] of the one the commands are about.
+    pub fn side(&self) -> usize {
+        match &self.content {
+            Content::Pair(pair) => pair.focused,
+            _ => 0,
+        }
+    }
+
+    /// The comparison of git the tab shows, by itself or beside a list.
+    pub fn diff(&self) -> Option<&DiffTab> {
+        match &self.content {
+            Content::Diff(diff) => Some(diff),
+            Content::Between(between) => between.diff.as_deref(),
+            _ => None,
+        }
+    }
+
+    pub fn diff_mut(&mut self) -> Option<&mut DiffTab> {
+        match &mut self.content {
+            Content::Diff(diff) => Some(diff),
+            Content::Between(between) => between.diff.as_deref_mut(),
             _ => None,
         }
     }
@@ -203,10 +263,76 @@ impl Render for Dragged {
     }
 }
 
-/// The text of a file in a commit.
+/// What a file was once.
 enum Version {
     Whole(String),
     Parts(Text),
+    /// Something else than text.
+    Bytes(Vec<u8>),
+}
+
+fn is_comparison(content: &Content) -> bool {
+    match content {
+        Content::Folders(_) | Content::Pair(_) | Content::Merge(_) => true,
+        // Two pictures, or files too large to edit side by side.
+        Content::Diff(diff) => matches!(diff.source, super::diff_sides::Source::Files { .. }),
+        _ => false,
+    }
+}
+
+type Reading = Task<Result<Side, crate::git::GitError>>;
+
+fn reading_copy(number: u64, cx: &mut Context<Workbench>) -> Reading {
+    let shelf = config::shelf(cx);
+    cx.background_spawn(async move {
+        let bytes = shelf.open().read(number);
+        Ok(bytes.map_or(Side::Nothing, Side::Bytes))
+    })
+}
+
+/// Wait for what a file was once, and go on with it.
+fn with_version(
+    reading: Reading,
+    window: &mut Window,
+    cx: &mut Context<Workbench>,
+    then: impl FnOnce(&mut Workbench, Version, &mut Window, &mut Context<Workbench>) + 'static,
+) {
+    let fallback = config::settings(cx).charset();
+    cx.spawn_in(window, async move |this, cx| {
+        let side = reading.await;
+        let _ = this.update_in(cx, |this, window, cx| match side {
+            Ok(Side::Bytes(bytes)) if crate::text::encoding::is_binary(&bytes) => {
+                then(this, Version::Bytes(bytes), window, cx);
+            }
+            Ok(side) if side.is_binary() => this.notify("Not a text file", None, cx),
+            Ok(Side::Parts(_, text)) => then(this, Version::Parts(text), window, cx),
+            Ok(Side::Bytes(bytes)) => {
+                let text = crate::text::encoding::decode(&bytes, fallback).text;
+                then(this, Version::Whole(text), window, cx);
+            }
+            Ok(Side::Nothing | Side::Module(_)) => {
+                this.notify("This version is not there any more", None, cx)
+            }
+            Err(error) => this.refused(error, cx),
+        });
+    })
+    .detach();
+}
+
+fn restore_read(path: PathBuf, reading: Reading, window: &mut Window, cx: &mut Context<Workbench>) {
+    with_version(
+        reading,
+        window,
+        cx,
+        move |this, version, window, cx| match version {
+            Version::Whole(text) => this.put_text(&path, text, "Put back", window, cx),
+            Version::Parts(text) => this.put_parts(path, text, cx),
+            Version::Bytes(bytes) => {
+                this.put_bytes(&path, &bytes, "Put back", cx);
+                this.look(cx);
+            }
+        },
+    );
 }
 
 /// The tab for a file, the way it was opened.
@@ -274,6 +400,18 @@ impl Workbench {
         self.tabs_mut().find(|tab| tab.id == id)
     }
 
+    /// A text of a tab, by its place among the texts of it.
+    pub(super) fn text_at(&self, id: u64, side: usize) -> Option<&TextTab> {
+        self.tab(id)?.texts().get(side).map(|text| &**text)
+    }
+
+    pub(super) fn text_at_mut(&mut self, id: u64, side: usize) -> Option<&mut TextTab> {
+        self.tab_mut(id)?
+            .texts_mut()
+            .get_mut(side)
+            .map(|text| &mut **text)
+    }
+
     pub(super) fn tab_of_editor(&mut self, editor: &Entity<EditorState>) -> Option<&mut Tab> {
         self.tabs_mut().find(|tab| {
             tab.text_tab()
@@ -315,10 +453,12 @@ impl Workbench {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.trail.is_about_to_jump();
         if let Some((group, index)) = self.place(|tab| tab.path() == Some(path)) {
             if !preview {
                 self.groups[group].tabs[index].preview = false;
             }
+            self.take_waiters(self.groups[group].tabs[index].id, cx);
             self.activate(group, index, window, cx);
             self.go_to(target, window, cx);
             return;
@@ -337,10 +477,8 @@ impl Workbench {
             let (opened, rules) = reading.await;
             let _ = this.update_in(cx, |this, window, cx| {
                 // Opened twice before the first one was there.
-                if this
-                    .place(|tab| tab.path() == Some(path.as_path()))
-                    .is_some()
-                {
+                if let Some((group, index)) = this.place(|tab| tab.path() == Some(path.as_path())) {
+                    this.take_waiters(this.groups[group].tabs[index].id, cx);
                     return;
                 }
                 let content = match opened {
@@ -350,6 +488,12 @@ impl Workbench {
                             config::update(cx, |settings| settings.remember_file(&path));
                         }
                         content_of(path, opened, rules, window, cx)
+                    }
+                    Err(ReadError::NotText(_)) if super::picture_tab::is_picture(&path) => {
+                        if !preview {
+                            config::update(cx, |settings| settings.remember_file(&path));
+                        }
+                        Content::Picture(Box::new(this.new_picture(&path, cx)))
                     }
                     Err(ReadError::NotText(size)) => Content::Refused(Refused {
                         why: format!("Not a text file, {}", human_size(size)),
@@ -394,10 +538,16 @@ impl Workbench {
         self.focus_active(window, cx);
     }
 
-    fn go_to(&mut self, target: Option<Target>, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn go_to(
+        &mut self,
+        target: Option<Target>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let Some(target) = target else {
             return;
         };
+        self.trail.is_about_to_jump();
         if let Some(huge) = self.huge_mut() {
             let place = Place {
                 line: target.line as u64,
@@ -424,6 +574,7 @@ impl Workbench {
             editor.focus(window, cx);
         });
         super::editing::center(&editor, target.line, cx);
+        self.open_aimed_card(cx);
     }
 
     /// Put a new tab behind the active one, or in place of the last preview.
@@ -436,10 +587,7 @@ impl Workbench {
     ) -> u64 {
         let id = self.new_id();
         // A launch that waits for a comparison waits for this tab.
-        if matches!(
-            content,
-            Content::Folders(_) | Content::Pair(_) | Content::Merge(_)
-        ) {
+        if is_comparison(&content) {
             self.wait_on(id);
         }
         let tab = Tab {
@@ -460,11 +608,13 @@ impl Workbench {
                 index
             }
         };
+        self.take_waiters(id, cx);
         self.activate(self.group, index, window, cx);
         id
     }
 
     pub(super) fn new_file(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.trail.is_about_to_jump();
         self.untitled += 1;
         let format = crate::text::encoding::Format {
             ending: config::settings(cx).ending,
@@ -484,8 +634,32 @@ impl Workbench {
         cx: &mut Context<Self>,
     ) {
         let title = format!("{} at {}", name_of(Path::new(name)), super::act::short(rev));
-        let of = PathBuf::from(name);
-        self.with_version(rev, name, window, cx, move |this, version, window, cx| {
+        let reading = self.reading_version(rev, name, cx);
+        self.open_read(title, PathBuf::from(name), reading, window, cx);
+    }
+
+    /// The same for a copy that was kept (spec 8.10).
+    pub(super) fn open_earlier(
+        &mut self,
+        number: u64,
+        path: &Path,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let title = format!("{} (kept copy)", name_of(path));
+        let reading = reading_copy(number, cx);
+        self.open_read(title, path.to_path_buf(), reading, window, cx);
+    }
+
+    fn open_read(
+        &mut self,
+        title: String,
+        of: PathBuf,
+        reading: Reading,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        with_version(reading, window, cx, move |this, version, window, cx| {
             let content = match version {
                 Version::Whole(text) => {
                     let contents = Contents {
@@ -499,6 +673,15 @@ impl Workbench {
                 Version::Parts(text) => {
                     let packed = Packed::of_version(title, &of, text.original().clone(), cx);
                     Content::Huge(Box::new(HugeTab::unpack(packed, window, cx)))
+                }
+                Version::Bytes(bytes) => {
+                    match super::picture_tab::PictureTab::of_version(title, of, bytes, cx) {
+                        Some(picture) => Content::Picture(Box::new(picture)),
+                        None => {
+                            this.notify("Not a text file", None, cx);
+                            return;
+                        }
+                    }
                 }
             };
             this.add(content, false, window, cx);
@@ -516,47 +699,26 @@ impl Workbench {
         let Some(path) = self.path_in_repository(name) else {
             return;
         };
-        self.with_version(
-            rev,
-            name,
-            window,
-            cx,
-            move |this, version, window, cx| match version {
-                Version::Whole(text) => this.put_text(&path, text, "Put back", window, cx),
-                Version::Parts(text) => this.put_parts(path, text, cx),
-            },
-        );
+        let reading = self.reading_version(rev, name, cx);
+        restore_read(path, reading, window, cx);
     }
 
-    /// Read a file of a commit, and go on with its text.
-    fn with_version(
+    pub(super) fn restore_earlier(
         &mut self,
-        rev: &str,
-        name: &str,
+        number: u64,
+        path: PathBuf,
         window: &mut Window,
         cx: &mut Context<Self>,
-        then: impl FnOnce(&mut Self, Version, &mut Window, &mut Context<Self>) + 'static,
     ) {
+        restore_read(path, reading_copy(number, cx), window, cx);
+    }
+
+    fn reading_version(&self, rev: &str, name: &str, cx: &mut Context<Self>) -> Reading {
         let Some(git) = self.repository().cloned() else {
-            return;
+            return Task::ready(Ok(Side::Nothing));
         };
-        let fallback = config::settings(cx).charset();
         let (rev, name) = (rev.to_string(), name.to_string());
-        let reading = cx.background_spawn(async move { version(&git, &rev, &name) });
-        cx.spawn_in(window, async move |this, cx| {
-            let side = reading.await;
-            let _ = this.update_in(cx, |this, window, cx| match side {
-                Ok(side) if side.is_binary() => this.notify("Not a text file", None, cx),
-                Ok(Side::Parts(_, text)) => then(this, Version::Parts(text), window, cx),
-                Ok(Side::Bytes(bytes)) => {
-                    let text = crate::text::encoding::decode(&bytes, fallback).text;
-                    then(this, Version::Whole(text), window, cx);
-                }
-                Ok(Side::Nothing) => {}
-                Err(error) => this.refused(error, cx),
-            });
-        })
-        .detach();
+        cx.background_spawn(async move { version(&git, &rev, &name) })
     }
 
     /// A large file becomes what it was; the file that is there now can be
@@ -632,6 +794,8 @@ impl Workbench {
         let held = &mut self.groups[self.group];
         held.active = index.min(held.tabs.len().saturating_sub(1));
         held.scroll.scroll_to_item(held.active);
+        self.word_menu = None;
+        self.note_spot(cx);
         self.focus_active(window, cx);
         self.active_changed(window, cx);
         self.settle(window, cx);
@@ -654,7 +818,9 @@ impl Workbench {
             Some(Content::Merge(merge)) => merge.result.read(cx).focus_handle(cx),
             Some(Content::Diff(diff)) => diff.state.read(cx).focus_handle(cx),
             Some(Content::Versions(versions)) => versions.focus.clone(),
+            Some(Content::Between(between)) => between.focus.clone(),
             Some(Content::Preview(preview)) => preview.focus.clone(),
+            Some(Content::Picture(picture)) => picture.focus.clone(),
             _ => self.focus.clone(),
         };
         window.focus(&handle, cx);
@@ -800,9 +966,7 @@ impl Workbench {
             };
             let held = &mut self.groups[group];
             let tab = held.tabs.remove(index);
-            for token in self.waiters.remove(id).into_iter().flatten() {
-                let _ = std::fs::remove_file(token);
-            }
+            self.waiters.remove(id);
             if held.active > index || held.active >= held.tabs.len() {
                 held.active = held.active.saturating_sub(1);
             }
@@ -932,9 +1096,11 @@ impl Workbench {
             Some(Content::Diff(_)) => self.diff_view(id, window, cx),
             Some(Content::History(_)) => self.history_view(id, window, cx),
             Some(Content::Reflog(_)) => self.reflog_view(id, cx),
-            Some(Content::Versions(_)) => self.versions_view(id, cx),
+            Some(Content::Versions(_)) => self.versions_view(id, window, cx),
             Some(Content::Preview(_)) => self.preview_view(id, cx),
+            Some(Content::Picture(_)) => self.picture_view(id, window, cx),
             Some(Content::Merge(_)) => self.merge_view(id, window, cx),
+            Some(Content::Between(_)) => self.between_view(id, window, cx),
             Some(Content::Folders(_)) => self.folders_view(id, window, cx),
             Some(Content::Pair(_)) => self.pair_view(id, window, cx),
             Some(Content::Refused(refused)) => self.refused_view(id, refused, cx),
@@ -1257,8 +1423,27 @@ impl Workbench {
                 menu = menu
                     .separator()
                     .menu("Changes in this file", act(Act::ShowChange(name.clone())))
-                    .menu("History of this file", act(Act::FileHistory(name)));
+                    .menu("History of this file", act(Act::FileHistory(name.clone())))
+                    .menu(BESIDE_BRANCH, act(Act::ChooseBranchForFile(name)));
+            } else {
+                menu = menu
+                    .separator()
+                    .menu("History of this file", act(Act::HistoryOf(path)));
             }
+        }
+        let tab = &self.groups[group].tabs[index];
+        if matches!(tab.content, Content::Text(_)) {
+            menu = Self::choosing_items(
+                menu.separator(),
+                tab.path(),
+                Act::ChooseTab(id),
+                Act::CompareTab(id),
+                cx,
+            )
+            .menu(
+                "Compare with the clipboard",
+                act(Act::CompareWithClipboard(id)),
+            );
         }
         menu.show(at, window, cx);
     }
@@ -1290,6 +1475,9 @@ impl Workbench {
         )
     }
 }
+
+/// What the menus of a file call comparing it with its version in a branch.
+pub(super) const BESIDE_BRANCH: &str = "Compare with a branch...";
 
 /// What the system calls showing a file in its folder.
 /// Where a file is shown: "Explorer" or "Finder".

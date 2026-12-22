@@ -171,6 +171,7 @@ impl Workbench {
             repository.form.kept.clear();
         }
         self.keep_drafts(cx);
+        self.keep_viewed(cx);
         self.keep_session(cx);
     }
 

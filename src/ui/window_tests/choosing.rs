@@ -15,11 +15,11 @@ const FILES: [(&str, &str); 6] = [
 
 impl Window {
     /// What Ctrl is on Windows and Cmd on macOS.
-    fn ctrl(&mut self) -> Modifiers {
+    pub(super) fn ctrl(&mut self) -> Modifiers {
         self.app.read(Modifiers::secondary_key)
     }
 
-    fn click_with(&mut self, selector: &'static str, keys: Modifiers) {
+    pub(super) fn click_with(&mut self, selector: &'static str, keys: Modifiers) {
         let at = self.place(selector).center();
         self.cx.simulate_click(at, keys);
         self.settle();

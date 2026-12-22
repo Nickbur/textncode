@@ -64,12 +64,22 @@ pub(crate) enum Offer {
     Scripts,
     /// The oldest commit an interactive rebase changes.
     RebaseFrom,
+    /// A commit of another branch, to be made here as well.
+    CherryPick,
     /// The filters of the graph.
     Authors,
     HistoryPaths,
     HistoryBranches,
+    /// What the current branch is compared with, or one file of it.
+    CompareBranches,
+    FileBranches,
+    /// The sides of an open comparison of branches, by its tab.
+    BetweenFrom(u64),
+    BetweenTo(u64),
     /// What lies in one folder with a file.
     Neighbours,
+    /// The places that define one name.
+    Definitions,
 }
 
 impl Offer {
@@ -108,6 +118,10 @@ impl Offer {
                 | Offer::BranchFrom
                 | Offer::Detach
                 | Offer::HistoryBranches
+                | Offer::CompareBranches
+                | Offer::FileBranches
+                | Offer::BetweenFrom(_)
+                | Offer::BetweenTo(_)
         )
     }
 
@@ -132,10 +146,16 @@ impl Offer {
             Offer::Repositories => "Choose a repository",
             Offer::Scripts => "Run an npm script",
             Offer::RebaseFrom => "The oldest commit to change",
+            Offer::CherryPick => "The commit of another branch to pick",
             Offer::Authors => "Show the commits of",
             Offer::HistoryPaths => "Show the commits that changed a file or a folder",
             Offer::HistoryBranches => "Show the commits of a branch",
+            Offer::CompareBranches => "Compare this branch with",
+            Offer::FileBranches => "Compare the file with its version in",
+            Offer::BetweenFrom(_) => "Compare with",
+            Offer::BetweenTo(_) => "The branch to look at",
             Offer::Neighbours => "Open something from this folder",
+            Offer::Definitions => "Choose the definition to go to",
             Offer::CheckOutTags => "Check out a tag",
             Offer::PushTags => "Push a tag",
             Offer::DeleteTags => "Delete a tag",
@@ -482,9 +502,11 @@ impl Workbench {
             }
             Offer::Repositories => ranked(query, self.repository_items()),
             Offer::Scripts => ranked(query, self.script_items()),
-            Offer::Authors | Offer::RebaseFrom | Offer::Neighbours => {
-                ranked(query, self.waited_items())
-            }
+            Offer::Authors
+            | Offer::RebaseFrom
+            | Offer::CherryPick
+            | Offer::Neighbours
+            | Offer::Definitions => ranked(query, self.waited_items()),
             Offer::HistoryPaths => self.path_items(query),
             // Those with tabs were filled above.
             _ => Vec::new(),
@@ -676,6 +698,10 @@ impl Workbench {
                 Offer::BranchFrom => Act::BranchFrom(name.clone()),
                 Offer::Detach => Act::CheckOut(name.clone()),
                 Offer::HistoryBranches => Act::Narrow(Narrow::Branch(Some(name.clone()))),
+                Offer::CompareBranches => Act::CompareWithBranch(name.clone()),
+                Offer::FileBranches => Act::FileInBranch(name.clone()),
+                Offer::BetweenFrom(tab) => Act::BetweenFrom(tab, name.clone()),
+                Offer::BetweenTo(tab) => Act::BetweenTo(tab, name.clone()),
                 _ => Act::Switch(name.clone()),
             };
             Item::new(name, Choice::Do(act)).icon(icon).note(note)
@@ -686,7 +712,11 @@ impl Workbench {
                 // has commits to show, not more.
                 let own = matches!(
                     offer,
-                    Offer::BranchFrom | Offer::Detach | Offer::HistoryBranches
+                    Offer::BranchFrom
+                        | Offer::Detach
+                        | Offer::HistoryBranches
+                        | Offer::BetweenFrom(_)
+                        | Offer::BetweenTo(_)
                 );
                 refs.local()
                     .filter(|branch| own || !branch.current)
@@ -985,7 +1015,12 @@ impl Workbench {
             Offer::Lines => "Type the number of a line",
             Offer::Symbols => "No symbols in this file",
             Offer::ProjectSymbols => self.no_symbols(view.query.read(cx).value().trim()),
-            Offer::Authors | Offer::RebaseFrom if view.waited.is_none() => "Reading the history...",
+            Offer::Authors | Offer::RebaseFrom | Offer::CherryPick if view.waited.is_none() => {
+                "Reading the history..."
+            }
+            Offer::CherryPick if view.query.read(cx).value().is_empty() => {
+                "This branch has every commit of the others"
+            }
             _ => "Nothing fits",
         };
         let scale = window.rem_size() / px(16.);

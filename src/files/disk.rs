@@ -59,6 +59,18 @@ impl Stamp {
     }
 }
 
+/// Where a file lies when the way to it goes through a link: its own, or one
+/// of a folder. A drive with a letter of its own is no link.
+pub fn leads_to(path: &Path) -> Option<PathBuf> {
+    let is_link = |place: &Path| {
+        std::fs::symlink_metadata(place).is_ok_and(|meta| meta.file_type().is_symlink())
+    };
+    path.ancestors()
+        .any(is_link)
+        .then(|| std::fs::canonicalize(path).ok())?
+        .map(|target| super::plain(&target))
+}
+
 pub struct Loaded {
     pub decoded: Decoded,
     pub stamp: Stamp,
@@ -148,7 +160,9 @@ pub fn replace(
     }
     let temp = temporary(&target, "tmp");
     let put = || -> std::io::Result<()> {
-        let mut file = File::create(&temp)?;
+        drop(File::create(&temp)?);
+        super::belongings::carry(&target, &temp)?;
+        let mut file = File::options().write(true).open(&temp)?;
         write(&mut file)?;
         file.sync_all()?;
         drop(file);

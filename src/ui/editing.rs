@@ -75,6 +75,15 @@ pub(super) fn replace_text(
     });
 }
 
+/// The line of a place, from 0, and the bytes before it in that line.
+pub(super) fn line_and_column(
+    text: &gpui_kit::component::input::Rope,
+    at: usize,
+) -> (usize, usize) {
+    let line = text.offset_to_point(at).row;
+    (line, at - text.line_start_offset(line))
+}
+
 /// The text the editing commands work on: the open file, or the result of a
 /// merge.
 pub(super) struct Code {
@@ -394,7 +403,16 @@ impl Workbench {
         };
         let minimap = config::settings(cx).minimap;
         let marks = self.script_marks(tab, cx);
+        let margin = marks.as_ref().map_or(0., |_| super::scripts::MARGIN);
         let editor = self.code_editor(tab, cx);
+        let notes = self.note_marks(id, 0, margin, cx);
+        let (wide, notes) = notes.unzip();
+        let margin = margin + wide.unwrap_or_default();
+        let offers = self.offers_words(id);
+        let words = self.word_menu_view(id, window, cx);
+        let Some(tab) = self.tab(id).and_then(|tab| tab.text_tab()) else {
+            return div();
+        };
         div()
             .flex_1()
             .min_h_0()
@@ -406,11 +424,11 @@ impl Workbench {
                     .map(|path| self.path_line(path, tab.symbols_here(cx), cx)),
             )
             .children(self.waiting_view(id, tab, cx))
-            .children(self.trouble_view(id, tab.trouble.as_ref(), tab.format.charset, cx))
+            .children(self.trouble_view(id, 0, tab.trouble.as_ref(), tab.format.charset, cx))
             .children(find)
             .child(
                 div()
-                    .when(super::preview::is_markdown(tab.language), |code| {
+                    .when(super::preview::is_shown(tab.language), |code| {
                         code.key_context("Markdown")
                     })
                     .flex_1()
@@ -419,15 +437,16 @@ impl Workbench {
                     .when(tab.show_blame, |row| row.child(self.blame_view(tab, cx)))
                     .child(
                         div()
-                            .key_context("Code")
+                            .key_context(if offers { "Code Words" } else { "Code" })
                             .debug_selector(|| "editor".into())
                             .flex_1()
                             .min_w_0()
                             .h_full()
                             .relative()
-                            .when(marks.is_some(), |code| code.pl(u(super::scripts::MARGIN)))
+                            .when(margin > 0., |code| code.pl(u(margin)))
                             .child(editor)
                             .children(marks)
+                            .children(notes)
                             .child(Overlay {
                                 editor: tab.editor.clone(),
                                 layer: tab.layer.clone(),
@@ -435,7 +454,8 @@ impl Workbench {
                                 width: tab.width,
                                 author: self.line_author(tab, cx),
                             })
-                            .children(self.author_place(tab, cx)),
+                            .children(self.author_place(tab, cx))
+                            .children(words),
                     )
                     .when(minimap, |row| row.child(self.minimap_view(tab, cx))),
             )
@@ -483,8 +503,13 @@ impl Workbench {
             .separator()
             .menu("Select every occurrence", run(Cmd::AddAll))
             .menu("Toggle comment", run(Cmd::Line(LineCommand::Comment)))
+            .menu("Add a note...", run(Cmd::AddNote))
             .separator()
-            .menu("Find in project", run(Cmd::FindInProject));
+            .menu("Go to definition", run(Cmd::GoToDefinition))
+            .menu("Find uses", run(Cmd::FindUses))
+            .menu("Find in project", run(Cmd::FindInProject))
+            .separator()
+            .menu("Compare with the clipboard", run(Cmd::CompareClipboard));
         let path = self.active_tab().and_then(|tab| tab.path());
         let name = path.and_then(|path| self.name_in_repository(path));
         if self.huge().is_some() && name.is_some() {
@@ -521,10 +546,12 @@ impl Workbench {
         menu
     }
 
-    /// The line above the text when something is wrong with the file.
+    /// The line above the text when something is wrong with the file. With two
+    /// texts in the tab it says which of them it is about.
     pub(super) fn trouble_view(
         &self,
         id: u64,
+        side: usize,
         trouble: Option<&Trouble>,
         charset: Charset,
         cx: &mut Context<Self>,
@@ -532,6 +559,11 @@ impl Workbench {
         let p = palette(cx);
         let trouble = trouble?;
         let charset = charset.name();
+        let texts = self.tab(id)?.texts();
+        let named = texts
+            .get(side)
+            .filter(|_| texts.len() > 1)
+            .map(|text| div().flex_none().child(text.name.clone()));
         let said = match trouble {
             Trouble::ChangedOnDisk => {
                 "Another program changed this file, and it has unsaved changes here".to_string()
@@ -545,8 +577,9 @@ impl Workbench {
             Trouble::SaveFailed(why) => format!("Couldn't save: {why}"),
             Trouble::ReadFailed(why) => format!("Couldn't read the file to its end: {why}"),
             Trouble::Overwritten => "Another program wrote over this file. What you typed is still here, the rest of the old text is gone".to_string(),
+            Trouble::TooLarge => "Another program made this file too large to edit it beside another one. Here is what it was before".to_string(),
         };
-        let mut row = div()
+        let row = div()
             .min_h(u(34.))
             .px(u(12.))
             .py(u(4.))
@@ -558,19 +591,35 @@ impl Workbench {
             .bg(hsla(p.panel))
             .border_b_1()
             .border_color(hsla(p.line))
-            .debug_selector(|| "trouble".into())
-            .child(div().flex_1().min_w(u(160.)).child(said));
+            .debug_selector(move || {
+                if side == 0 {
+                    "trouble".into()
+                } else {
+                    format!("trouble.{side}")
+                }
+            })
+            .children(named)
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(u(160.))
+                    .when(texts.len() > 1, |said| said.text_color(hsla(p.muted)))
+                    .child(said),
+            );
+        // Both sides of a comparison can have the same buttons.
+        let mut buttons = div().id(("fixes", side)).flex().flex_none().gap(u(6.));
         for (label, fix) in fixes(trouble) {
-            row = row.child(
+            buttons = buttons.child(
                 super::controls::button(*label, cx)
                     .h(u(24.))
                     .rounded(CONTROL)
-                    .on_click(
-                        cx.listener(move |this, _, window, cx| this.fix(id, *fix, window, cx)),
-                    ),
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.turn_to_side(id, side);
+                        this.fix(id, *fix, window, cx);
+                    })),
             );
         }
-        Some(row)
+        Some(row.child(buttons))
     }
 }
 
@@ -613,6 +662,7 @@ fn fixes(trouble: &Trouble) -> &'static [(&'static str, Fix)] {
             ("Open what I typed", Fix::Typed),
             ("Take the file", Fix::Reload),
         ],
+        Trouble::TooLarge => &[("Save as...", Fix::SaveAs), ("Close", Fix::Close)],
     }
 }
 
@@ -775,6 +825,7 @@ mod tests {
             Trouble::ReadOnly,
             Trouble::Unencodable('x'),
             Trouble::SaveFailed(String::new()),
+            Trouble::TooLarge,
         ] {
             assert!(fixes(&trouble).len() >= 2, "{trouble:?}");
         }

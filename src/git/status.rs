@@ -72,6 +72,8 @@ pub struct Status {
     pub changed: Vec<Entry>,
     pub untracked: Vec<Entry>,
     pub conflicts: Vec<Entry>,
+    /// What git calls a tracked file in the last commit and in the index.
+    pub ids: HashMap<String, (String, String)>,
     pub operation: Option<Operation>,
     /// How far a waiting rebase is.
     pub step: Option<Step>,
@@ -92,6 +94,16 @@ impl Status {
             .step()
             .filter(|_| status.operation == Some(Operation::Rebase));
         Ok(status)
+    }
+
+    /// What git calls a file in the last commit; empty when it isn't there.
+    pub fn committed(&self, name: &str) -> &str {
+        self.ids.get(name).map_or("", |ids| ids.0.as_str())
+    }
+
+    /// The same for the index.
+    pub fn staged_id(&self, name: &str) -> &str {
+        self.ids.get(name).map_or("", |ids| ids.1.as_str())
     }
 
     pub fn is_clean(&self) -> bool {
@@ -170,12 +182,14 @@ pub fn parse(text: &str) -> Status {
             "1" => {
                 if let (Some(states), Some(name)) = (rest.get(..2), rest.splitn(8, ' ').nth(7)) {
                     tracked(states, name, None, &mut status);
+                    status.ids.insert(name.to_string(), ids(rest));
                 }
             }
             "2" => {
                 let old_name = records.next();
                 if let (Some(states), Some(name)) = (rest.get(..2), rest.splitn(9, ' ').nth(8)) {
                     tracked(states, name, old_name, &mut status);
+                    status.ids.insert(name.to_string(), ids(rest));
                 }
             }
             "u" => {
@@ -191,6 +205,13 @@ pub fn parse(text: &str) -> Status {
         }
     }
     status
+}
+
+/// "XY sub mH mI mW hH hI name": the last two before the name.
+fn ids(record: &str) -> (String, String) {
+    let mut fields = record.split(' ').skip(5);
+    let mut next = || fields.next().unwrap_or_default().to_string();
+    (next(), next())
 }
 
 fn header(line: &str, status: &mut Status) {
@@ -271,6 +292,11 @@ mod tests {
             ["M a.txt", "M b b.txt", "D gone.txt"]
         );
         assert_eq!(names(&status.untracked), ["U docs/new.md"]);
+        let ids = |name: &str| (status.committed(name).len(), status.staged_id(name).len());
+        assert_eq!(ids("a.txt"), (40, 40));
+        assert_ne!(status.committed("a.txt"), status.staged_id("a.txt"));
+        assert_eq!(ids("new name.txt"), (40, 40));
+        assert_eq!(ids("docs/new.md"), (0, 0));
         assert_eq!((status.head().as_str(), status.is_clean()), ("main", false));
         let marks = status.marks();
         assert_eq!(marks["docs"], Change::Untracked);

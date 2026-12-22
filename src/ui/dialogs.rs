@@ -3,7 +3,7 @@
 
 use super::Workbench;
 use super::act::Act;
-use super::controls::{button, field, inactive, main_button, tick};
+use super::controls::{button, field, hint, inactive, main_button, text_button, tick};
 use super::files::{Saving, judge_name};
 use super::history_filter::{Narrow, days_of};
 use super::theme::{POPOVER, hsla, mono, palette, u};
@@ -236,6 +236,7 @@ impl Workbench {
                 for id in dirty {
                     if self.save_any(id, window, cx) == Saving::Failed {
                         self.closing = None;
+                        self.show_tab(id, window, cx);
                         break;
                     }
                 }
@@ -296,7 +297,13 @@ impl Workbench {
         }
     }
 
-    fn save_any(&mut self, id: u64, window: &mut Window, cx: &mut Context<Self>) -> Saving {
+    /// Save whatever a tab holds, both sides of a comparison included.
+    pub(super) fn save_any(
+        &mut self,
+        id: u64,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Saving {
         let Some(tab) = self.tab(id) else {
             return Saving::Done;
         };
@@ -357,7 +364,7 @@ impl Workbench {
         let dialog = self.dialog.as_ref()?;
         let p = palette(cx);
         let mut quiet = false;
-        let mut extra = None;
+        let (mut extra, mut help) = (None, None);
         let (title, body, accept): (String, Div, Stateful<Div>) = match dialog {
             Dialog::Ask(question) => {
                 let ready = self.is_typed(question, cx);
@@ -444,6 +451,11 @@ impl Workbench {
             }
             Dialog::Failure(error) => {
                 quiet = true;
+                help = error.needs_sign_in().then(|| {
+                    text_button("Set up credentials", cx)
+                        .tooltip(hint("How git signs in to a server, in the guide"))
+                        .on_click(|_, _, cx| cx.open_url(crate::config::SIGN_IN_GUIDE))
+                });
                 let text = error.to_string();
                 extra = Some(button("Copy", cx).on_click(move |_, _, cx| {
                     cx.write_to_clipboard(ClipboardItem::new_string(text.clone()));
@@ -462,6 +474,8 @@ impl Workbench {
             .flex_none()
             .justify_end()
             .gap(u(8.))
+            .items_center()
+            .children(help)
             .children(extra)
             .when(!quiet, |row| {
                 row.child(

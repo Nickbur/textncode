@@ -32,11 +32,13 @@ const MENUS: &[(&str, &[Option<Cmd>])] = &[
     ("Find", &[
         Some(Cmd::Find), Some(Cmd::Replace), Some(Cmd::FindNext), Some(Cmd::FindPrevious), None,
         Some(Cmd::FindInProject), Some(Cmd::ReplaceInProject), None,
-        Some(Cmd::GoToFile), Some(Cmd::GoToSymbol), Some(Cmd::GoToProjectSymbol), Some(Cmd::GoToLine), Some(Cmd::ExpandToBracket),
+        Some(Cmd::GoToFile), Some(Cmd::GoToSymbol), Some(Cmd::GoToProjectSymbol), Some(Cmd::GoToLine), Some(Cmd::ExpandToBracket), None,
+        Some(Cmd::GoToDefinition), Some(Cmd::FindUses), Some(Cmd::Back), Some(Cmd::Forward), None,
+        Some(Cmd::CompareClipboard),
     ]),
     ("View", &[
         Some(Cmd::Palette), Some(Cmd::RunScript), Some(Cmd::Preview), Some(Cmd::PreviewAside), None,
-        Some(Cmd::ToggleSidebar), Some(Cmd::Split), Some(Cmd::SplitDown), Some(Cmd::MoveToOther), None,
+        Some(Cmd::ToggleSidebar), Some(Cmd::ToggleStatusBar), Some(Cmd::Split), Some(Cmd::SplitDown), Some(Cmd::MoveToOther), None,
         Some(Cmd::Wrap), Some(Cmd::Minimap), Some(Cmd::Whitespace), Some(Cmd::FoldAll), Some(Cmd::UnfoldAll), None,
         Some(Cmd::ZoomIn), Some(Cmd::ZoomOut), Some(Cmd::ZoomReset),
     ]),
@@ -45,9 +47,10 @@ const MENUS: &[(&str, &[Option<Cmd>])] = &[
         Some(Cmd::History), Some(Cmd::FileHistory), Some(Cmd::LineHistory), Some(Cmd::DiffFile), Some(Cmd::Blame), Some(Cmd::Reflog), None,
         Some(Cmd::Sync), Some(Cmd::Fetch), Some(Cmd::Pull), Some(Cmd::Push), None,
         Some(Cmd::Commit), Some(Cmd::UndoCommit), None,
-        Some(Cmd::SwitchBranch), Some(Cmd::NewBranch), Some(Cmd::NewBranchFrom), Some(Cmd::DeleteBranch), Some(Cmd::MergeBranch), Some(Cmd::RebaseBranch), None,
+        Some(Cmd::SwitchBranch), Some(Cmd::NewBranch), Some(Cmd::NewBranchFrom), Some(Cmd::DeleteBranch), Some(Cmd::MergeBranch), Some(Cmd::RebaseBranch), Some(Cmd::CherryPick), None,
         Some(Cmd::Stash), Some(Cmd::StashPop), None,
-        Some(Cmd::NextChange), Some(Cmd::PreviousChange), None,
+        Some(Cmd::NextChange), Some(Cmd::PreviousChange), Some(Cmd::ViewedAndOn), Some(Cmd::Viewed), Some(Cmd::AddNote), None,
+        Some(Cmd::CompareBranches), Some(Cmd::CompareFileWithBranch), None,
         Some(Cmd::GitOutput),
     ]),
 ];

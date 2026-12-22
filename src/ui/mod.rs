@@ -4,6 +4,7 @@
 
 mod act;
 mod author;
+mod between;
 mod blame;
 mod branches;
 mod carry;
@@ -14,10 +15,12 @@ mod commit;
 mod compare_view;
 pub mod config;
 mod controls;
+mod definitions;
 mod dialogs;
 mod diff_map;
 mod diff_sides;
 mod diff_tab;
+mod earlier;
 mod editing;
 mod files;
 mod files_view;
@@ -35,6 +38,10 @@ mod menus;
 mod merge;
 mod minimap;
 mod moves;
+mod note_marks;
+mod note_places;
+mod notes;
+mod notes_list;
 mod notices;
 mod open_files;
 mod overlay;
@@ -43,6 +50,7 @@ mod pair;
 mod palette;
 mod pasting;
 mod path_line;
+mod picture_tab;
 mod pictures;
 mod preview;
 mod project;
@@ -50,6 +58,7 @@ mod rebase;
 pub mod receiving;
 mod replacing;
 mod restore;
+mod reviewing;
 mod run;
 mod scripts;
 mod search_view;
@@ -65,6 +74,7 @@ mod text_tab;
 pub mod theme;
 mod title;
 mod title_bar;
+mod trail;
 mod tree_keys;
 pub mod updates;
 mod versions;
@@ -72,9 +82,10 @@ mod watch;
 mod welcome;
 #[cfg(test)]
 mod window_tests;
+pub mod word_menu;
 mod working;
 
-use crate::instance::Wish;
+use crate::instance::{Waiter, Wish};
 use crate::keeping::Keeper;
 use crate::session::{Session, Store};
 use crate::settings::CommitPanel;
@@ -84,6 +95,7 @@ use gpui_kit::component::input::InputState;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use std::path::PathBuf;
+use std::rc::Rc;
 use std::time::Duration;
 use theme::{hsla, palette, u};
 
@@ -102,15 +114,17 @@ pub(crate) enum Section {
     Changes,
     Compare,
     Scripts,
+    Notes,
 }
 
 impl Section {
-    const ALL: [Section; 5] = [
+    const ALL: [Section; 6] = [
         Section::Files,
         Section::Search,
         Section::Changes,
         Section::Scripts,
         Section::Compare,
+        Section::Notes,
     ];
 }
 
@@ -140,21 +154,32 @@ pub(crate) struct Workbench {
     keeper: Option<Keeper>,
     frame: Option<Frame>,
     pub(crate) project: Option<project::Project>,
-    git_missing: bool,
+    /// Why there is nothing about git in the window.
+    git_unfit: Option<crate::git::Unfit>,
 
     pub(crate) section: Section,
     pub(crate) sidebar: bool,
     sidebar_width: f32,
+    /// The user has put the status bar away.
+    status_hidden: bool,
     /// The sizes of the details of a commit while one of their edges is
     /// dragged.
     held_panel: Option<CommitPanel>,
     tree: files_view::TreeView,
     pub(crate) search: search_view::SearchView,
     changes: changes::ChangesView,
+    /// The changed files one goes through, until something about them changes.
+    review_order: std::cell::OnceCell<Vec<reviewing::Stop>>,
+    stood: reviewing::Stood,
+    /// The file that is compared with a branch once that is chosen.
+    asked_file: Option<(PathBuf, String)>,
     pub(crate) scripts: scripts::ScriptsView,
     pub(crate) compare: compare_view::CompareView,
-    /// The colours the open comparisons were painted with.
+    pub(crate) notes: notes::NotesView,
+    /// The colours the open comparisons were painted with, and what they leave
+    /// out.
     look: theme::Look,
+    overlook: crate::text::sameness::Overlooked,
 
     pub(crate) groups: Vec<tabs::Group>,
     /// Folders of committed files that were closed, and files that were opened
@@ -172,6 +197,11 @@ pub(crate) struct Workbench {
     closing: Option<(Vec<u64>, dialogs::Leave)>,
 
     pub(crate) find: find_bar::FindBar,
+    /// The places of the caret, back and forward.
+    trail: trail::Trail,
+    pub(crate) word_menu: Option<word_menu::WordMenu>,
+    /// The editor that was typed into last, and how long its text was then.
+    typed_into: Option<(EntityId, usize)>,
     pub(crate) palette: Option<palette::PaletteView>,
     pub(crate) dialog: Option<dialogs::Dialog>,
     dialog_focus: FocusHandle,
@@ -186,23 +216,15 @@ pub(crate) struct Workbench {
     last_fetch: std::time::Instant,
     watch: Option<watch::Watch>,
     drag: Option<Drag>,
-    /// The file a waiting launch watches, for the comparison that comes next
-    /// (spec 18.6).
-    next_done: Option<PathBuf>,
-    /// The same for the tabs of comparisons that are open, by their number:
-    /// two launches may wait for one tab.
-    waiters: std::collections::HashMap<u64, Vec<PathBuf>>,
+    /// The launches that wait for the comparison that comes next (spec 18.6).
+    next_done: Vec<Rc<Waiter>>,
+    /// The same for the tabs that are open, by their number: two launches may
+    /// wait for one tab, and one launch for several.
+    waiters: std::collections::HashMap<u64, Vec<Rc<Waiter>>>,
     /// The terminals a test would have seen, with what runs in them.
     #[cfg(test)]
     started: Vec<(PathBuf, String)>,
     _subscriptions: Vec<Subscription>,
-}
-
-/// A closed window lets every launch go that waits for one of its tabs.
-impl Drop for Workbench {
-    fn drop(&mut self) {
-        self.let_all_waiting_go();
-    }
 }
 
 impl Workbench {
@@ -227,6 +249,7 @@ impl Workbench {
         let used = cx.observe_window_activation(window, |this, window, cx| {
             this.came_to_front(window, cx);
         });
+        let gone = cx.on_release(|_, cx| cx.defer(Self::tell_shown_folders));
         let view = cx.weak_entity();
         window.on_window_should_close(cx, move |_, cx| {
             view.update(cx, |this, cx| this.may_close(cx))
@@ -248,17 +271,23 @@ impl Workbench {
             // A window nobody moves comes back as well.
             frame: Frame::of(window, cx),
             project: None,
-            git_missing: crate::git::version().is_none(),
+            git_unfit: crate::git::unfit(),
             section: Section::default(),
             sidebar: true,
             sidebar_width,
+            status_hidden: false,
             held_panel: None,
             tree: files_view::TreeView::new(cx),
             search,
             changes,
+            review_order: std::cell::OnceCell::new(),
+            stood: reviewing::Stood::default(),
+            asked_file: None,
             scripts,
             compare,
+            notes: notes::NotesView::default(),
             look: theme::look(),
+            overlook: config::settings(cx).overlook,
             groups: vec![tabs::Group::default()],
             turned_commits: std::collections::HashSet::new(),
             group: 0,
@@ -270,6 +299,9 @@ impl Workbench {
             closed: Vec::new(),
             closing: None,
             find,
+            trail: trail::Trail::default(),
+            word_menu: None,
+            typed_into: None,
             palette: None,
             dialog: None,
             dialog_focus: cx.focus_handle(),
@@ -281,13 +313,14 @@ impl Workbench {
             last_fetch: std::time::Instant::now(),
             watch: None,
             drag: None,
-            next_done: None,
+            next_done: Vec::new(),
             waiters: std::collections::HashMap::new(),
             #[cfg(test)]
             started: Vec::new(),
-            _subscriptions: vec![appearance, settings, lost, moved, monitor, used],
+            _subscriptions: vec![appearance, settings, lost, moved, monitor, used, gone],
         };
         this.tell_repairs(cx);
+        Self::listen_to_notes(cx);
         this.keep_watching(window, cx);
         this
     }
@@ -308,20 +341,27 @@ impl Workbench {
         let comes = wish.is_some() || files.iter().any(|path| !path.is_dir());
         self.open_paths(files, window, cx);
         if let Some(Wish::Compare { paths, how, wait }) = wish {
-            self.receive_compare(paths, how, wait, window, cx);
+            self.receive_compare(paths, how, wait.map(Waiter::new), window, cx);
         }
         if !comes && self.tabs().next().is_none() && config::settings(cx).start_empty {
             self.new_file(window, cx);
         }
     }
 
-    /// Settings that were out of range are told once, in the first window.
+    /// Settings that were out of range or that nobody knows are told once, in
+    /// the first window.
     fn tell_repairs(&mut self, cx: &mut Context<Self>) {
         let shared = config::shared(cx);
-        let repaired = shared.update(cx, |config, _| std::mem::take(&mut config.repaired));
-        if !repaired.is_empty() {
-            let names = repaired.join(", ");
+        let repairs = shared.update(cx, |config, _| std::mem::take(&mut config.repairs));
+        if !repairs.standard.is_empty() {
+            let names = repairs.standard.join(", ");
             self.notify(format!("Set back to standard: {names}"), None, cx);
+        }
+        if !repairs.unknown.is_empty() {
+            let names = repairs.unknown.join(", ");
+            let said =
+                format!("This version doesn't know some settings and has left them out: {names}");
+            self.notify(said, None, cx);
         }
     }
 
@@ -362,6 +402,7 @@ impl Workbench {
                 this.refresh_diffs(window, cx);
                 this.refresh_previews(cx);
                 this.refresh_symbols(cx);
+                this.refresh_words(cx);
                 this.keep_session(cx);
                 this.keep_drafts(cx);
                 frame::write(cx);
@@ -461,6 +502,7 @@ pub(super) fn clear_kept(cx: &mut App) {
         .filter_map(|window| Some(window.read(cx).keeper.as_ref()?.store().clone()))
         .collect();
     Store::clear(&crate::config::sessions_dir(&data), &used);
+    config::shelf(cx).open().clear();
     if let Err(e) = std::fs::remove_file(crate::config::folders_path(&data))
         && e.kind() != std::io::ErrorKind::NotFound
     {
@@ -541,7 +583,10 @@ impl Render for Workbench {
             .map(keep_focus)
             .child(self.title_bar(window, cx))
             .child(body)
-            .child(self.status_bar(cx))
+            .when(self.shows_status_bar(cx), |frame| {
+                frame.child(self.status_bar(cx))
+            })
+            .children(self.note_card(window, cx))
             .child(self.notices_view(cx))
             .children(self.palette_view(window, cx))
             .children(self.dialog_view(window, cx));
@@ -559,6 +604,14 @@ impl Render for Workbench {
                 cx.listener(|this, Do(act): &Do, window, cx| this.act(act.clone(), window, cx)),
             )
             .on_mouse_move(cx.listener(Self::drag_moved))
+            .on_mouse_down(
+                MouseButton::Navigate(NavigationDirection::Back),
+                cx.listener(|this, _, window, cx| this.walk(false, window, cx)),
+            )
+            .on_mouse_down(
+                MouseButton::Navigate(NavigationDirection::Forward),
+                cx.listener(|this, _, window, cx| this.walk(true, window, cx)),
+            )
             // The button can come up over a view that keeps the event, or over
             // the line that is dragged, which hides the window from the pointer.
             .capture_any_mouse_up(cx.listener(|this, _, _, cx| this.drag_ended(cx)))

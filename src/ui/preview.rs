@@ -5,6 +5,7 @@ use super::act::Act;
 use super::command::{Cmd, Do};
 use super::controls::command_button;
 use super::paint::paint_code;
+use super::picture_tab::{is_svg, is_svg_file};
 use super::pictures;
 use super::tabs::{Content, Target};
 use super::theme::{self, CONTROL, hsla, is_light, mono, palette, u};
@@ -68,12 +69,18 @@ fn is_markdown_file(path: &Path) -> bool {
     is_markdown(language::of(Some(path), "", ""))
 }
 
+/// Whether there is something else to see than the text.
+pub(super) fn is_shown(language: &Language) -> bool {
+    is_markdown(language) || is_svg(language)
+}
+
 impl Workbench {
-    /// Whether the open tab is a Markdown file or a preview of one.
+    /// Whether the open tab is a Markdown file, an SVG, or a preview of one.
     pub(super) fn has_preview(&self) -> bool {
         self.active_tab().is_some_and(|tab| match &tab.content {
-            Content::Text(text) => is_markdown(text.language),
+            Content::Text(text) => is_shown(text.language),
             Content::Preview(_) => true,
+            Content::Picture(picture) => is_svg_file(&picture.path),
             _ => false,
         })
     }
@@ -90,7 +97,11 @@ impl Workbench {
                 let path = preview.path.clone();
                 self.open(&path, false, window, cx);
             }
-            Some(Content::Text(text)) if is_markdown(text.language) => match &text.path {
+            Some(Content::Picture(picture)) if is_svg_file(&picture.path) => {
+                let path = picture.path.clone();
+                self.open(&path, false, window, cx);
+            }
+            Some(Content::Text(text)) if is_shown(text.language) => match &text.path {
                 Some(path) => {
                     let path = path.clone();
                     self.show_preview(&path, aside, window, cx);
@@ -110,13 +121,18 @@ impl Workbench {
     ) {
         let known = self.tabs().find_map(|tab| match &tab.content {
             Content::Preview(preview) if preview.path == path => Some(tab.id),
+            Content::Picture(picture) if picture.path == path => Some(tab.id),
             _ => None,
         });
         if let Some(id) = known {
             self.show_tab(id, window, cx);
             return;
         }
-        let Some(tab) = self.new_preview(path, cx) else {
+        let content = if is_svg_file(path) {
+            Content::Picture(Box::new(self.new_picture(path, cx)))
+        } else if let Some(tab) = self.new_preview(path, cx) {
+            Content::Preview(Box::new(tab))
+        } else {
             self.notify(format!("Couldn't read {}", name_of(path)), None, cx);
             return;
         };
@@ -127,7 +143,7 @@ impl Workbench {
             }
             self.group = 1 - from;
         }
-        self.add(Content::Preview(Box::new(tab)), false, window, cx);
+        self.add(content, false, window, cx);
         if aside {
             // The keys stay with the text.
             self.group = from;
@@ -174,6 +190,7 @@ impl Workbench {
     /// Bring the previews up to their texts: after typing, and after a change
     /// on the disk.
     pub(super) fn refresh_previews(&mut self, cx: &mut Context<Self>) {
+        self.refresh_pictures(cx);
         let wanted: Vec<(u64, PathBuf, Option<Stamp>)> = self
             .tabs()
             .filter_map(|tab| match &tab.content {
@@ -453,11 +470,14 @@ impl Workbench {
     /// The buttons at the end of the tab row.
     pub(super) fn preview_buttons(&self, cx: &App) -> Vec<Stateful<Div>> {
         match self.active_tab().map(|tab| &tab.content) {
-            Some(Content::Text(text)) if is_markdown(text.language) && text.path.is_some() => vec![
+            Some(Content::Text(text)) if is_shown(text.language) && text.path.is_some() => vec![
                 command_button(Cmd::PreviewAside, "preview", cx),
                 command_button(Cmd::Preview, "eye", cx),
             ],
             Some(Content::Preview(_)) => vec![command_button(Cmd::Preview, "open-file", cx)],
+            Some(Content::Picture(picture)) if is_svg_file(&picture.path) => {
+                vec![command_button(Cmd::Preview, "open-file", cx)]
+            }
             _ => Vec::new(),
         }
     }
@@ -623,7 +643,7 @@ pub(super) fn scroll_to_row(editor: &Entity<EditorState>, row: usize, cx: &mut A
 
 /// The items of a Markdown file in the menus of the tree and the tabs.
 pub(super) fn menu_items(menu: NativeMenu, path: &Path) -> NativeMenu {
-    if !is_markdown_file(path) {
+    if !is_markdown_file(path) && !is_svg_file(path) {
         return menu;
     }
     let act = |act: Act| Box::new(Do(act));
