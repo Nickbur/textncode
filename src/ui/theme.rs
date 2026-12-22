@@ -491,7 +491,8 @@ fn surfaces(p: &Palette) -> HighlightThemeStyle {
         "editor.active_line_number": written(p.text),
         "editor.invisible": written(p.guide),
         "editor.gutter.background": written(p.bg),
-        "syntax": {},
+        // The editor underlines a name one can go to only when this is there.
+        "syntax": { "link_text": {} },
     }))
     .expect("the names are the library's own")
 }

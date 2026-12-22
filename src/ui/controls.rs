@@ -155,9 +155,19 @@ pub fn inactive(button: Stateful<Div>, cx: &App) -> Stateful<Div> {
 
 /// Words that act like a link: "Expand", "Undo".
 pub fn text_button(label: impl Into<SharedString>, cx: &App) -> Stateful<Div> {
-    let p = palette(cx);
     let label: SharedString = label.into();
-    let id = label.clone();
+    link(label.clone(), label, cx)
+}
+
+/// The same where a label stands more than once in the window.
+pub fn link(
+    id: impl Into<SharedString>,
+    label: impl Into<SharedString>,
+    cx: &App,
+) -> Stateful<Div> {
+    let p = palette(cx);
+    let id: SharedString = id.into();
+    let label: SharedString = label.into();
     div()
         .id(id.clone())
         .debug_selector(move || id.to_string())
@@ -175,12 +185,12 @@ pub fn text_button(label: impl Into<SharedString>, cx: &App) -> Stateful<Div> {
 pub fn chip(
     id: impl Into<SharedString>,
     label: &'static str,
-    tip: &'static str,
+    tip: impl Into<SharedString>,
     on: bool,
     cx: &App,
 ) -> Stateful<Div> {
     let p = palette(cx);
-    let id: SharedString = id.into();
+    let (id, tip): (SharedString, SharedString) = (id.into(), tip.into());
     div()
         .id(id.clone())
         .debug_selector(move || id.to_string())

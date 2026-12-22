@@ -726,7 +726,15 @@ impl Workbench {
                     !changed,
                     act(Act::ShowChange(name.clone())),
                 )
-                .menu("History of this file", act(Act::FileHistory(name)))
+                .menu("History of this file", act(Act::FileHistory(name.clone())))
+                .menu(
+                    super::tabs::BESIDE_BRANCH,
+                    act(Act::ChooseBranchForFile(name)),
+                )
+                .separator();
+        } else {
+            menu = menu
+                .menu("History of this file", act(Act::HistoryOf(path.clone())))
                 .separator();
         }
         let relative = self
@@ -755,21 +763,29 @@ impl Workbench {
     /// `Choose for comparing`, and `Compare with the chosen` once something
     /// else is chosen.
     fn comparing_items(menu: NativeMenu, path: &Path, cx: &App) -> NativeMenu {
+        let (choose, compare) = (
+            Act::ChooseForComparing(path.to_path_buf()),
+            Act::CompareWithChosen(path.to_path_buf()),
+        );
+        Self::choosing_items(menu, Some(path), choose, compare, cx)
+    }
+
+    pub(super) fn choosing_items(
+        menu: NativeMenu,
+        own: Option<&Path>,
+        choose: Act,
+        compare: Act,
+        cx: &App,
+    ) -> NativeMenu {
         let act = |act: Act| Box::new(Do(act));
-        let chosen = Self::chosen_for_comparing(cx).filter(|chosen| chosen != path);
+        let chosen = Self::chosen_for_comparing(cx)
+            .filter(|chosen| own.is_none() || chosen.path().map(PathBuf::as_path) != own);
         let label = match &chosen {
-            Some(chosen) => format!("Compare with {}", name_of(chosen)),
+            Some(chosen) => format!("Compare with {}", chosen.name()),
             None => "Compare with the chosen".to_string(),
         };
-        menu.menu(
-            "Choose for comparing",
-            act(Act::ChooseForComparing(path.to_path_buf())),
-        )
-        .menu_with_disabled(
-            label,
-            chosen.is_none(),
-            act(Act::CompareWithChosen(path.to_path_buf())),
-        )
+        menu.menu("Choose for comparing", act(choose))
+            .menu_with_disabled(label, chosen.is_none(), act(compare))
     }
 
     pub(super) fn open_aside(&mut self, path: &Path, window: &mut Window, cx: &mut Context<Self>) {

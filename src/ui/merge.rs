@@ -3,11 +3,14 @@
 //! its markers, an editor like any other; the buttons take a side for the
 //! conflict they stand at.
 
+use super::act::Act;
 use super::controls::{button, chip, drawing, icon_button, inactive, main_button};
+use super::dialogs::{Dialog, Question};
 use super::tabs::Content;
 use super::text_tab::Tints;
 use super::theme::{hsla, mono, palette, tabular_numbers, u};
 use super::{Workbench, config, editing};
+use crate::files::disk::{self, Stamp};
 use crate::git::diff::{self, Mark};
 use crate::text::encoding::{self, Charset, Format};
 use crate::text::language::{self, Language};
@@ -100,7 +103,19 @@ pub(crate) struct MergeTab {
     /// Three files compared outside git (spec 18.5): where the result goes,
     /// and the names of the left, the right and the base.
     pub target: Option<(PathBuf, [String; 3])>,
+    /// The file the result goes to, as it was when it was read or written.
+    stamp: Option<Stamp>,
     _subscriptions: Vec<Subscription>,
+}
+
+impl MergeTab {
+    /// Where the result goes.
+    fn path(&self) -> PathBuf {
+        match &self.target {
+            Some((target, _)) => target.clone(),
+            None => super::project::under(&self.root, &self.name),
+        }
+    }
 }
 
 /// The three versions git keeps in the index during a merge.
@@ -292,8 +307,10 @@ impl Workbench {
             dirty: false,
             incoming,
             target,
+            stamp: None,
             _subscriptions: vec![typed],
         };
+        tab.stamp = Stamp::of(&tab.path());
         tab.count(&versions.file.text);
         self.add(Content::Merge(Box::new(tab)), false, window, cx);
         self.show_conflict(window, cx);
@@ -398,16 +415,32 @@ impl Workbench {
         let Some(Content::Merge(merge)) = self.tab(id).map(|tab| &tab.content) else {
             return false;
         };
-        let path = match &merge.target {
-            Some((target, _)) => target.clone(),
-            None => super::project::under(&merge.root, &merge.name),
-        };
+        let path = merge.path();
+        if Stamp::of(&path).is_some_and(|now| Some(now) != merge.stamp) {
+            let name = crate::files::name_of(&path);
+            let question = Question {
+                title: "Write over the file".into(),
+                text: format!(
+                    "Another program changed {name} since it was opened here. The result takes the place of what it wrote."
+                ),
+                items: Vec::new(),
+                accept: "Write over it",
+                typed: None,
+                danger: true,
+                tick: None,
+                other: None,
+                then: Act::SaveMergeOver(id),
+            };
+            self.show_dialog(Dialog::Ask(Box::new(question)), cx);
+            return false;
+        }
         let text = merge.result.read(cx).text().to_string();
-        let saved = crate::files::disk::save(&path, &text, merge.format);
+        let saved = disk::save(&path, &text, merge.format);
         match saved {
-            Ok(_) => {
+            Ok(stamp) => {
                 if let Some(Content::Merge(merge)) = self.tab_mut(id).map(|tab| &mut tab.content) {
                     merge.dirty = false;
+                    merge.stamp = Some(stamp);
                 }
                 self.reread_files(cx);
                 cx.notify();
@@ -419,6 +452,14 @@ impl Workbench {
                 false
             }
         }
+    }
+
+    /// The user has seen that the file is another one and wants the result.
+    pub(super) fn save_merge_over(&mut self, id: u64, cx: &mut Context<Self>) {
+        if let Some(Content::Merge(merge)) = self.tab_mut(id).map(|tab| &mut tab.content) {
+            merge.stamp = Stamp::of(&merge.path());
+        }
+        self.save_merge(id, cx);
     }
 
     /// Save the result, tell git that the file is done and close the tab.

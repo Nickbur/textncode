@@ -3,10 +3,12 @@
 //! changes can be staged, unstaged and reverted one by one or line by line.
 
 use super::act::short;
-use super::controls::{button, chip, icon_button, text_button};
+use super::controls::{button, chip, hint, icon_button, text_button};
 use super::diff_map::{MapView, Shape};
-use super::diff_sides::{CONTEXT, Found, Known, Side, Sides, Source, compare};
+use super::diff_sides::{CONTEXT, Found, Hidden, Known, Side, Sides, Source, Ways, compare};
+use super::note_places::{Compared, Noted, Spots, line_count, spans};
 use super::paint::diff_painter;
+use super::picture_tab::{Shown, View};
 use super::tabs::{Content, Target};
 use super::theme::{self, hsla, palette, tabular_numbers, u};
 use super::{Workbench, config, editing};
@@ -15,14 +17,17 @@ use crate::files::{logged, name_of};
 use crate::git::EMPTY_TREE;
 use crate::git::diff::{self, Change};
 use crate::git::job::Job;
+use crate::notes::Note;
 use crate::text::encoding::{self, Format};
+use crate::text::sameness::Overlooked;
 use gpui_kit::component::diff::{
     Diff, DiffChangeIndicator, DiffDecoration, DiffEvent, DiffFile, DiffHunkSeparator,
     DiffLinePosition, DiffLineRange, DiffMode, DiffSide, DiffState,
 };
+use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
-use std::ops::Range;
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 use std::sync::Arc;
 
 /// Above this the colours and the marks inside lines are left out (spec 8.3).
@@ -40,46 +45,118 @@ pub(crate) struct DiffTab {
     new: Arc<String>,
     map: MapView,
     pub changes: Vec<Change>,
+    /// What the comparison leaves out.
+    pub hidden: Option<Hidden>,
     pub current: usize,
     pub inline: bool,
     pub whole: bool,
     /// Why there is nothing to compare.
-    pub nothing: Option<&'static str>,
+    pub nothing: Option<String>,
+    /// Both versions of a picture, and how they are drawn.
+    pictures: Option<[Option<Shown>; 2]>,
+    pub view: View,
+    /// An SVG shows its texts until its pictures are asked for.
+    has_texts: bool,
+    drawn: bool,
     /// Large files are only looked at here: parts of them can't be staged.
     pub is_huge: bool,
+    /// A submodule is staged as a whole, and there is no file to open.
+    is_module: bool,
     /// Only the first changes are shown.
     is_cut: bool,
     known: Known,
+    /// The first thing to show is the last change: one came from below.
+    at_the_end: bool,
     /// The large texts that were compared last.
     compared: Option<String>,
     /// The comparison that runs, and whether it is out of date already.
     running: Option<Arc<Job>>,
     again: bool,
+    noted: Noted,
+    /// The note one came for, with its line, until the texts are there.
+    pub aim: Option<(u64, usize)>,
     _changed: [Subscription; 2],
 }
 
 impl DiffTab {
+    pub fn new(
+        root: PathBuf,
+        name: String,
+        old_name: Option<String>,
+        source: Source,
+        cx: &mut Context<Workbench>,
+    ) -> DiffTab {
+        let state = cx.new(|cx| {
+            DiffState::new(Vec::<DiffFile>::new(), cx)
+                .with_mode(DiffMode::Split)
+                .with_context_lines(Some(CONTEXT))
+                .with_expansion_lines(20)
+                .with_syntax_highlighter(diff_painter(theme::look()))
+        });
+        let changed = follow(&state, cx);
+        DiffTab {
+            root,
+            name,
+            old_name,
+            source,
+            state,
+            old: Arc::default(),
+            new: Arc::default(),
+            map: MapView::default(),
+            changes: Vec::new(),
+            hidden: None,
+            current: 0,
+            inline: false,
+            whole: false,
+            nothing: None,
+            pictures: None,
+            view: View::new(cx),
+            has_texts: true,
+            drawn: false,
+            is_huge: false,
+            is_module: false,
+            is_cut: false,
+            known: Known::default(),
+            at_the_end: false,
+            compared: None,
+            running: None,
+            again: false,
+            noted: Noted::default(),
+            aim: None,
+            _changed: changed,
+        }
+    }
+
     /// Take the result of a comparison; `None` when it was stopped.
     fn show(&mut self, found: Option<Found>, cx: &mut App) {
         let Some(found) = found else {
-            self.nothing = Some("The comparison was stopped");
+            self.nothing = Some("The comparison was stopped".into());
             return;
         };
         let was_shown = self.nothing.is_none() && !self.changes.is_empty();
         // It is compared again with whatever happens in the window, and the view
         // begins anew with every text it gets.
-        if was_shown && !found.is_huge && found.old == self.old && found.new == self.new {
+        if was_shown
+            && !found.is_huge
+            && found.old == self.old
+            && found.new == self.new
+            && found.hidden == self.hidden
+        {
             return;
         }
         let place = self.place(cx).filter(|_| was_shown);
         self.nothing = found.nothing();
+        self.has_texts = !found.is_binary;
+        self.pictures = found.pictures;
         self.is_huge = found.is_huge;
+        self.is_module = found.is_module;
         self.is_cut = found.is_cut;
         self.old = found.old;
         self.new = found.new;
         self.map.map = found.map;
         self.current = self.current.min(found.changes.len().saturating_sub(1));
         self.changes = found.changes;
+        self.hidden = found.hidden;
         let is_plain = found.is_huge || self.old.len().max(self.new.len()) > PLAIN_ABOVE;
         self.state.update(cx, |state, cx| {
             if is_plain {
@@ -91,6 +168,83 @@ impl DiffTab {
                 state.scroll_to_line(place, cx);
             }
         });
+        if std::mem::take(&mut self.at_the_end) {
+            self.current = self.changes.len().saturating_sub(1);
+            self.show_current(cx);
+        }
+    }
+
+    /// Whether the pictures are in front and not the texts.
+    pub fn shows_pictures(&self) -> bool {
+        self.pictures.is_some() && (!self.has_texts || self.drawn)
+    }
+
+    #[cfg(test)]
+    pub fn picture_sizes(&self) -> Option<[Option<(u32, u32)>; 2]> {
+        let size = |shown: &Option<Shown>| {
+            let picture = &shown.as_ref()?.picture;
+            Some((picture.width, picture.height))
+        };
+        self.pictures
+            .as_ref()
+            .map(|pictures| [size(&pictures[0]), size(&pictures[1])])
+    }
+
+    /// Scroll to the change one is at.
+    fn show_current(&self, cx: &mut App) {
+        if let Some(change) = self.changes.get(self.current) {
+            let position = position_of(&self.name, change);
+            self.state
+                .update(cx, |state, cx| state.scroll_to_line(position, cx));
+        }
+    }
+
+    /// The lines of the change one is at: the new ones, or the removed ones
+    /// where nothing came instead.
+    pub fn current_lines(&self) -> Option<DiffLineRange> {
+        let change = self.changes.get(self.current)?;
+        let (side, lines) = if change.new.is_empty() {
+            (DiffSide::Original, &change.old)
+        } else {
+            (DiffSide::Modified, &change.new)
+        };
+        let name = self.name.clone();
+        Some(DiffLineRange::new(name, side, lines.start + 1, lines.end))
+    }
+
+    /// The comparison as the notes see it, with the notes in it; `None` for
+    /// those that can't have any. `commit` is the last one of the branch.
+    pub fn noted(
+        &self,
+        version: u64,
+        notes: &[Note],
+        commit: Option<String>,
+    ) -> Option<(Rc<Compared>, Rc<Spots>)> {
+        if self.is_huge || self.is_module || self.shows_pictures() || self.nothing.is_some() {
+            return None;
+        }
+        let index = || "index".to_string();
+        let (version_there, older) = match &self.source {
+            // Two files are compared here only when they are no texts, or too
+            // large.
+            Source::Disk { .. } | Source::Files { .. } => return None,
+            Source::Working => (None, index()),
+            Source::Branch { rev } => (None, rev.clone()),
+            Source::Staged => (Some(index()), commit.unwrap_or_else(|| "HEAD".into())),
+            Source::Commits { from, to } => (Some(to.clone()), from.clone()),
+        };
+        let make = || Compared {
+            name: self.name.clone(),
+            file: super::project::under(&self.root, &self.name),
+            version: version_there,
+            older,
+            old: self.old.clone(),
+            new: self.new.clone(),
+            counts: [line_count(&self.old), line_count(&self.new)],
+            changes: spans(&self.changes),
+        };
+        let texts = [&self.old, &self.new];
+        Some(self.noted.look(version, notes, texts, make))
     }
 
     /// The line at the top of the screen, unless that is where the view begins.
@@ -106,7 +260,7 @@ impl DiffTab {
             .or_else(|| state.top_visible_line(DiffSide::Original))
     }
 
-    fn shape(&self) -> Shape {
+    pub fn shape(&self) -> Shape {
         Shape {
             inline: self.inline,
             whole: self.whole,
@@ -121,6 +275,7 @@ impl DiffTab {
             Source::Commits { to, .. } => format!("{name} ({})", short(to)),
             Source::Disk { .. } => format!("{name} (disk)"),
             Source::Files { old, new } => format!("{} - {}", name_of(old), name_of(new)),
+            Source::Branch { rev } => format!("{name} ({})", short(rev)),
         }
     }
 
@@ -151,6 +306,7 @@ impl DiffTab {
                 let name = |path: &PathBuf| crate::files::relative(&self.root, path);
                 format!("{} against {}", name(old), name(new))
             }
+            Source::Branch { rev } => format!("{} against the file here", short(rev)),
         }
     }
 }
@@ -174,7 +330,7 @@ impl Workbench {
     }
 
     /// The changes of the file in the active tab; staged ones when there are
-    /// no others.
+    /// no others, unsaved text among them.
     pub(super) fn show_own_change(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let path = self
             .active_tab()
@@ -191,7 +347,9 @@ impl Workbench {
         let is_in = |list: Option<&Vec<crate::git::status::Entry>>| {
             list.is_some_and(|list| list.iter().any(|entry| entry.name == name))
         };
-        let staged = is_in(status.map(|s| &s.staged)) && !is_in(status.map(|s| &s.changed));
+        let staged = is_in(status.map(|s| &s.staged))
+            && !is_in(status.map(|s| &s.changed))
+            && !self.is_unsaved(&path);
         self.show_change(&name, staged, false, window, cx);
     }
 
@@ -201,11 +359,15 @@ impl Workbench {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(path) = self.tab(id).and_then(|tab| tab.path()) else {
+        let Some(tab) = self.tab(id) else {
             return;
         };
-        let name = name_of(path);
-        self.show_diff(&name, None, Source::Disk { tab: id }, false, window, cx);
+        let (side, name) = (tab.side(), tab.text_tab().map(|text| text.name.clone()));
+        let Some(name) = name.or_else(|| tab.path().map(name_of)) else {
+            return;
+        };
+        let source = Source::Disk { tab: id, side };
+        self.show_diff(&name, None, source, false, window, cx);
     }
 
     pub(super) fn show_diff(
@@ -235,43 +397,54 @@ impl Workbench {
             self.show_tab(id, window, cx);
             return;
         }
-        let state = cx.new(|cx| {
-            DiffState::new(Vec::<DiffFile>::new(), cx)
-                .with_mode(DiffMode::Split)
-                .with_context_lines(Some(CONTEXT))
-                .with_expansion_lines(20)
-                .with_syntax_highlighter(diff_painter(theme::look()))
-        });
-        let changed = follow(&state, cx);
-        let tab = DiffTab {
-            root,
-            name: name.to_string(),
-            old_name,
-            source,
-            state,
-            old: Arc::default(),
-            new: Arc::default(),
-            map: MapView::default(),
-            changes: Vec::new(),
-            current: 0,
-            inline: false,
-            whole: false,
-            nothing: None,
-            is_huge: false,
-            is_cut: false,
-            known: Known::default(),
-            compared: None,
-            running: None,
-            again: false,
-            _changed: changed,
-        };
+        let tab = DiffTab::new(root, name.to_string(), old_name, source, cx);
         let id = self.add(Content::Diff(Box::new(tab)), preview, window, cx);
         self.read_diff(id, cx);
     }
 
+    /// The comparison of git in a tab.
+    fn diff(&self, id: u64) -> Option<&DiffTab> {
+        self.tab(id).and_then(|tab| tab.diff())
+    }
+
+    fn diff_mut(&mut self, id: u64) -> Option<&mut DiffTab> {
+        self.tab_mut(id).and_then(|tab| tab.diff_mut())
+    }
+
+    /// Show a comparison the way the one before it was shown, and begin at its
+    /// last change when one came from below.
+    pub(super) fn look_like(
+        &mut self,
+        id: u64,
+        shape: Option<Shape>,
+        at_the_end: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(diff) = self.diff_mut(id) else {
+            return;
+        };
+        diff.at_the_end = at_the_end && diff.changes.is_empty();
+        if at_the_end && !diff.changes.is_empty() {
+            diff.current = diff.changes.len() - 1;
+            diff.show_current(cx);
+        } else if !at_the_end && diff.current > 0 {
+            diff.current = 0;
+            diff.show_current(cx);
+        }
+        let Some(shape) = shape else {
+            return;
+        };
+        if diff.inline != shape.inline {
+            self.toggle_inline(id, cx);
+        }
+        if self.diff(id).is_some_and(|diff| diff.whole != shape.whole) {
+            self.toggle_whole(id, cx);
+        }
+    }
+
     /// Read both sides again and show them.
-    fn read_diff(&mut self, id: u64, cx: &mut Context<Self>) {
-        let Some(Content::Diff(diff)) = self.tab_mut(id).map(|tab| &mut tab.content) else {
+    pub(super) fn read_diff(&mut self, id: u64, cx: &mut Context<Self>) {
+        let Some(diff) = self.diff_mut(id) else {
             return;
         };
         if diff.running.is_some() {
@@ -286,9 +459,10 @@ impl Workbench {
         let old_name = diff.old_name.clone().unwrap_or_else(|| name.clone());
         let root = diff.root.clone();
         let path = match &source {
-            Source::Disk { tab } => self
-                .tab(*tab)
-                .and_then(|tab| tab.path())
+            Source::Disk { tab, side } => self
+                .text_at(*tab, *side)
+                .and_then(|text| text.path.as_deref())
+                .or_else(|| self.tab(*tab)?.path())
                 .map(Path::to_path_buf),
             Source::Files { new, .. } => Some(new.clone()),
             _ => Some(super::project::under(&root, &name)),
@@ -296,13 +470,15 @@ impl Workbench {
         let git = self
             .repository_at(&root)
             .map(|repository| repository.git.clone());
-        let always = matches!(source, Source::Disk { .. });
-        let live = self.live_side(path.as_deref(), always, cx);
+        let live = match &source {
+            Source::Disk { tab, side } => self.side_of_tab(*tab, *side, cx),
+            _ => self.live_side(path.as_deref(), cx),
+        };
         let old_typed = match &source {
-            Source::Files { old, .. } => self.live_side(Some(old), false, cx),
+            Source::Files { old, .. } => self.live_side(Some(old), cx),
             _ => Side::Nothing,
         };
-        let types = config::settings(cx).file_types.clone();
+        let ways = Ways::of(config::settings(cx));
         self.show_slow_work(format!("Comparing {}", name_of(Path::new(&name))), &job, cx);
         let reading = cx.background_spawn({
             let job = job.clone();
@@ -318,7 +494,7 @@ impl Workbench {
                 if compared.is_some() && compared == before {
                     return None;
                 }
-                let found = compare(&name, sides, &types, |done, of| {
+                let found = compare(&name, sides, &ways, |done, of| {
                     job.reach(done, of);
                     !job.is_stopped()
                 });
@@ -329,7 +505,7 @@ impl Workbench {
             let found = reading.await;
             let _ = this.update(cx, |this, cx| {
                 this.done_working(&job, cx);
-                let Some(Content::Diff(diff)) = this.tab_mut(id).map(|tab| &mut tab.content) else {
+                let Some(diff) = this.diff_mut(id) else {
                     return;
                 };
                 diff.running = None;
@@ -339,6 +515,7 @@ impl Workbench {
                 }
                 let again = diff.again;
                 cx.notify();
+                this.reach_note(id, cx);
                 if again {
                     this.read_diff(id, cx);
                 }
@@ -348,41 +525,53 @@ impl Workbench {
     }
 
     /// What an open tab would be saved as: what is typed counts, saved or not
-    /// (spec CV15). A saved tab is read from the disk like any file, unless it
-    /// is `always` wanted.
-    pub(super) fn live_side(&self, path: Option<&Path>, always: bool, cx: &App) -> Side {
-        let Some(tab) = self
+    /// (spec CV15). A saved tab is read from the disk like any file.
+    pub(super) fn live_side(&self, path: Option<&Path>, cx: &App) -> Side {
+        let open = self
             .tabs()
-            .find(|tab| tab.path() == path && path.is_some() && (tab.is_dirty() || always))
-        else {
+            .find(|tab| tab.path() == path && path.is_some() && tab.is_dirty());
+        open.map_or(Side::Nothing, |tab| self.side_of_tab(tab.id, 0, cx))
+    }
+
+    /// A text of a tab as it would be saved.
+    fn side_of_tab(&self, id: u64, side: usize, cx: &App) -> Side {
+        if let Some(text) = self.text_at(id, side) {
+            return encoding::encode(&text.text(cx), text.format)
+                .map_or(Side::Nothing, Side::Bytes);
+        }
+        let Some(huge) = self.tab(id).and_then(|tab| tab.huge_tab()) else {
             return Side::Nothing;
         };
-        match &tab.content {
-            Content::Text(text) => {
-                encoding::encode(&text.text(cx), text.format).map_or(Side::Nothing, Side::Bytes)
-            }
-            Content::Huge(huge) => {
-                let document = &huge.editor.read(cx).document;
-                let original = Arc::as_ptr(document.text().original());
-                let name = format!("{id} {original:p} {}", document.version(), id = tab.id);
-                Side::Parts(name, document.text().clone())
-            }
-            _ => Side::Nothing,
-        }
+        let document = &huge.editor.read(cx).document;
+        let original = Arc::as_ptr(document.text().original());
+        let name = format!("{id} {original:p} {}", document.version());
+        Side::Parts(name, document.text().clone())
     }
 
     /// Diffs of the working tree follow every edit and every command of git.
     pub(super) fn refresh_diffs(&mut self, _: &mut Window, cx: &mut Context<Self>) {
         let live: Vec<u64> = self
             .tabs()
-            .filter(|tab| match &tab.content {
-                Content::Diff(diff) => !matches!(diff.source, Source::Commits { .. }),
-                _ => false,
+            .filter(|tab| {
+                tab.diff()
+                    .is_some_and(|diff| !matches!(diff.source, Source::Commits { .. }))
             })
             .map(|tab| tab.id)
             .collect();
         for id in live {
             self.read_diff(id, cx);
+        }
+    }
+
+    /// Something else is left out from now on: compare everything again.
+    pub(super) fn overlook_again(&mut self, cx: &mut Context<Self>) {
+        let ids: Vec<u64> = self.tabs().map(|tab| tab.id).collect();
+        for id in ids {
+            match self.tab(id).map(|tab| &tab.content) {
+                Some(Content::Diff(_) | Content::Between(_)) => self.read_diff(id, cx),
+                Some(Content::Versions(_)) => self.compare_version(id, cx),
+                _ => {}
+            }
         }
     }
 
@@ -403,17 +592,8 @@ impl Workbench {
             return;
         }
         match self.active_tab_mut().map(|tab| &mut tab.content) {
-            Some(Content::Diff(diff)) => {
-                let count = diff.changes.len();
-                if count == 0 {
-                    return;
-                }
-                let step = if forward { 1 } else { count - 1 };
-                diff.current = (diff.current + step) % count;
-                let change = diff.changes[diff.current].clone();
-                let position = position_of(&diff.name, &change);
-                diff.state
-                    .update(cx, |state, cx| state.scroll_to_line(position, cx));
+            Some(Content::Diff(_) | Content::Between(_)) => {
+                self.turn_in_diff(forward, window, cx);
             }
             Some(Content::Merge(_)) => self.turn_conflict(forward, window, cx),
             Some(Content::Text(text)) => {
@@ -445,9 +625,38 @@ impl Workbench {
         cx.notify();
     }
 
+    /// To the next change of a comparison, and past the last one into the next
+    /// file (spec 8.8).
+    fn turn_in_diff(&mut self, forward: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(id) = self.active_tab().map(|tab| tab.id) else {
+            return;
+        };
+        let Some(diff) = self.diff(id) else {
+            return;
+        };
+        let count = diff.changes.len();
+        // The file one has just come to is still being read.
+        if count == 0 && diff.nothing.is_none() && diff.pictures.is_none() {
+            return;
+        }
+        let is_last = if forward {
+            diff.current + 1 >= count
+        } else {
+            diff.current == 0
+        };
+        if (is_last && self.go_past(forward, window, cx)) || count == 0 {
+            return;
+        }
+        if let Some(diff) = self.diff_mut(id) {
+            let step = if forward { 1 } else { count - 1 };
+            diff.current = (diff.current + step) % count;
+            diff.show_current(cx);
+        }
+    }
+
     /// Choose the change a clicked line belongs to.
     fn choose_change(&mut self, id: u64, side: DiffSide, line: usize, cx: &mut Context<Self>) {
-        let Some(Content::Diff(diff)) = self.tab_mut(id).map(|tab| &mut tab.content) else {
+        let Some(diff) = self.diff_mut(id) else {
             return;
         };
         let line = line.saturating_sub(1);
@@ -483,21 +692,18 @@ impl Workbench {
 
     /// Stage the picked lines, or unstage them in a diff of staged changes.
     fn stage_picked(&mut self, id: u64, cx: &mut Context<Self>) {
-        let Some(Content::Diff(diff)) = self.tab(id).map(|tab| &tab.content) else {
+        let Some(diff) = self.diff(id) else {
             return;
         };
         let name = diff.name.clone();
         let picked = Self::picked(diff, cx);
         let (from, to) = match diff.source {
             Source::Working => {
-                let next = diff::take(&diff.old, &diff.new, &picked);
+                let (old, new) = (&diff.old, &diff.new);
+                let next = diff::take(old, new, &diff.changes, diff::Side::Old, &picked);
                 (diff.old.clone(), next)
             }
-            Source::Staged => {
-                // Backwards: the picked lines go, the rest stays.
-                let next = diff::take(&diff.old, &diff.new, |side, line| !picked(side, line));
-                (diff.new.clone(), next)
-            }
+            Source::Staged => (diff.new.clone(), without(diff, picked)),
             _ => return,
         };
         let is_new = self
@@ -524,14 +730,13 @@ impl Workbench {
 
     /// Put the picked lines back as they are in the index. It is an edit of
     /// the file's tab, so undo brings them back.
-    fn revert_picked(&mut self, id: u64, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(Content::Diff(diff)) = self.tab(id).map(|tab| &tab.content) else {
+    fn revert_picked(&mut self, id: u64, said: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(diff) = self.diff(id) else {
             return;
         };
-        let picked = Self::picked(diff, cx);
-        let text = diff::take(&diff.old, &diff.new, |side, line| !picked(side, line));
+        let text = without(diff, Self::picked(diff, cx));
         let path = super::project::under(&diff.root, &diff.name);
-        self.put_text(&path, text, "Reverted", window, cx);
+        self.put_text(&path, text, said, window, cx);
     }
 
     /// Give a file another text: in its tab, where undo brings the old one back,
@@ -573,23 +778,35 @@ impl Workbench {
                     self.notify(format!("{name} can't hold this text"), None, cx);
                     return;
                 };
-                if let Err(e) = crate::files::disk::write(path, &bytes) {
-                    log::warn!("cannot write {}: {e:?}", logged(path));
-                    self.notify(format!("Couldn't write {}", name_of(path)), None, cx);
-                    return;
-                }
-                if let Some(project) = &mut self.project {
-                    project.discarded.push(vec![(path.to_path_buf(), before)]);
-                }
-                let undo = Some(super::notices::Offered::UndoDiscard);
-                self.notify(format!("{said} the file"), undo, cx);
+                self.put_bytes(path, &bytes, said, cx);
             }
         }
         self.look(cx);
     }
 
+    /// Write a file over, with a way back in the notice.
+    pub(super) fn put_bytes(
+        &mut self,
+        path: &Path,
+        bytes: &[u8],
+        said: &str,
+        cx: &mut Context<Self>,
+    ) {
+        let before = Kept::of(path);
+        if let Err(e) = crate::files::disk::write(path, bytes) {
+            log::warn!("cannot write {}: {e:?}", logged(path));
+            self.notify(format!("Couldn't write {}", name_of(path)), None, cx);
+            return;
+        }
+        let undo = self.project.as_mut().map(|project| {
+            project.discarded.push(vec![(path.to_path_buf(), before)]);
+            super::notices::Offered::UndoDiscard
+        });
+        self.notify(format!("{said} the file"), undo, cx);
+    }
+
     fn open_at_change(&mut self, id: u64, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(Content::Diff(diff)) = self.tab(id).map(|tab| &tab.content) else {
+        let Some(diff) = self.diff(id) else {
             return;
         };
         let line = diff
@@ -606,14 +823,24 @@ impl Workbench {
 
     // Drawing
 
-    pub(super) fn diff_view(&mut self, id: u64, _: &mut Window, cx: &mut Context<Self>) -> Div {
-        let Some(Content::Diff(diff)) = self.tab(id).map(|tab| &tab.content) else {
+    pub(super) fn diff_view(
+        &mut self,
+        id: u64,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let Some(diff) = self.diff(id) else {
             return div();
         };
         let p = palette(cx);
         let view = div().flex_1().min_h_0().flex().flex_col();
         let bar = self.diff_bar(id, diff, cx);
-        if let Some(nothing) = diff.nothing {
+        if let Some(pictures) = diff.pictures.as_ref().filter(|_| diff.shows_pictures()) {
+            let body = self.pictures_view(pictures, &diff.view, diff.inline, window, cx);
+            let focus = diff.state.read(cx).focus_handle(cx);
+            return view.child(bar).child(body.track_focus(&focus));
+        }
+        if let Some(nothing) = diff.nothing.clone() {
             return view.child(bar).child(
                 div()
                     .flex_1()
@@ -626,35 +853,27 @@ impl Workbench {
                     .child(nothing),
             );
         }
-        let chosen = diff.changes.get(diff.current);
-        let decorations = chosen.into_iter().flat_map(|change| {
-            let lines = |side: DiffSide, lines: &Range<usize>, colour: u32| {
-                (!lines.is_empty()).then(|| {
-                    let name = diff.name.clone();
-                    DiffDecoration::new(DiffLineRange::new(name, side, lines.start + 1, lines.end))
-                        .with_background(hsla(colour).opacity(0.12))
-                })
-            };
-            [
-                lines(DiffSide::Original, &change.old, p.remove),
-                lines(DiffSide::Modified, &change.new, p.add),
-            ]
-            .into_iter()
-            .flatten()
-        });
         let weak = cx.weak_entity();
         let texts = Diff::new(&diff.state)
             .header_visible(false)
             .change_indicator(DiffChangeIndicator::None)
             .hunk_separator(DiffHunkSeparator::Simple)
             .soft_wrap(config::settings(cx).word_wrap)
-            .decorations(decorations)
+            .change_background(diff.hidden.is_none())
+            .decorations(tints(
+                &diff.name,
+                &diff.changes,
+                diff.hidden.as_ref(),
+                Some(diff.current),
+                p,
+            ))
             .on_line_click(move |position, _, _, cx| {
                 let (side, line) = (position.side(), position.line());
                 let _ = weak.update(cx, |this, cx| {
                     this.choose_change(id, side, line, cx);
                 });
             });
+        let texts = self.with_notes(id, &diff.state, texts, cx);
         let shape = diff.shape();
         view.child(bar).child(
             div()
@@ -669,14 +888,12 @@ impl Workbench {
     /// how it is shown.
     pub(super) fn mapped(&self, id: u64) -> Option<(String, Entity<DiffState>, MapView, Shape)> {
         match &self.tab(id)?.content {
-            Content::Diff(diff) => Some((
-                diff.name.clone(),
-                diff.state.clone(),
-                diff.map.clone(),
-                diff.shape(),
-            )),
             Content::Versions(versions) => versions.mapped(),
-            _ => None,
+            _ => {
+                let diff = self.diff(id)?;
+                let map = diff.map.clone();
+                Some((diff.name.clone(), diff.state.clone(), map, diff.shape()))
+            }
         }
     }
 
@@ -686,11 +903,29 @@ impl Workbench {
         let selected = diff.state.read(cx).selected_lines().is_some();
         let what = if selected { "lines" } else { "change" };
         let (inline, whole) = (diff.inline, diff.whole);
+        // A comparison of branches names both in the head of its tab.
+        let is_between = matches!(
+            self.tab(id).map(|tab| &tab.content),
+            Some(Content::Between(_))
+        );
+        let said = (!is_between).then(|| diff.said());
+        // The tab with that text may be out of sight.
+        let live = match &diff.source {
+            Source::Working | Source::Branch { .. } => {
+                vec![super::project::under(&diff.root, &diff.name)]
+            }
+            Source::Files { old, new } => vec![old.clone(), new.clone()],
+            _ => Vec::new(),
+        };
+        let is_unsaved = live.iter().any(|path| self.is_unsaved(path));
         let bar = div()
-            .h(u(38.))
+            .min_h(u(38.))
             .px(u(12.))
+            .py(u(5.))
             .flex()
             .flex_none()
+            // Beside another file there is not room for all of it in one row.
+            .flex_wrap()
             .items_center()
             .gap(u(8.))
             .border_b_1()
@@ -698,7 +933,7 @@ impl Workbench {
             .child(
                 div()
                     .flex_1()
-                    .min_w_0()
+                    .min_w(u(140.))
                     .flex()
                     .gap(u(8.))
                     .child(
@@ -708,17 +943,86 @@ impl Workbench {
                             .font_weight(FontWeight::MEDIUM)
                             .child(diff.name.clone()),
                     )
-                    .child(
+                    .children(said.map(|said| {
                         div()
                             .min_w_0()
                             .truncate()
                             .debug_selector(|| "diff.said".into())
                             .text_color(hsla(p.muted))
-                            .child(diff.said()),
-                    ),
+                            .child(said)
+                    }))
+                    .children(is_unsaved.then(|| unsaved("diff.unsaved", cx))),
             );
-        if count == 0 {
-            return bar;
+        let has_pictures = diff.shows_pictures();
+        let is_whole_text = !diff.is_huge
+            && !diff.is_module
+            && !has_pictures
+            && !matches!(diff.source, Source::Disk { .. });
+        // Of two groups beside each other only the active one is gone through.
+        let is_active = self.active_tab().is_some_and(|tab| tab.id == id);
+        let bar = bar
+            .children(self.lost_notes(id, cx))
+            .children(diff.hidden.as_ref().and_then(|hidden| told(hidden, cx)))
+            .when(is_active, |bar| bar.children(self.review_marks(cx)))
+            .when(has_pictures, |bar| {
+                bar.child(super::picture_tab::zoom_controls(&diff.view, cx))
+            });
+        // The switches go into a second row together when there is no room.
+        let switches = div()
+            .flex()
+            .flex_none()
+            .items_center()
+            .gap(u(8.))
+            .when(is_whole_text, |row| {
+                row.children(overlook_chips("diff", cx))
+            })
+            // An SVG is both: a text that changed, and a picture.
+            .when(diff.pictures.is_some() && diff.has_texts, |row| {
+                row.child(
+                    chip(
+                        "diff.drawn",
+                        "picture",
+                        "What it looks like, before and after",
+                        diff.drawn,
+                        cx,
+                    )
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        if let Some(diff) = this.diff_mut(id) {
+                            diff.drawn = !diff.drawn;
+                            cx.notify();
+                        }
+                    })),
+                )
+            })
+            .when(has_pictures || count > 0, |row| {
+                row.child(
+                    chip(
+                        "diff.inline",
+                        "inline",
+                        "One column instead of two",
+                        inline,
+                        cx,
+                    )
+                    .on_click(cx.listener(move |this, _, _, cx| this.toggle_inline(id, cx))),
+                )
+            })
+            .when(
+                count > 0 && !has_pictures && !diff.is_huge && !diff.is_module,
+                |row| {
+                    row.child(
+                        chip(
+                            "diff.whole",
+                            "whole file",
+                            "Show the unchanged lines too",
+                            whole,
+                            cx,
+                        )
+                        .on_click(cx.listener(move |this, _, _, cx| this.toggle_whole(id, cx))),
+                    )
+                },
+            );
+        if has_pictures || count == 0 {
+            return bar.child(switches);
         }
         let bar = bar
             .child(
@@ -742,51 +1046,47 @@ impl Workbench {
                 icon_button("diff.next", "down", "Next change", cx).on_click(
                     cx.listener(|this, _, window, cx| this.turn_change(true, window, cx)),
                 ),
-            )
-            .child(
-                chip(
-                    "diff.inline",
-                    "inline",
-                    "One column instead of two",
-                    inline,
-                    cx,
-                )
-                .on_click(cx.listener(move |this, _, _, cx| this.toggle_inline(id, cx))),
-            )
-            .children((!diff.is_huge).then(|| {
-                chip(
-                    "diff.whole",
-                    "whole file",
-                    "Show the unchanged lines too",
-                    whole,
-                    cx,
-                )
-                .on_click(cx.listener(move |this, _, _, cx| this.toggle_whole(id, cx)))
-            }));
+            );
         let open = text_button("Open file", cx)
             .on_click(cx.listener(move |this, _, window, cx| this.open_at_change(id, window, cx)));
-        match diff.source {
+        let bar = match diff.source {
             Source::Disk { .. } | Source::Files { .. } => bar,
+            _ if diff.is_module => bar,
             _ if diff.is_huge => bar.child(open),
+            Source::Branch { ref rev } => bar
+                .child(
+                    button(format!("Take {what}"), cx)
+                        .tooltip(hint(format!(
+                            "Put it into the file as {} has it",
+                            short(rev)
+                        )))
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.revert_picked(id, "Changed", window, cx);
+                        })),
+                )
+                .child(open),
             Source::Working => bar
                 .child(
                     button(format!("Stage {what}"), cx)
                         .on_click(cx.listener(move |this, _, _, cx| this.stage_picked(id, cx))),
                 )
-                .child(button(format!("Revert {what}"), cx).on_click(
-                    cx.listener(move |this, _, window, cx| this.revert_picked(id, window, cx)),
-                ))
+                .child(button(format!("Revert {what}"), cx).on_click(cx.listener(
+                    move |this, _, window, cx| {
+                        this.revert_picked(id, "Reverted", window, cx);
+                    },
+                )))
                 .child(open),
             Source::Staged => bar.child(
                 button(format!("Unstage {what}"), cx)
                     .on_click(cx.listener(move |this, _, _, cx| this.stage_picked(id, cx))),
             ),
             Source::Commits { .. } => bar.child(open),
-        }
+        };
+        bar.child(switches)
     }
 
     fn toggle_inline(&mut self, id: u64, cx: &mut Context<Self>) {
-        if let Some(Content::Diff(diff)) = self.tab_mut(id).map(|tab| &mut tab.content) {
+        if let Some(diff) = self.diff_mut(id) {
             diff.inline = !diff.inline;
             let mode = if diff.inline {
                 DiffMode::Unified
@@ -799,7 +1099,7 @@ impl Workbench {
     }
 
     fn toggle_whole(&mut self, id: u64, cx: &mut Context<Self>) {
-        if let Some(Content::Diff(diff)) = self.tab_mut(id).map(|tab| &mut tab.content) {
+        if let Some(diff) = self.diff_mut(id) {
             diff.whole = !diff.whole;
             let lines = (!diff.whole).then_some(CONTEXT);
             diff.state
@@ -807,6 +1107,118 @@ impl Workbench {
             cx.notify();
         }
     }
+}
+
+/// The newer text with the picked lines put back as they were.
+fn without(diff: &DiffTab, picked: impl Fn(diff::Side, usize) -> bool) -> String {
+    let (old, new) = (&diff.old, &diff.new);
+    diff::take(old, new, &diff.changes, diff::Side::New, |side, line| {
+        !picked(side, line)
+    })
+}
+
+/// Says that a side of a comparison is not on the disk yet.
+pub(super) fn unsaved(selector: &'static str, cx: &App) -> Div {
+    div()
+        .flex_none()
+        .debug_selector(move || selector.into())
+        .text_color(hsla(palette(cx).change))
+        .child("unsaved")
+}
+
+/// The switches for what a comparison of git leaves out. They are one setting
+/// for all of them: the next file is looked at the same way.
+pub(super) fn overlook_chips(prefix: &str, cx: &App) -> Vec<Stateful<Div>> {
+    type Pick = fn(&mut Overlooked) -> &mut bool;
+    let switches: [(&str, &str, &str, Pick); 3] = [
+        (
+            "spaces",
+            "spaces",
+            "How many spaces and tabs is no difference",
+            |overlook| &mut overlook.spaces,
+        ),
+        (
+            "blank",
+            "blank lines",
+            "Blank lines are no difference",
+            |overlook| &mut overlook.blank,
+        ),
+        (
+            "moved",
+            "moved",
+            "Blocks that only moved have a color of their own",
+            |overlook| &mut overlook.moved,
+        ),
+    ];
+    let mut now = config::settings(cx).overlook;
+    switches
+        .into_iter()
+        .map(|(id, label, tip, pick)| {
+            let on = *pick(&mut now);
+            chip(format!("{prefix}.{id}"), label, tip, on, cx).on_click(move |_, _, cx| {
+                config::update(cx, |settings| *pick(&mut settings.overlook) = !on);
+            })
+        })
+        .collect()
+}
+
+/// How many lines differ in what is left out: they are in the file, and would
+/// go into a commit with it.
+pub(super) fn told(hidden: &Hidden, cx: &App) -> Option<Div> {
+    let count = hidden.lines;
+    let lines = if count == 1 {
+        "1 line differs".into()
+    } else {
+        format!("{count} lines differ")
+    };
+    (count > 0).then(|| {
+        div()
+            .flex_none()
+            .debug_selector(|| "diff.hidden".into())
+            .text_color(hsla(palette(cx).change))
+            .child(format!("{lines} only in {}", hidden.said()))
+    })
+}
+
+/// The colors of the changes. The view has its own for an ordinary comparison;
+/// one that leaves something out colors only what counts, and the chosen change
+/// stands out in both.
+pub(super) fn tints(
+    name: &str,
+    changes: &[Change],
+    hidden: Option<&Hidden>,
+    chosen: Option<usize>,
+    p: theme::Palette,
+) -> Vec<DiffDecoration> {
+    let mut tints = Vec::new();
+    for (index, change) in changes.iter().enumerate() {
+        let is_chosen = chosen == Some(index);
+        if hidden.is_none() && !is_chosen {
+            continue;
+        }
+        let moved = hidden.is_some_and(|hidden| hidden.moved.get(index) == Some(&true));
+        let (gone, come) = if moved {
+            (p.accent, p.accent)
+        } else {
+            (p.remove, p.add)
+        };
+        let deep = if hidden.is_some() && is_chosen {
+            0.24
+        } else {
+            0.12
+        };
+        let sides = [
+            (DiffSide::Original, &change.old, gone),
+            (DiffSide::Modified, &change.new, come),
+        ];
+        for (side, lines, colour) in sides {
+            if !lines.is_empty() {
+                let range = DiffLineRange::new(name.to_string(), side, lines.start + 1, lines.end);
+                tints.push(DiffDecoration::new(range).with_background(hsla(colour).opacity(deep)));
+            }
+        }
+    }
+    tints
 }
 
 /// Draw the window again with every step of the view: the map beside it shows

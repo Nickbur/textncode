@@ -5,8 +5,7 @@
 use super::Workbench;
 use super::huge_tab::Place;
 use super::tabs::{Content, content_of};
-use super::text_tab::Trouble;
-use crate::files::disk::Stamp;
+use super::text_tab::{OnDisk, Trouble};
 use crate::files::logged;
 use crate::huge::{self, Opened};
 use crate::settings::TreeOrder;
@@ -221,6 +220,7 @@ impl Workbench {
         }
         if seen.files || outside {
             self.reread_files(cx);
+            self.refresh_note_places(cx);
         }
         self.maybe_fetch(cx);
         if seen != Seen::default() {
@@ -245,38 +245,32 @@ impl Workbench {
         let mut reread = Vec::new();
         let mut changed = false;
         for tab in self.tabs_mut() {
-            let Content::Text(text) = &mut tab.content else {
-                continue;
-            };
-            let (Some(path), Some(stamp)) = (&text.path, text.stamp) else {
-                continue;
-            };
-            match Stamp::of(path) {
-                None => {
-                    changed |= text.trouble != Some(Trouble::Deleted);
-                    text.trouble = Some(Trouble::Deleted);
-                }
-                Some(now) if now == stamp => {
+            let id = tab.id;
+            for (side, text) in tab.texts_mut().iter_mut().enumerate() {
+                match text.look_at_disk() {
+                    Some(OnDisk::Gone) => {
+                        changed |= text.trouble != Some(Trouble::Deleted);
+                        text.trouble = Some(Trouble::Deleted);
+                    }
                     // It was away and is back as it was: a branch was switched
                     // forth and back.
-                    if text.trouble == Some(Trouble::Deleted) {
+                    Some(OnDisk::Same) if text.trouble == Some(Trouble::Deleted) => {
                         text.trouble = None;
                         changed = true;
                     }
-                }
-                Some(now) if text.dirty => {
-                    if text.trouble != Some(Trouble::ChangedOnDisk) {
-                        text.trouble = Some(Trouble::ChangedOnDisk);
-                        changed = true;
+                    Some(OnDisk::Another(now)) if text.dirty => {
+                        changed |= text.trouble != Some(Trouble::ChangedOnDisk);
+                        text.is_overtaken(now);
                     }
-                    text.stamp = Some(now);
+                    Some(OnDisk::Another(_)) => reread.push((id, side)),
+                    Some(OnDisk::Same) | None => {}
                 }
-                Some(_) => reread.push(tab.id),
             }
         }
-        for id in reread {
-            self.reload(id, cx);
+        for (id, side) in reread {
+            self.reload_text(id, side, cx);
         }
+        self.refresh_pictures(cx);
         let huge: Vec<u64> = self
             .tabs()
             .filter(|tab| tab.huge_tab().is_some())
@@ -295,7 +289,16 @@ impl Workbench {
         if self.huge_tab(id).is_some() {
             return self.read_again(id, None, cx);
         }
-        let Some(text) = self.tab_mut(id).and_then(|tab| tab.text_tab_mut()) else {
+        if let Some(side) = self.tab(id).map(super::tabs::Tab::side) {
+            self.reload_text(id, side, cx);
+        }
+    }
+
+    /// The same for one text of a tab, which can be a side of a comparison.
+    pub(super) fn reload_text(&mut self, id: u64, side: usize, cx: &mut Context<Self>) {
+        let is_alone = matches!(self.tab(id).map(|tab| &tab.content), Some(Content::Text(_)));
+        let window = self.window;
+        let Some(text) = self.text_at_mut(id, side) else {
             return;
         };
         let Some(path) = text.path.clone() else {
@@ -304,13 +307,21 @@ impl Workbench {
         let charset = text.format.charset;
         let loaded = match huge::open(&path, Some(charset), charset, true) {
             Ok(Opened::Whole(loaded)) => loaded,
-            Ok(parts) => return self.grow_huge(id, path, parts, cx),
+            Ok(parts) if is_alone => return self.grow_huge(id, path, parts, cx),
+            // Beside another text only whole ones are edited.
+            Ok(parts) => {
+                text.stamp = Some(parts.stamp());
+                text.trouble = Some(Trouble::TooLarge);
+                cx.notify();
+                return;
+            }
             Err(e) => {
                 log::warn!("cannot read {} again: {e:?}", logged(&path));
                 return;
             }
         };
         let editor = text.editor.clone();
+        let before = (text.saved.to_string(), text.saved_format);
         text.saved = Rope::from(loaded.decoded.text.as_str());
         text.format.ending = loaded.decoded.format.ending;
         text.format.mixed = loaded.decoded.format.mixed;
@@ -320,7 +331,8 @@ impl Workbench {
         text.read_only = loaded.read_only;
         text.trouble = None;
         text.stale = true;
-        super::editing::replace_text(&editor, &loaded.decoded.text, self.window, cx);
+        super::editing::replace_text(&editor, &loaded.decoded.text, window, cx);
+        self.keep_outside(&path, &before.0, before.1, cx);
         self.count_marks(cx);
         cx.notify();
     }

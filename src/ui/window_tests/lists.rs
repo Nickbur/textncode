@@ -292,3 +292,29 @@ fn a_list_of_one_kind_has_no_tabs() {
     window.run(Cmd::SwitchBranch);
     assert_eq!((window.kind(), window.rows()), (Kind::Local, 3));
 }
+
+#[test]
+fn a_commit_of_another_branch_is_picked_from_a_list() {
+    let mut window = Window::plain("lists-pick", &[("a.txt", "a\n")]);
+    make_repository(&window.folder);
+    window.git(&["add", "."]);
+    window.git(&["commit", "--quiet", "--message", "First"]);
+    window.git(&["switch", "--quiet", "--create", "side"]);
+    for name in ["Tide", "Berth"] {
+        std::fs::write(window.path(&format!("{name}.txt")), name).unwrap();
+        window.git(&["add", "."]);
+        window.git(&["commit", "--quiet", "--message", name]);
+    }
+    window.git(&["switch", "--quiet", "-"]);
+    window.update(|this, _, cx| this.find_repositories(cx));
+    window.wait(500);
+    window.run(Cmd::CherryPick);
+    window.wait(500);
+    assert_eq!(window.rows(), 2, "what this branch doesn't have");
+    window.type_in("tide");
+    window.keys("enter");
+    window.wait(800);
+    assert_eq!(window.failure(), None);
+    assert_eq!(window.git(&["log", "-1", "--format=%s"]), "Tide");
+    assert!(window.path("Tide.txt").exists() && !window.path("Berth.txt").exists());
+}

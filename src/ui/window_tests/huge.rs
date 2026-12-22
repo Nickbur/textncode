@@ -288,6 +288,35 @@ fn a_file_that_was_written_over_gives_back_what_was_typed() {
 }
 
 #[test]
+fn a_large_file_that_another_one_took_the_place_of_is_not_written_over() {
+    let mut window = Window::plain("huge-place", &[("big.log", &lines(3000))]);
+    window.open("big.log");
+    window.type_in("mine ");
+    let path = window.path("big.log");
+    let put = |text: &str| {
+        // Another file gets the name, as programs save; the old one is still
+        // there for the text that was read from it.
+        let beside = path.with_extension("new");
+        std::fs::write(&beside, text).unwrap();
+        std::fs::rename(&beside, &path).unwrap();
+    };
+    put("a new log\n");
+    window.run(Cmd::Save);
+    window.wait(300);
+    assert_eq!(window.file("big.log"), "a new log\n");
+    let trouble = |window: &mut Window| window.huge(|huge, _| huge.trouble.clone());
+    assert_eq!(trouble(&mut window), Some(Trouble::ChangedOnDisk));
+    window.run(Cmd::Save);
+    window.wait(300);
+    assert_eq!(window.file("big.log"), "a new log\n");
+    window.click("Keep mine");
+    window.run(Cmd::Save);
+    window.wait(300);
+    assert!(window.file("big.log").starts_with("mine line 1 of"));
+    assert_eq!(trouble(&mut window), None);
+}
+
+#[test]
 fn the_search_counts_and_goes_from_match_to_match() {
     let mut window = Window::plain("huge-find", &[("big.log", &lines(3000))]);
     window.open("big.log");

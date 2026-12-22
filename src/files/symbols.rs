@@ -152,6 +152,17 @@ impl Index {
             .collect()
     }
 
+    /// Every place where a name is defined.
+    pub fn named(&self, name: &str) -> Vec<(&str, &Symbol)> {
+        self.all()
+            .into_iter()
+            .filter(|(_, symbol)| {
+                // A private field is used with its sign and without.
+                symbol.name.trim_start_matches('#') == name
+            })
+            .collect()
+    }
+
     /// The one at a place of `all`.
     pub fn at(&self, place: usize) -> Option<(&str, &Symbol)> {
         let after = self.order.partition_point(|(_, start)| *start <= place);

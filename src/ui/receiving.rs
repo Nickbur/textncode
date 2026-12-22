@@ -4,15 +4,58 @@
 
 use super::dialogs::{Dialog, Leave};
 use super::{Workbench, config, open_window, settings_window, workbenches};
-use crate::instance::Wish;
+use crate::instance::{Waiter, Wish};
 use gpui_kit::*;
-use std::path::PathBuf;
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::rc::Rc;
+use std::time::Duration;
 
 /// The window that was used last. While another program is in front, none of
 /// ours is active.
 struct Front(WeakEntity<Workbench>);
 
 impl Global for Front {}
+
+/// A file that has no tab by then gets none.
+const TO_OPEN: Duration = Duration::from_secs(60);
+
+/// Files another launch waits for, until their tabs are there. Which window
+/// takes a file is decided later, and reading it takes a moment.
+#[derive(Default)]
+struct Awaited(HashMap<PathBuf, Vec<Rc<Waiter>>>);
+
+impl Global for Awaited {}
+
+/// The launch behind `token` goes on when the tabs of these files are closed.
+pub fn expect(paths: &[PathBuf], token: Option<PathBuf>, cx: &mut App) {
+    let Some(waiter) = token.map(Waiter::new) else {
+        return;
+    };
+    for path in paths.iter().filter(|path| !path.is_dir()) {
+        await_file(path, vec![waiter.clone()], cx);
+    }
+    // The window may be closed before the file has its tab.
+    let waiter = Rc::downgrade(&waiter);
+    cx.spawn(async move |cx| {
+        cx.background_executor().timer(TO_OPEN).await;
+        cx.update(|cx| {
+            for waiters in cx.default_global::<Awaited>().0.values_mut() {
+                waiters.retain(|known| !std::ptr::eq(Rc::as_ptr(known), waiter.as_ptr()));
+            }
+        });
+    })
+    .detach();
+}
+
+pub(super) fn await_file(path: &Path, waiters: Vec<Rc<Waiter>>, cx: &mut App) {
+    let awaited = cx.default_global::<Awaited>();
+    awaited
+        .0
+        .entry(path.to_path_buf())
+        .or_default()
+        .extend(waiters);
+}
 
 /// What became of the wish to quit.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -108,7 +151,8 @@ pub fn receive(wish: Wish, cx: &mut App) -> Option<Quitting> {
             open_window(Vec::new(), cx);
             None
         }
-        Wish::Open { paths, apart } => {
+        Wish::Open { paths, apart, wait } => {
+            expect(&paths, wait, cx);
             let windows = workbenches(cx);
             let places = windows.iter().map(|window| window.read(cx).as_place());
             let places = places.collect();
@@ -122,6 +166,7 @@ pub fn receive(wish: Wish, cx: &mut App) -> Option<Quitting> {
             None
         }
         Wish::Compare { paths, how, wait } => {
+            let wait = wait.map(Waiter::new);
             let windows = workbenches(cx);
             let in_front = front(&windows, cx).and_then(|window| windows.get(window).cloned());
             match in_front {
@@ -189,6 +234,7 @@ pub fn quit(cx: &mut App) -> Quitting {
         window.update(cx, |this, cx| {
             this.keep_session_now(cx);
             this.keep_drafts(cx);
+            this.put_down_writing(cx);
         });
     }
     super::frame::write(cx);
@@ -206,6 +252,24 @@ pub(super) fn count(cx: &App) -> usize {
 }
 
 impl Workbench {
+    /// A tab is there for a file: a launch that waits for the file waits for
+    /// the tab from now on.
+    pub(super) fn take_waiters(&mut self, id: u64, cx: &mut Context<Self>) {
+        let Some(path) = self.tab(id).and_then(|tab| tab.path()) else {
+            return;
+        };
+        let Some(waiters) = cx
+            .try_global::<Awaited>()
+            .filter(|awaited| awaited.0.contains_key(path))
+            .map(|_| path.to_path_buf())
+            .and_then(|path| cx.global_mut::<Awaited>().0.remove(&path))
+        else {
+            return;
+        };
+        self.waiters.entry(id).or_default().extend(waiters);
+        self.notify("Another program waits until this tab is closed", None, cx);
+    }
+
     /// Remember that this window was used last.
     pub(super) fn came_to_front(&self, window: &Window, cx: &mut Context<Self>) {
         if window.is_window_active() {

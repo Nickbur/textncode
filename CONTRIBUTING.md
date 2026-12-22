@@ -12,8 +12,8 @@ Bug reports, ideas and pull requests are welcome. Write in English, so that ever
   steps. A bug I can repeat is half fixed.
 - Before a pull request that is larger than a fix, open an issue. Then you know that the change fits before you write
   it.
-- Left out on purpose: plugins, completion, a debugger, a terminal of its own and Linux. A pull request that adds one of
-  them won't be merged.
+- Left out on purpose: plugins, language servers, a debugger, a terminal of its own and Linux. A pull request that adds one
+  of them won't be merged.
 
 ## Setting up
 
@@ -29,7 +29,8 @@ the Git hooks.
 - One focused change, with the reason in the description.
 - A change of the window comes with a screenshot in both themes.
 - Tests travel with the code: new behavior comes with tests, changed behavior updates them. The gate is 80% of the lines
-  and regions of all the code and 90% for text, files, git and large files. The window tests need git.
+  and regions of all the code and 90% for text, files, git, large files and notes. The window tests need
+  git.
 - `npm run build` passes: the formatting, the wording, Clippy with warnings as errors, the licenses, the tests and a
   release build. `npm run fix` applies what can be fixed by itself. GitHub runs the same on Windows and macOS for every
   pull request.

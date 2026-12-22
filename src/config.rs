@@ -48,9 +48,17 @@ pub fn settings_path(data_dir: &Path) -> PathBuf {
     data_dir.join("settings.json")
 }
 
+/// The page of the guide on how git signs in to a server.
+pub const SIGN_IN_GUIDE: &str = "https://docs.burakov.net/textncode/git-branches#signing-in";
+
 /// The searches and the drafts of every folder.
 pub fn folders_path(data_dir: &Path) -> PathBuf {
     data_dir.join("folders.json")
+}
+
+/// The notes on lines (spec 8.11).
+pub fn notes_path(data_dir: &Path) -> PathBuf {
+    data_dir.join("notes.json")
 }
 
 /// Where the window used last was.
@@ -61,6 +69,11 @@ pub fn window_path(data_dir: &Path) -> PathBuf {
 /// Open tabs and unsaved text (spec 3.6), one folder for each window.
 pub fn sessions_dir(data_dir: &Path) -> PathBuf {
     data_dir.join("sessions")
+}
+
+/// Copies of files that are not committed yet (spec 8.10).
+pub fn versions_dir(data_dir: &Path) -> PathBuf {
+    data_dir.join("versions")
 }
 
 #[cfg(test)]
@@ -75,6 +88,7 @@ mod tests {
         assert_eq!(settings_path(data).parent(), Some(data));
         assert_eq!(sessions_dir(data).parent(), Some(data));
         assert_eq!(folders_path(data).parent(), Some(data));
+        assert_eq!(versions_dir(data).parent(), Some(data));
         assert_eq!(window_path(data).parent(), Some(data));
         assert_eq!(log_path(data).parent(), Some(data));
     }

@@ -28,17 +28,25 @@ use std::time::Duration;
 mod caret;
 mod choosing;
 mod comparing;
+mod copies;
 mod git_work;
 mod graph;
 mod huge;
 mod keeping;
 mod lists;
 mod moving;
+mod navigating;
 mod nesting;
+mod noting;
+mod outskirts;
 mod pages;
 mod pasting;
+mod picturing;
 mod rebasing;
 mod receiving;
+mod refusing;
+mod reviewing;
+mod searching;
 mod several;
 mod tree_keys;
 mod updates;
@@ -383,6 +391,9 @@ impl Window {
 
 // Every state
 
+/// The scenarios take longest of all tests, so they run side by side.
+const PARTS: usize = 8;
+
 /// Draw a share of the scenarios in both themes and at another scale.
 fn draw_scenarios(part: usize, of: usize) {
     for (index, name) in scenario::names().enumerate() {
@@ -398,29 +409,49 @@ fn draw_scenarios(part: usize, of: usize) {
         if name == "git-error" {
             assert!(window.failure().unwrap().contains("overwritten"));
         } else {
-            assert_eq!(window.failure(), None, "{name}");
+            assert_eq!(window.failure().is_some(), name == "sign-in", "{name}");
         }
     }
 }
 
 #[test]
 fn scenarios_are_drawn_1() {
-    draw_scenarios(0, 4);
+    draw_scenarios(0, PARTS);
 }
 
 #[test]
 fn scenarios_are_drawn_2() {
-    draw_scenarios(1, 4);
+    draw_scenarios(1, PARTS);
 }
 
 #[test]
 fn scenarios_are_drawn_3() {
-    draw_scenarios(2, 4);
+    draw_scenarios(2, PARTS);
 }
 
 #[test]
 fn scenarios_are_drawn_4() {
-    draw_scenarios(3, 4);
+    draw_scenarios(3, PARTS);
+}
+
+#[test]
+fn scenarios_are_drawn_5() {
+    draw_scenarios(4, PARTS);
+}
+
+#[test]
+fn scenarios_are_drawn_6() {
+    draw_scenarios(5, PARTS);
+}
+
+#[test]
+fn scenarios_are_drawn_7() {
+    draw_scenarios(6, PARTS);
+}
+
+#[test]
+fn scenarios_are_drawn_8() {
+    draw_scenarios(7, PARTS);
 }
 
 // Tabs and files
@@ -1255,8 +1286,8 @@ fn one_change_is_staged_unstaged_and_reverted() {
     window.click("Unstage change");
     assert_eq!(window.git(&["diff", "--cached", "--", STORE]), "");
     assert_eq!(
-        diff(&mut window, |diff| diff.nothing),
-        Some("No differences")
+        diff(&mut window, |diff| diff.nothing.clone()).unwrap(),
+        "No differences"
     );
     window.keys("ctrl-w");
     window.act(Act::ShowChange(STORE.into()));
@@ -1377,8 +1408,8 @@ fn a_diff_follows_the_typing() {
     let mut window = Window::project("src/berth.rs");
     window.run(Cmd::DiffFile);
     assert_eq!(
-        diff(&mut window, |diff| diff.nothing),
-        Some("No differences")
+        diff(&mut window, |diff| diff.nothing.clone()).unwrap(),
+        "No differences"
     );
     window.keys("ctrl-tab");
     window.type_in("// a");
@@ -1711,6 +1742,32 @@ fn a_side_is_taken_whole_or_the_merge_is_called_off() {
 }
 
 #[test]
+fn the_result_of_a_merge_asks_before_it_goes_over_a_changed_file() {
+    let mut window = Window::scenario("conflict");
+    let path = window.read(|this| match &this.active_tab().unwrap().content {
+        Content::Merge(merge) => super::project::under(&merge.root, &merge.name),
+        _ => panic!("the merge editor"),
+    });
+    std::fs::write(&path, "the agent solved it\n").unwrap();
+    window.keys("ctrl-s");
+    assert!(window.is_drawn("dialog"));
+    window.keys("escape");
+    assert_eq!(
+        std::fs::read_to_string(&path).unwrap(),
+        "the agent solved it\n"
+    );
+    window.keys("ctrl-s enter");
+    let written = std::fs::read_to_string(&path).unwrap();
+    assert!(
+        written.contains("<<<<<<<"),
+        "the result as it is: {written}"
+    );
+    window.type_in("x");
+    window.keys("ctrl-s");
+    assert!(!window.is_drawn("dialog"), "its own file is no surprise");
+}
+
+#[test]
 fn a_rebase_goes_on_after_its_conflict() {
     let mut window = Window::scenario("conflict");
     window.run(Cmd::AbortOperation);
@@ -1782,6 +1839,134 @@ fn a_clean_file_is_read_again_and_a_changed_one_asks() {
     files::answer(window.path("b.txt"));
     window.click("Save as...");
     assert_eq!(window.file("b.txt"), "one\ntwo\nthree\nfour\n");
+}
+
+#[test]
+fn saving_never_loses_what_another_program_wrote() {
+    let files = [("a.txt", "one\n"), ("b.txt", "one\n"), ("c.txt", "one\n")];
+    let mut window = Window::plain("overtaken", &files);
+    window.open("a.txt");
+    window.type_in("mine ");
+    // Written a moment before the key: nobody has looked at the disk since.
+    std::fs::write(window.path("a.txt"), "the agent was here\n").unwrap();
+    window.keys("ctrl-s");
+    assert_eq!(window.file("a.txt"), "the agent was here\n");
+    assert!(window.is_drawn("trouble"));
+    assert!(window.notice().contains("a.txt was not saved"));
+    // It stays so until something is chosen.
+    window.keys("ctrl-s");
+    assert_eq!(window.file("a.txt"), "the agent was here\n");
+    window.open("b.txt");
+    window.type_in("b ");
+    window.keys("ctrl-alt-s");
+    assert_eq!(
+        window.read(|this| this.active_tab().unwrap().title()),
+        "a.txt"
+    );
+    assert_eq!(window.file("b.txt"), "one\n");
+    window.click("Keep mine");
+    window.keys("ctrl-alt-s");
+    assert_eq!(window.file("a.txt"), "mine one\n");
+    assert_eq!(window.file("b.txt"), "b one\n");
+    // A file nobody typed into takes the news instead of writing over them.
+    window.open("c.txt");
+    std::fs::write(window.path("c.txt"), "news\n").unwrap();
+    window.keys("ctrl-s");
+    assert_eq!(
+        (window.file("c.txt"), window.text()),
+        ("news\n".into(), "news\n".into())
+    );
+    // The same words with another date are no change.
+    window.type_in("c ");
+    std::thread::sleep(Duration::from_millis(20));
+    std::fs::write(window.path("c.txt"), "news\n").unwrap();
+    window.keys("ctrl-s");
+    assert_eq!(window.file("c.txt"), "c news\n");
+}
+
+#[test]
+fn a_file_that_came_back_is_not_written_over() {
+    let mut window = Window::plain("came-back", &[("a.txt", "one\n")]);
+    window.open("a.txt");
+    window.type_in("mine ");
+    window.update(|this, _, cx| this.lose_outside(cx));
+    window.keys("ctrl-s");
+    assert_eq!(window.file("a.txt"), "mine one\n", "nothing was there");
+    window.type_in("more ");
+    window.update(|this, _, cx| this.lose_outside(cx));
+    window.wait(800);
+    let (data, folder) = (window.data.clone(), window.folder.clone());
+    let place = std::mem::take(&mut window.place);
+    drop(window);
+    let mut window = Window::open_on(data, place, Some(folder), true);
+    assert_eq!(
+        window.tab(|tab, _| tab.trouble.clone()),
+        Some(Trouble::Deleted)
+    );
+    std::fs::write(window.path("a.txt"), "another one\n").unwrap();
+    window.keys("ctrl-s");
+    assert_eq!(window.file("a.txt"), "another one\n");
+    window.click("Take the file");
+    assert_eq!(window.text(), "another one\n");
+}
+
+#[test]
+fn a_question_about_closing_shows_the_file_that_stays() {
+    let files = [("a.txt", "one\n"), ("b.txt", "one\n")];
+    let mut window = Window::plain("stays", &files);
+    window.open("a.txt");
+    window.type_in("mine ");
+    window.open("b.txt");
+    std::fs::write(window.path("a.txt"), "another\n").unwrap();
+    window.update(|this, window, cx| {
+        let ids = this.tabs().map(|tab| tab.id).collect();
+        this.close_tabs(ids, window, cx);
+    });
+    window.keys("enter");
+    assert_eq!(window.titles(), ["a.txt", "b.txt"]);
+    assert_eq!(
+        window.read(|this| this.active_tab().unwrap().title()),
+        "a.txt"
+    );
+    assert_eq!(window.file("a.txt"), "another\n");
+}
+
+#[test]
+fn saving_tidies_only_the_lines_that_were_changed() {
+    let text = "fn a() {}  \n    let b;\t\n\tlet c;\n    let d;\n";
+    let words = "one  \ntwo\nthree \n";
+    let files = [("a.rs", text), ("a.md", words), ("asked/b.rs", text)];
+    let mut window = Window::plain("tidy", &files);
+    let asks = "root=true\n[*]\nindent_style=space\ntrim_trailing_whitespace=true\n";
+    std::fs::write(window.path("asked/.editorconfig"), asks).unwrap();
+    window.open("a.rs");
+    window.caret(4, 10);
+    window.type_in(" // now \t");
+    window.keys("ctrl-s");
+    let tidy = "fn a() {}  \n    let b;\t\n\tlet c;\n    let d; // now\n";
+    assert_eq!(window.file("a.rs"), tidy);
+    window.caret(3, 0);
+    window.type_in(" ");
+    window.keys("ctrl-s");
+    assert!(
+        window.file("a.rs").contains("\n    let c;\n"),
+        "{}",
+        window.file("a.rs")
+    );
+    // Two spaces break a line there.
+    window.open("a.md");
+    window.caret(1, 0);
+    window.type_in("x");
+    window.caret(2, 3);
+    window.type_in(" ");
+    window.keys("ctrl-s");
+    assert_eq!(window.file("a.md"), "xone  \ntwo\nthree \n");
+    // The project asks for all of the file.
+    window.open("asked/b.rs");
+    window.type_in(" ");
+    window.keys("backspace ctrl-s");
+    let whole = "fn a() {}\n    let b;\n    let c;\n    let d;\n";
+    assert_eq!(window.file("asked/b.rs"), whole);
 }
 
 #[test]
@@ -1954,15 +2139,23 @@ fn settings_work_at_once_and_are_written_down() {
 fn git_is_told_to_compare_and_merge_here_after_a_second_press() {
     let mut settings = SettingsOf::new("settings-git-tool");
     let file = settings._folder.0.join("gitconfig");
-    settings.click("Use text\\ncode");
+    settings.click("git.Tool");
     assert!(settings.cx.debug_bounds("git-tool.lines").is_some());
     assert!(!file.exists(), "the first press only shows the lines");
-    settings.click("Press again to write");
+    settings.click("git.Tool");
     let written = std::fs::read_to_string(&file).unwrap();
     assert!(written.contains("[difftool \"textncode\"]"), "{written}");
     assert!(written.contains("--merge --wait"));
     assert!(settings.cx.debug_bounds("git-tool.lines").is_none());
     assert!(settings.cx.debug_bounds("settings.said").is_some());
+    // The same for the editor of messages. A press on the other one only shows
+    // its lines.
+    settings.click("git.Tool");
+    settings.click("git.Editor");
+    settings.click("git.Editor");
+    let written = std::fs::read_to_string(&file).unwrap();
+    assert!(written.contains("editor = "), "{written}");
+    assert!(written.contains("--wait"));
 }
 
 #[test]

@@ -12,7 +12,7 @@ pub mod source;
 pub mod steps;
 pub mod typing;
 
-use crate::files::disk::{self, Loaded, ReadError};
+use crate::files::disk::{self, Loaded, ReadError, Stamp};
 use crate::text::encoding::{self, Charset};
 use source::Original;
 use std::io::Read as _;
@@ -30,6 +30,15 @@ pub enum Opened {
         original: Arc<Original>,
         read_only: bool,
     },
+}
+
+impl Opened {
+    pub fn stamp(&self) -> Stamp {
+        match self {
+            Opened::Whole(loaded) => loaded.stamp,
+            Opened::Parts { original, .. } => original.stamp,
+        }
+    }
 }
 
 /// Open a file the way its size asks for. `charset` is the encoding picked by
@@ -108,5 +117,62 @@ mod tests {
         assert!(original.share() < 0.1, "only its beginning was read");
         let gone = opened(&folder, "gone.log", false);
         assert!(matches!(gone, Err(ReadError::Failed(_))));
+    }
+
+    /// The targets of spec 12:
+    /// `cargo test one_gigabyte -- --ignored --nocapture`.
+    #[test]
+    #[ignore = "it writes 1 GB to the disk and measures times; run by hand (BUILD.md)"]
+    fn one_gigabyte_is_there_at_once_and_typed_into() {
+        use document::{Document, Edit};
+        use std::io::Write as _;
+        use std::time::{Duration, Instant};
+
+        const LINE: u64 = 64;
+        const LINES: u64 = 1024 * 1024 * 1024 / LINE;
+        let row = |number: u64| format!("{number:010} {:52}", "the gauge of berth 4 was read");
+        assert_eq!(row(0).len() as u64 + 1, LINE);
+        let folder = Folder::new("huge-gigabyte");
+        let path = folder.0.join("gauges.log");
+        let mut file = std::io::BufWriter::new(std::fs::File::create(&path).unwrap());
+        for number in 0..LINES {
+            writeln!(file, "{}", row(number)).unwrap();
+        }
+        drop(file);
+
+        let start = Instant::now();
+        let Ok(Opened::Parts { original, .. }) = opened(&folder, "gauges.log", false) else {
+            panic!("it is read in parts");
+        };
+        let mut document = Document::new(original.clone());
+        let screen = document.text().read(0..LINE * 60);
+        let first = start.elapsed();
+        assert!(screen.starts_with(&row(0)) && screen.contains(&row(59)));
+
+        let start = Instant::now();
+        while !original.look_on(64 * 1024 * 1024).unwrap() {}
+        document.grow();
+        let index = start.elapsed();
+        assert_eq!(document.text().lines(), LINES + 1);
+        let far = document.text().line(12_345_678);
+        assert_eq!(document.text().read(far.clone()), row(12_345_678));
+
+        let mut slowest = Duration::ZERO;
+        for letter in 0..200 {
+            let start = Instant::now();
+            document.edit(
+                &[Edit::new(far.start + letter..far.start + letter, "x")],
+                &[],
+                &[],
+            );
+            let shown = document.text().line(12_345_678 + 40);
+            assert_eq!(document.text().read(shown), row(12_345_678 + 40));
+            slowest = slowest.max(start.elapsed());
+        }
+        assert_eq!(document.text().len(), LINES * LINE + 200);
+        println!("first screen {first:?}, every line known {index:?}, slowest letter {slowest:?}");
+        assert!(first < Duration::from_millis(300), "{first:?}");
+        assert!(index < Duration::from_secs(8), "{index:?}");
+        assert!(slowest < Duration::from_millis(16), "{slowest:?}");
     }
 }

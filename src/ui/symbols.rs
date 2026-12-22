@@ -20,6 +20,17 @@ pub(crate) struct Known {
     reading: bool,
 }
 
+impl Known {
+    /// Whether the files were read, now or a moment ago.
+    pub fn is_read(&self) -> bool {
+        !self.reading && self.read.is_some()
+    }
+
+    pub fn index(&self) -> &Index {
+        &self.index
+    }
+}
+
 impl Workbench {
     /// Look for files that changed since the last time. The old names stay in
     /// the list meanwhile.

@@ -5,6 +5,7 @@ use super::command::Cmd;
 use super::dialogs::{Dialog, Leave};
 use super::palette::Offer;
 use super::settings_window::{self, Page};
+use super::tabs::Content;
 use super::{Section, Workbench, config};
 use crate::git::Operation;
 use crate::update::Feed;
@@ -68,7 +69,20 @@ impl Workbench {
                 self.active_folders().is_some() || self.active_pair().is_some()
             }
             Cmd::Blame | Cmd::LineHistory => text && repository,
-            Cmd::DiffFile | Cmd::FileHistory => repository && self.active_tab().is_some(),
+            Cmd::CompareClipboard => self.text().is_some(),
+            Cmd::HandOverNotes => self.notes.agent_waits,
+            Cmd::AddNote => {
+                let tab = self.active_tab();
+                tab.is_some_and(|tab| {
+                    let is_history = matches!(tab.content, Content::Versions(_));
+                    is_history || tab.diff().is_some() || !tab.texts().is_empty()
+                })
+            }
+            Cmd::DiffFile => repository && self.active_tab().is_some(),
+            Cmd::FileHistory => {
+                let tab = self.active_tab();
+                tab.is_some_and(|tab| repository || tab.path().is_some())
+            }
             // Comparisons of files and folders have changes without git.
             Cmd::NextChange | Cmd::PreviousChange => self.active_tab().is_some(),
             Cmd::History
@@ -85,6 +99,7 @@ impl Workbench {
             | Cmd::MergeCommit
             | Cmd::RebaseBranch
             | Cmd::RebaseList
+            | Cmd::CherryPick
             | Cmd::NewBranchFrom
             | Cmd::DeleteBranch
             | Cmd::Sync
@@ -93,7 +108,7 @@ impl Workbench {
             Cmd::Repositories => self.repositories().len() > 1,
             Cmd::Preview | Cmd::PreviewAside => self.has_preview(),
             Cmd::RunScript => !self.packages().is_empty(),
-            Cmd::Clone | Cmd::GitOutput => !self.git_missing,
+            Cmd::Clone | Cmd::GitOutput => self.git_unfit.is_none(),
             Cmd::StashPop => self.refs().is_some_and(|refs| !refs.stash.is_empty()),
             Cmd::ContinueOperation => waits.is_some_and(|waits| waits != Operation::Merge),
             Cmd::AbortOperation => waits.is_some(),
@@ -222,6 +237,17 @@ impl Workbench {
 
     fn run_on_view(&mut self, cmd: Cmd, window: &mut Window, cx: &mut Context<Self>) {
         match cmd {
+            Cmd::GoToDefinition => self.go_to_definition(window, cx),
+            Cmd::FindUses => self.find_uses(window, cx),
+            Cmd::Back => self.walk(false, window, cx),
+            Cmd::Forward => self.walk(true, window, cx),
+            Cmd::OfferWords => {
+                if let Some(editor) = self.text().map(|text| text.editor.clone()) {
+                    self.offer_words(&editor, true, cx);
+                }
+            }
+            Cmd::Word(step) => self.step_in_words(step, window, cx),
+            Cmd::ToggleStatusBar => self.toggle_status_bar(cx),
             Cmd::ToggleSidebar => {
                 self.sidebar = !self.sidebar;
                 if !self.sidebar {
@@ -235,6 +261,9 @@ impl Workbench {
             Cmd::ShowChanges => self.show_section(Section::Changes, window, cx),
             Cmd::ShowScripts => self.show_section(Section::Scripts, window, cx),
             Cmd::ShowCompare => self.show_section(Section::Compare, window, cx),
+            Cmd::ShowNotes => self.show_section(Section::Notes, window, cx),
+            Cmd::AddNote => self.add_note(window, cx),
+            Cmd::HandOverNotes => self.hand_over_notes(cx),
             Cmd::CopyRight | Cmd::CopyLeft if self.active_pair().is_some() => {
                 self.carry_at_caret(cmd == Cmd::CopyRight, window, cx);
             }
@@ -272,6 +301,10 @@ impl Workbench {
                     });
                 }
             }
+            // The size of the text is nothing to a picture in front.
+            Cmd::ZoomIn if self.zoom_pictures(|view| view.step(true), cx) => {}
+            Cmd::ZoomOut if self.zoom_pictures(|view| view.step(false), cx) => {}
+            Cmd::ZoomReset if self.zoom_pictures(|view| view.zoom = None, cx) => {}
             Cmd::ZoomIn => config::update(cx, |settings| settings.zoom(1)),
             Cmd::ZoomOut => config::update(cx, |settings| settings.zoom(-1)),
             Cmd::ZoomReset => config::update(cx, |settings| {
@@ -308,11 +341,29 @@ impl Workbench {
         match cmd {
             Cmd::History => self.show_history(window, cx),
             Cmd::LineHistory => self.show_line_history(window, cx),
+            Cmd::CompareClipboard => {
+                if let Some(id) = self.active_tab().map(|tab| tab.id) {
+                    self.compare_with_clipboard(id, window, cx);
+                }
+            }
             Cmd::FileHistory => self.show_file_history(window, cx),
             Cmd::Reflog => self.show_reflog(window, cx),
             Cmd::DiffFile => self.show_own_change(window, cx),
             Cmd::NextChange => self.turn_change(true, window, cx),
             Cmd::PreviousChange => self.turn_change(false, window, cx),
+            Cmd::ViewedAndOn => self.viewed_and_on(window, cx),
+            Cmd::Viewed => self.turn_viewed(cx),
+            Cmd::CompareBranches => self.offer(Offer::CompareBranches, window, cx),
+            Cmd::CompareFileWithBranch => {
+                let name = self.active_tab().and_then(|tab| {
+                    let diff = tab.diff().map(|diff| diff.name.clone());
+                    diff.or_else(|| self.name_in_repository(tab.path()?))
+                });
+                match name {
+                    Some(name) => self.act(Act::ChooseBranchForFile(name), window, cx),
+                    None => self.notify("This file is in no repository", None, cx),
+                }
+            }
             Cmd::Blame => self.toggle_blame(cx),
             Cmd::StageAll => self.stage_everything(true, cx),
             Cmd::UnstageAll => self.stage_everything(false, cx),
@@ -327,6 +378,7 @@ impl Workbench {
             Cmd::NewBranchFrom => self.offer(Offer::BranchFrom, window, cx),
             Cmd::DeleteBranch => self.offer(Offer::DeleteBranches, window, cx),
             Cmd::RebaseBranch => self.offer(Offer::RebaseBranches, window, cx),
+            Cmd::CherryPick => self.choose_cherry_pick(window, cx),
             Cmd::Clone => self.name_clone(window, cx),
             Cmd::GitOutput => self.show_git_output(window, cx),
             Cmd::SwitchBranch => self.offer(Offer::Branches, window, cx),
@@ -349,6 +401,7 @@ impl Workbench {
             self.close_dialog(window, cx);
         } else if self.palette.is_some() {
             self.close_palette(window, cx);
+        } else if self.close_notes(window, cx) {
         } else if self.find.open {
             self.close_find(window, cx);
         } else if self.shows_choice() {
@@ -387,6 +440,7 @@ impl Workbench {
             return false;
         }
         self.keep_drafts(cx);
+        self.put_down_writing(cx);
         super::frame::write(cx);
         let last = super::receiving::count(cx) <= 1;
         if last && config::settings(cx).restore_unsaved && self.keeper.is_some() {

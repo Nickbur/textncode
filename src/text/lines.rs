@@ -2,6 +2,7 @@
 //! the selection and returns one edit, so it is one step of undo.
 
 use super::language::Language;
+use std::borrow::Cow;
 use std::ops::Range;
 
 /// Replace `range` with `text` and select `selection` in what results.
@@ -351,6 +352,61 @@ fn title_case(text: &str) -> String {
         begins = !c.is_alphanumeric() && c != '\'';
     }
     out
+}
+
+/// Which lines saving may touch.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Reach {
+    Whole,
+    /// Those that differ from the saved text.
+    Changed,
+}
+
+/// What saving does to the spaces of a text (spec 3.4).
+#[derive(Clone, Copy, Debug)]
+pub struct Tidy {
+    /// Take the spaces at the ends of lines away.
+    pub trim: Option<Reach>,
+    /// Put spaces in place of the tabs lines are indented with.
+    pub spaces: Option<Reach>,
+    /// The width of a tab.
+    pub width: usize,
+    /// Two spaces at the end of a line break it, as in Markdown.
+    pub breaks: bool,
+}
+
+/// The text with its spaces tidied. `changed` is asked for the lines that
+/// differ from the saved text, from 0, only when they matter.
+pub fn tidied(text: &str, tidy: &Tidy, changed: impl FnOnce() -> Vec<Range<usize>>) -> String {
+    let needs = [tidy.trim, tidy.spaces].contains(&Some(Reach::Changed));
+    let changed = if needs { changed() } else { Vec::new() };
+    let mut next = changed.iter().peekable();
+    let rows: Vec<Cow<str>> = text
+        .split('\n')
+        .enumerate()
+        .map(|(number, row)| {
+            while next.next_if(|range| range.end <= number).is_some() {}
+            let is_changed = next.peek().is_some_and(|range| range.start <= number);
+            let reaches = |reach| reach == Reach::Whole || is_changed;
+            let mut row = Cow::Borrowed(row);
+            if let Some(reach) = tidy.trim.filter(|reach| reaches(*reach)) {
+                let short = row.trim_end_matches([' ', '\t']);
+                let is_break = tidy.breaks
+                    && reach == Reach::Changed
+                    && !short.is_empty()
+                    && row.ends_with("  ");
+                if !is_break {
+                    let length = short.len();
+                    row = Cow::Owned(row[..length].to_string());
+                }
+            }
+            if tidy.spaces.is_some_and(reaches) && indent_of(&row).contains('\t') {
+                row = Cow::Owned(spaces_for_tabs(&row, tidy.width));
+            }
+            row
+        })
+        .collect();
+    rows.join("\n")
 }
 
 pub fn trim_trailing(text: &str) -> String {

@@ -147,6 +147,11 @@ const SCENARIOS: &[Scenario] = &[
         |this, window, cx| run(Cmd::FindInProject)(this, window, cx),
         |this, window, cx| this.type_search("booking", window, cx),
     ]),
+    scenario("search-lines", Setting::Busy, &[STORE], &[
+        |_, _, cx| config::update(cx, |settings| settings.search_around = true),
+        |this, window, cx| run(Cmd::FindInProject)(this, window, cx),
+        |this, window, cx| this.type_search("booking", window, cx),
+    ]),
     scenario("search-empty", Setting::Busy, &[STORE], &[
         |this, window, cx| run(Cmd::FindInProject)(this, window, cx),
         |this, window, cx| this.type_search("lighthouse keeper", window, cx),
@@ -223,6 +228,56 @@ const SCENARIOS: &[Scenario] = &[
         |this, window, cx| run(Cmd::PreviewAside)(this, window, cx),
         |this, window, cx| this.put_caret(44, 0, window, cx),
     ]),
+    scenario("svg", Setting::Clean, &["docs/harbor.svg"], &[
+        |this, window, cx| run(Cmd::PreviewAside)(this, window, cx),
+    ]),
+    scenario("picture", Setting::Busy, &["docs/quay.png"], &[]),
+    scenario("picture-diff", Setting::Busy, &["docs/quay.png"], &[
+        |this, window, cx| this.show(Section::Changes, window, cx),
+        |this, window, cx| run(Cmd::DiffFile)(this, window, cx),
+    ]),
+    scenario("review", Setting::Busy, &[STORE], &[
+        |this, window, cx| this.show(Section::Changes, window, cx),
+        |this, window, cx| run(Cmd::DiffFile)(this, window, cx),
+        |this, window, cx| run(Cmd::ViewedAndOn)(this, window, cx),
+        |this, window, cx| run(Cmd::ViewedAndOn)(this, window, cx),
+    ]),
+    scenario("notes", Setting::Busy, &[STORE], &[
+        |this, _, cx| this.write_notes(cx),
+        |this, window, cx| run(Cmd::DiffFile)(this, window, cx),
+        |this, window, cx| this.show(Section::Notes, window, cx),
+    ]),
+    scenario("note-field", Setting::Busy, &[STORE], &[
+        |this, _, cx| this.write_notes(cx),
+        |this, window, cx| run(Cmd::DiffFile)(this, window, cx),
+        |this, window, cx| run(Cmd::AddNote)(this, window, cx),
+    ]),
+    scenario("note-card", Setting::Clean, &[STORE], &[
+        |this, _, cx| this.write_notes(cx),
+        |this, window, cx| this.show(Section::Notes, window, cx),
+        |this, window, cx| this.go_to_note(2, window, cx),
+    ]),
+    scenario("compare-branches", Setting::Clean, &[], &[
+        |this, window, cx| this.show(Section::Changes, window, cx),
+        |this, window, cx| this.compare_the_branches(window, cx),
+    ]),
+    scenario("compare-copy", Setting::Clean, &[STORE], &[
+        |this, window, cx| run(Cmd::ShowCompare)(this, window, cx),
+        |this, window, cx| this.compare_a_copy(window, cx),
+    ]),
+    scenario("kept-copies", Setting::Busy, &["src/tide.rs"], &[
+        |this, _, cx| this.touch_outside("// The table ends with the year.\n", cx),
+        |this, _, cx| this.touch_outside("// The next one comes in December.\n", cx),
+        |_, _, _| {},
+        |this, window, cx| run(Cmd::FileHistory)(this, window, cx),
+    ]),
+    scenario("words", Setting::Clean, &["src/berth.rs", STORE], &[
+        |this, window, cx| this.put_caret(38, 0, window, cx),
+        |this, window, cx| this.type_text("        let ", window, cx),
+        |this, window, cx| this.type_text("b", window, cx),
+        |this, window, cx| this.type_text("o", window, cx),
+        |this, window, cx| this.type_text("o", window, cx),
+    ]),
     scenario("scripts", Setting::Busy, &["web/package.json"], &[
         |this, window, cx| this.show(Section::Scripts, window, cx),
     ]),
@@ -267,7 +322,7 @@ const SCENARIOS: &[Scenario] = &[
     scenario("deleted", Setting::Busy, &["src/berth.rs"], &[
         |this, _, cx| this.lose_outside(cx),
     ]),
-    scenario("binary", Setting::Busy, &["harbor.ico"], &[]),
+    scenario("binary", Setting::Busy, &["harbor.db"], &[]),
     scenario("unsaved", Setting::Busy, &["README.md"], &[
         |this, window, cx| this.put_caret(1, 0, window, cx),
         |this, window, cx| this.type_text("\nThe season opens on 1 April.\n", window, cx),
@@ -280,6 +335,16 @@ const SCENARIOS: &[Scenario] = &[
     scenario("git-error", Setting::Busy, &[STORE], &[
         |this, window, cx| this.show(Section::Changes, window, cx),
         |this, window, cx| this.merge_into_trouble(window, cx),
+    ]),
+    scenario("sign-in", Setting::Busy, &[STORE], &[
+        |this, _, cx| this.ask_who_it_is(cx),
+    ]),
+    scenario("old-git", Setting::Plain, &["README.md"], &[
+        |this, window, cx| this.show(Section::Changes, window, cx),
+        |this, _, cx| this.have_an_old_git(cx),
+    ]),
+    scenario("pick", Setting::Clean, &[STORE], &[
+        |this, window, cx| run(Cmd::CherryPick)(this, window, cx),
     ]),
     scenario("long-name", Setting::Clean, &["notes/minutes of the meeting with the port office about the dredging of berths 5 and 6, second draft.md", STORE], &[]),
     scenario("settings", Setting::Busy, &[STORE], &[
@@ -401,7 +466,23 @@ fn prepare(scenario: &'static Scenario) -> Result<Stage> {
                 write(&folder, name, &changed)?;
             }
             "positions.json" => write(&folder, name, &line_of_positions())?,
-            "harbor.ico" => std::fs::write(folder.join(name), [0, 0, 1, 0, 1, 0, 16, 16, 0, 0])?,
+            "harbor.db" => std::fs::write(folder.join(name), [0, 0, 1, 0, 1, 0, 16, 16, 0, 0])?,
+            "docs/quay.png" => {
+                let picture = include_bytes!("../assets/icon.png");
+                let place = folder.join("docs").join("quay.png");
+                image::load_from_memory(picture)?
+                    .thumbnail(160, 160)
+                    .save(&place)?;
+                git(&folder, Author::Tom, 2, &["add", name])?;
+                let message = "Draw the quay";
+                git(
+                    &folder,
+                    Author::Tom,
+                    2,
+                    &["commit", "--quiet", "--message", message, "--", name],
+                )?;
+                std::fs::write(&place, picture)?;
+            }
             long if long.len() > 60 => write(&folder, long, "# Dredging\n\nThe second draft.\n")?,
             _ => {}
         }

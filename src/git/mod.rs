@@ -9,7 +9,9 @@ pub mod graph;
 pub mod job;
 pub mod journal;
 pub mod log;
+pub mod overlooking;
 pub mod refs;
+pub mod review;
 pub mod status;
 pub mod todo;
 pub mod versions;
@@ -53,6 +55,20 @@ impl GitError {
             .or_else(|| lines().next())
             .unwrap_or("git gave no reason")
     }
+
+    /// Whether the server didn't know who was asking. Every command asks git for
+    /// English (`command`), and ssh knows no other language.
+    pub fn needs_sign_in(&self) -> bool {
+        const SAID: [&str; 6] = [
+            "could not read Username",
+            "could not read Password",
+            "terminal prompts disabled",
+            "Authentication failed",
+            "Permission denied (publickey",
+            "Host key verification failed",
+        ];
+        SAID.iter().any(|said| self.said.contains(said))
+    }
 }
 
 impl fmt::Display for GitError {
@@ -74,6 +90,51 @@ pub struct Git {
     pub root: PathBuf,
     /// Where it keeps its state: `.git`, or the folder of a worktree.
     pub dir: PathBuf,
+}
+
+/// The oldest version everything here works with: the youngest thing that is
+/// asked of it is `stash push --staged`.
+pub const OLDEST: (u32, u32) = (2, 35);
+
+/// Why nothing can be done with the git of this computer.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Unfit {
+    Missing,
+    /// With its version.
+    Old(String),
+}
+
+pub fn unfit() -> Option<Unfit> {
+    judged(version())
+}
+
+fn judged(version: Option<String>) -> Option<Unfit> {
+    let Some(version) = version else {
+        return Some(Unfit::Missing);
+    };
+    let mut numbers = version.split('.').map_while(|part| part.parse().ok());
+    // A build that calls itself something else is given a chance.
+    let found: (u32, u32) = (numbers.next()?, numbers.next().unwrap_or(0));
+    (found < OLDEST).then_some(Unfit::Old(version))
+}
+
+/// How git marks a submodule in its lists.
+const MODULE: &str = "160000";
+
+fn standing_at(commit: &str) -> String {
+    format!("Subproject commit {commit}\n")
+}
+
+/// The same for a submodule as it is on the disk. Files changed in it make it
+/// "dirty".
+pub fn module_on_disk(folder: &Path) -> Option<String> {
+    let git = Git::at(folder)?;
+    let commit = git.read(&["rev-parse", "--verify", "HEAD"]).ok()?;
+    let is_clean = git
+        .read(&["status", "--porcelain", "-z"])
+        .is_ok_and(|changed| changed.is_empty());
+    let dirty = if is_clean { "" } else { "-dirty" };
+    Some(standing_at(&format!("{}{dirty}", commit.trim())))
 }
 
 /// "2.54.0", or `None` when git is not installed.
@@ -113,6 +174,9 @@ fn command(folder: &Path, args: &[&str]) -> Command {
         // A question nobody can answer would hang forever.
         .env("GIT_TERMINAL_PROMPT", "0")
         .env("GIT_EDITOR", "true")
+        // Some of its words are looked for. The encoding stays the user's own,
+        // also for the hooks.
+        .env("LANGUAGE", "en")
         .stdin(Stdio::null());
     without_window(&mut command);
     job::in_a_group(&mut command);
@@ -289,6 +353,24 @@ impl Git {
     /// A file as it is in a commit, or in the index with an empty `rev`.
     pub fn file_at(&self, rev: &str, name: &str) -> Result<Vec<u8>> {
         self.read_bytes(&["show", &format!("{rev}:{name}")])
+    }
+
+    /// The commit a submodule stands at in a revision, or in the index without
+    /// one, in the words of git; `None` for everything that is no submodule.
+    pub fn module_at(&self, rev: &str, name: &str) -> Option<String> {
+        let listed = if rev.is_empty() {
+            self.read(&["ls-files", "--stage", "-z", "--", name])
+        } else {
+            self.read(&["ls-tree", "-z", rev, "--", name])
+        };
+        // "160000 <commit> 0" from the index, "160000 commit <commit>" from a
+        // tree.
+        let listed = listed.ok()?;
+        let fields: Vec<&str> = listed.split('\t').next()?.split(' ').collect();
+        let [MODULE, first, second] = fields[..] else {
+            return None;
+        };
+        Some(standing_at(if first == "commit" { second } else { first }))
     }
 
     /// What git calls the contents of some files, such as "HEAD:a.txt", and how
@@ -553,6 +635,33 @@ fn shown(args: &[&str]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_old_git_is_told_from_a_missing_one() {
+        let of = |version: &str| judged(Some(version.to_string()));
+        assert_eq!(judged(None), Some(Unfit::Missing));
+        assert_eq!(of("2.34.1"), Some(Unfit::Old("2.34.1".into())));
+        assert_eq!(of("1.9"), Some(Unfit::Old("1.9".into())));
+        assert_eq!(of("2"), Some(Unfit::Old("2".into())));
+        for fit in ["2.35.0", "2.54.0.windows.1", "3.0-rc1", "next"] {
+            assert_eq!(of(fit), None, "{fit}");
+        }
+        assert_eq!(unfit(), None, "the tests need a git that fits");
+    }
+
+    #[test]
+    fn a_server_that_asks_who_it_is_is_known() {
+        let error = |said: &str| GitError {
+            command: "git push".into(),
+            code: Some(128),
+            said: said.into(),
+        };
+        let https =
+            "fatal: could not read Username for 'https://github.com': terminal prompts disabled";
+        assert!(error(https).needs_sign_in());
+        assert!(error("git@github.com: Permission denied (publickey).").needs_sign_in());
+        assert!(!error("fatal: refusing to merge unrelated histories").needs_sign_in());
+    }
     use crate::testing::{Folder, git};
 
     #[test]

@@ -20,6 +20,7 @@ function report(extra = []) {
                     file('text/lines.rs', 98, 100),
                     file('files/disk.rs', 100, 100),
                     file('huge/rows.rs', 100, 100),
+                    file('notes/place.rs', 100, 100),
                     file('main.rs', 50, 100),
                     ...extra,
                 ],
@@ -36,7 +37,7 @@ describe('paths', () => {
     });
 
     it('tells the logic from the drawing code', () => {
-        const [text, files, git, huge] = GROUPS;
+        const [text, files, git, huge, notes] = GROUPS;
         expect(inGroup(text, 'text/matcher.rs')).toBe(true);
         expect(inGroup(text, 'ui/editing.rs')).toBe(false);
         expect(inGroup(files, 'files/tree.rs')).toBe(true);
@@ -47,6 +48,9 @@ describe('paths', () => {
         expect(inGroup(huge, 'huge/source.rs')).toBe(true);
         expect(inGroup(huge, 'keeping.rs')).toBe(true);
         expect(inGroup(huge, 'ui/huge_view.rs')).toBe(false);
+        expect(inGroup(notes, 'notes/place.rs')).toBe(true);
+        expect(inGroup(notes, 'ui/note_places.rs')).toBe(true);
+        expect(inGroup(notes, 'ui/notes.rs')).toBe(false);
     });
 
     it('leaves out what a group excepts', () => {
@@ -66,14 +70,14 @@ describe('the verdict', () => {
     it('passes with every group at 90% and the whole at 80%', () => {
         const { ok, lines } = check(report());
         expect(ok).toBe(true);
-        expect(lines[0]).toBe('ok: all 6 files: lines 89.17% of 600, regions 89.17% of 600 (at least 80%)');
+        expect(lines[0]).toBe('ok: all 7 files: lines 90.71% of 700, regions 90.71% of 700 (at least 80%)');
         expect(lines[1]).toBe('ok: text, 2 files: lines 95.00% of 200, regions 95.00% of 200 (at least 90%)');
     });
 
     it('fails below 80% in all, or below 90% in a group', () => {
         const low = check(report([file('logging.rs', 0, 100)]));
         expect(low.ok).toBe(false);
-        expect(low.lines[0]).toMatch(/^FAIL: all 7 files: lines 76\.43% of 700/);
+        expect(low.lines[0]).toMatch(/^FAIL: all 8 files: lines 79\.38% of 800/);
         const group = check(report([file('git/refs.rs', 60, 100), file('ui/shell.rs', 100, 100)]));
         expect(group.ok).toBe(false);
         expect(group.lines).toContain('FAIL: git, 2 files: lines 77.50% of 200, regions 77.50% of 200 (at least 90%)');
@@ -93,7 +97,7 @@ describe('the command', () => {
         expect(
             run(['summary.json'], { read: () => JSON.stringify(report([file('ui/app.rs', 100, 100)])), write }),
         ).toBe(0);
-        expect(out.pop()).toMatch(/^ok: all 7 files/);
+        expect(out.pop()).toMatch(/^ok: all 8 files/);
         expect(run(['summary.json'], { read: () => JSON.stringify(report([file('main.rs', 0, 400)])), write })).toBe(1);
         expect(run([], { write })).toBe(1);
         expect(out.pop()).toBe('FAIL coverage: usage: node scripts/coverage-check.mjs <llvm-cov summary.json>\n');

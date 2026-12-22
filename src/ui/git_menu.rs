@@ -115,10 +115,13 @@ fn ways(refs: &Refs) -> NativeMenu {
 
 fn branches(current: Option<&String>) -> NativeMenu {
     let menu = NativeMenu::new()
+        .menu("Compare with a branch...", run(Cmd::CompareBranches))
+        .separator()
         .menu("Merge into this one...", run(Cmd::MergeBranch))
         .menu("Merge with a merge commit...", run(Cmd::MergeCommit))
         .menu("Rebase this one onto...", run(Cmd::RebaseBranch))
         .menu("Interactive rebase...", run(Cmd::RebaseList))
+        .menu("Cherry-pick a commit...", run(Cmd::CherryPick))
         .separator()
         .menu("Create...", run(Cmd::NewBranch))
         .menu("Create from...", run(Cmd::NewBranchFrom));

@@ -43,6 +43,7 @@ icons![
     "more",
     "new-file",
     "new-folder",
+    "note",
     "open-file",
     "panel-below",
     "panel-right",

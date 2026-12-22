@@ -1,7 +1,9 @@
 //! What is remembered about a folder between two runs (spec 6.2 and 8.2): the
-//! last searches in it, and the message of a commit that was not made yet. One
-//! small file for all windows: a repository can be open in two of them.
+//! last searches in it, the message of a commit that was not made yet, and the
+//! changed files that were viewed. One small file for all windows: a repository
+//! can be open in two of them.
 
+use crate::git::review::Viewed;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -18,6 +20,12 @@ pub struct Notes {
     /// The last one first.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub searches: Vec<String>,
+    /// The changed files of a repository that were looked at (spec 8.8).
+    #[serde(skip_serializing_if = "Viewed::is_empty")]
+    pub viewed: Viewed,
+    /// The same for a folder that is compared with others, by their paths.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub beside: BTreeMap<String, Viewed>,
 }
 
 impl Notes {

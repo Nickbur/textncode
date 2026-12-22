@@ -12,6 +12,7 @@ use super::{Section, Workbench, config};
 use crate::files::folders::{self, Node, Place};
 use crate::files::nesting::Nesting;
 use crate::git::status::{Entry, Status};
+use crate::git::{OLDEST, Unfit};
 use gpui_kit::component::input::{InputEvent, TextareaState};
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::prelude::FluentBuilder as _;
@@ -400,6 +401,7 @@ impl Workbench {
     fn choose_repository(&mut self, index: usize, with: Modifiers, cx: &mut Context<Self>) {
         let secondary = with.secondary(cx);
         let anchor = self.changes.anchor;
+        self.review_order.take();
         let Some(project) = &mut self.project else {
             return;
         };
@@ -424,6 +426,7 @@ impl Workbench {
     }
 
     fn choose_all(&mut self, cx: &mut Context<Self>) {
+        self.review_order.take();
         if let Some(project) = &mut self.project {
             let repositories = project.repositories.iter();
             project.chosen = repositories.map(|known| known.git.root.clone()).collect();
@@ -446,7 +449,7 @@ impl Workbench {
             let head = self.sidebar_head("Git".into(), cx);
             return column
                 .child(head)
-                .when(searched || self.git_missing, |column| {
+                .when(searched || self.git_unfit.is_some(), |column| {
                     column.child(self.no_repository(cx))
                 });
         }
@@ -456,8 +459,17 @@ impl Workbench {
         } else {
             ("tree", "Show as folders")
         };
+        let viewed = self.viewed_count(cx).map(|(viewed, count)| {
+            div()
+                .debug_selector(|| "git.viewed".into())
+                .mr(u(4.))
+                .text_size(u(11.))
+                .text_color(hsla(palette(cx).muted))
+                .child(format!("{viewed} of {count} viewed"))
+        });
         let head = self
             .sidebar_head("Git".into(), cx)
+            .children(viewed)
             .child(
                 icon_button("git.layout", icon, tip, cx).on_click(move |_, _, cx| {
                     config::update(cx, |settings| settings.changes_tree = !as_tree);
@@ -637,17 +649,33 @@ impl Workbench {
             .items_start()
             .gap(u(10.))
             .debug_selector(|| "git.none".into());
-        let said = |text: &'static str| div().text_color(hsla(p.muted)).child(text);
-        if self.git_missing {
+        if let Some(unfit) = &self.git_unfit {
+            let (selector, why) = match unfit {
+                Unfit::Missing => (
+                    "git.missing",
+                    "git is not installed, or it is not on the PATH. Changes, history and branches show here once it is.".to_string(),
+                ),
+                Unfit::Old(version) => (
+                    "git.old",
+                    format!(
+                        "git {version} is too old: {}.{} or newer is needed. Changes, history and branches show here once it is there.",
+                        OLDEST.0, OLDEST.1
+                    ),
+                ),
+            };
             return column
-                .child(said(
-                    "git is not installed, or it is not on the PATH. Changes, history and branches show here once it is.",
-                ))
+                .child(
+                    div()
+                        .debug_selector(move || selector.into())
+                        .text_color(hsla(p.muted))
+                        .child(why),
+                )
                 .child(
                     button("Download git", cx)
                         .on_click(|_, _, cx| cx.open_url("https://git-scm.com/downloads")),
                 );
         }
+        let said = |text: &'static str| div().text_color(hsla(p.muted)).child(text);
         let clone = button("Clone a repository...", cx).on_click(|_, window, cx| {
             window.dispatch_action(Box::new(Run(Cmd::Clone)), cx);
         });

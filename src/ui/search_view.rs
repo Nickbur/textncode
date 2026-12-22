@@ -12,11 +12,14 @@ use super::theme::{hsla, mono, palette, tabular_numbers, u};
 use super::{Section, Workbench, config};
 use crate::files::disk::Kept;
 use crate::files::grouped;
-use crate::files::search::{FileHits, Hit, Open, Plan, Request, Search, within};
+use crate::files::search::{
+    AROUND, FileHits, Hit, Near, Open, Place, Plan, Request, Search, within,
+};
 use crate::remembered;
 use crate::text::matcher::Query;
 use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::component::scroll::ScrollableElement as _;
+use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use std::collections::{HashMap, HashSet};
@@ -59,11 +62,105 @@ pub(crate) struct SearchView {
     _subscriptions: Vec<Subscription>,
 }
 
+/// A search that is asked for from somewhere else, in the whole project.
+pub(super) struct Asked {
+    text: String,
+    case: bool,
+    word: bool,
+}
+
+impl Asked {
+    pub fn whole_word(word: &str) -> Asked {
+        Asked {
+            text: word.to_string(),
+            case: true,
+            word: true,
+        }
+    }
+}
+
 /// A row of the results.
-#[derive(Clone)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Row {
     File(usize),
-    Hit(usize, usize),
+    /// A line of a file.
+    Line(usize, Place, Stands),
+}
+
+/// How a line stands among its neighbours.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct Stands {
+    /// The line before it in the results is not the one before it in the file.
+    apart: bool,
+    /// The indent all lines around it go without.
+    indent: usize,
+}
+
+/// The rows of one file with what is around the matches.
+fn rows_around(index: usize, file: &FileHits) -> Vec<Row> {
+    let lines = file.lines(&(0..usize::MAX));
+    let mut rows = Vec::new();
+    for (number, group) in lines.chunk_by(|a, b| a.0 + 1 == b.0).enumerate() {
+        let indent = shared_indent(file, group);
+        rows.extend(group.iter().enumerate().map(|(place, line)| {
+            let stands = Stands {
+                apart: number > 0 && place == 0,
+                indent,
+            };
+            Row::Line(index, line.1, stands)
+        }));
+    }
+    rows
+}
+
+/// The indent every line has. An empty one has none and doesn't count.
+fn shared_indent(file: &FileHits, lines: &[(usize, Place)]) -> usize {
+    let indents = lines.iter().filter_map(|(_, place)| match place {
+        Place::Hit(hit) => Some(file.hits[*hit].indent),
+        Place::Near(near) => {
+            let near = &file.near[*near];
+            (!near.text.is_empty()).then_some(near.indent)
+        }
+    });
+    indents.min().unwrap_or(0)
+}
+
+/// A line of the card a match shows.
+struct Shown {
+    line: usize,
+    text: String,
+    at: Vec<Range<usize>>,
+}
+
+/// A match with the lines around it, as the card shows them.
+fn card_of(file: &FileHits, hit: &Hit) -> Vec<Shown> {
+    let within = hit.line.saturating_sub(AROUND)..hit.line + AROUND + 1;
+    let lines = file.lines(&within);
+    let indent = shared_indent(file, &lines);
+    let shown = lines.into_iter().map(|(line, place)| {
+        let (text, at) = match place {
+            Place::Hit(index) => matched(&file.hits[index], indent),
+            Place::Near(index) => (beside(&file.near[index], indent), Vec::new()),
+        };
+        Shown { line, text, at }
+    });
+    shown.collect()
+}
+
+/// The spaces before a line of which `shared` is left out. A very deep one
+/// would push the text out of the sidebar.
+fn kept(indent: usize, shared: usize) -> usize {
+    indent.saturating_sub(shared).min(40)
+}
+
+fn matched(hit: &Hit, shared: usize) -> (String, Vec<Range<usize>>) {
+    let kept = kept(hit.indent, shared);
+    let at = hit.at.iter().map(|at| at.start + kept..at.end + kept);
+    (format!("{}{}", " ".repeat(kept), hit.text), at.collect())
+}
+
+fn beside(near: &Near, shared: usize) -> String {
+    format!("{}{}", " ".repeat(kept(near.indent, shared)), near.text)
 }
 
 impl SearchView {
@@ -138,12 +235,23 @@ impl SearchView {
         self.found.iter().map(|file| file.count).sum()
     }
 
-    fn rows(&self) -> Vec<Row> {
+    fn rows(&self, around: bool) -> Vec<Row> {
         let mut rows = Vec::new();
         for (index, file) in self.found.iter().enumerate() {
             rows.push(Row::File(index));
-            if !self.folded.contains(&file.path) {
-                rows.extend((0..file.hits.len()).map(|hit| Row::Hit(index, hit)));
+            if self.folded.contains(&file.path) {
+                continue;
+            }
+            if around {
+                rows.extend(rows_around(index, file));
+            } else {
+                rows.extend(file.hits.iter().enumerate().map(|(place, hit)| {
+                    let stands = Stands {
+                        apart: false,
+                        indent: hit.indent,
+                    };
+                    Row::Line(index, Place::Hit(place), stands)
+                }));
             }
         }
         rows
@@ -180,6 +288,28 @@ impl Workbench {
             self.search_for(chosen, window, cx);
         }
         self.search.focus(window, cx);
+        cx.notify();
+    }
+
+    /// Search for something, whatever the section was set to before. The keys
+    /// stay in the text: the results are looked at with the mouse or by going
+    /// to the section.
+    pub(super) fn search_as(&mut self, asked: Asked, window: &mut Window, cx: &mut Context<Self>) {
+        self.section = Section::Search;
+        self.sidebar = true;
+        self.search.case = asked.case;
+        self.search.word = asked.word;
+        self.search.regex = false;
+        for place in [&self.search.include, &self.search.exclude] {
+            place.update(cx, |input, cx| input.set_value("", window, cx));
+        }
+        let text = asked.text;
+        self.search
+            .query
+            .update(cx, |input, cx| input.set_value(text, window, cx));
+        self.remember_search(cx);
+        self.search_soon(Duration::ZERO, cx);
+        self.settle(window, cx);
         cx.notify();
     }
 
@@ -463,6 +593,21 @@ impl Workbench {
                     .child(
                         chip("search.regex", ".*", "Regular expression", view.regex, cx)
                             .on_click(toggle(|view| view.regex = !view.regex)),
+                    )
+                    .child(div().flex_1())
+                    .child(
+                        chip(
+                            "search.around",
+                            "lines",
+                            "Two lines above every match and two below. Without it they show while the pointer rests on a match",
+                            config::settings(cx).search_around,
+                            cx,
+                        )
+                        .on_click(|_, _, cx| {
+                            config::update(cx, |settings| {
+                                settings.search_around = !settings.search_around;
+                            });
+                        }),
                     ),
             )
             .child(field(&view.include, false, window, cx))
@@ -560,7 +705,7 @@ impl Workbench {
         if asked && view.searched && view.found.is_empty() && view.wrong.is_none() {
             return area.child(self.nothing_found(cx));
         }
-        let rows = Rc::new(view.rows());
+        let rows = Rc::new(view.rows(config::settings(cx).search_around));
         let list = uniform_list(
             "search-rows",
             rows.len(),
@@ -569,9 +714,17 @@ impl Workbench {
                     .iter()
                     .filter_map(|row| match row {
                         Row::File(file) => Some(this.found_file(this.search.found.get(*file)?, cx)),
-                        Row::Hit(file, hit) => {
-                            let file = this.search.found.get(*file)?;
-                            Some(this.found_hit(file, file.hits.get(*hit)?, cx))
+                        Row::Line(index, place, stands) => {
+                            let file = this.search.found.get(*index)?;
+                            Some(match place {
+                                Place::Hit(hit) => {
+                                    let place = (*index, *hit);
+                                    this.found_hit(file, place, file.hits.get(*hit)?, *stands, cx)
+                                }
+                                Place::Near(near) => {
+                                    this.found_near(file, file.near.get(*near)?, *stands, cx)
+                                }
+                            })
                         }
                     })
                     .collect::<Vec<_>>()
@@ -716,15 +869,68 @@ impl Workbench {
             )
     }
 
-    fn found_hit(&self, file: &FileHits, hit: &Hit, cx: &mut Context<Self>) -> Stateful<Div> {
-        let p = palette(cx);
-        let path = file.path.clone();
+    /// A match. `place` is where it is among the files that were found.
+    fn found_hit(
+        &self,
+        file: &FileHits,
+        place: (usize, usize),
+        hit: &Hit,
+        stands: Stands,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
         let length = hit.at.first().map_or(0, ExactSizeIterator::len);
         let target = Target {
             line: hit.line,
             columns: hit.column..hit.column + length,
         };
         let selector = format!("hit.{}.{}", file.name, hit.line + 1);
+        let (text, at) = matched(hit, stands.indent);
+        let row = self
+            .found_line(file, selector, target, stands, cx)
+            .child(line_text().child(lit(&text, &at, match_style(cx))));
+        if config::settings(cx).search_around {
+            return row;
+        }
+        let view = cx.weak_entity();
+        row.tooltip(move |window, cx| {
+            let shown = view.read_with(cx, |this, _| {
+                let file = this.search.found.get(place.0)?;
+                Some(card_of(file, file.hits.get(place.1)?))
+            });
+            let shown = Rc::new(shown.ok().flatten().unwrap_or_default());
+            Tooltip::element(move |_, cx| card(&shown, cx)).build(window, cx)
+        })
+    }
+
+    fn found_near(
+        &self,
+        file: &FileHits,
+        near: &Near,
+        stands: Stands,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        let target = Target {
+            line: near.line,
+            columns: 0..0,
+        };
+        let selector = format!("near.{}.{}", file.name, near.line + 1);
+        let text = beside(near, stands.indent);
+        self.found_line(file, selector, target, stands, cx)
+            .child(line_text().text_color(hsla(palette(cx).muted)).child(text))
+    }
+
+    /// A line of a file with its number; a click goes there.
+    fn found_line(
+        &self,
+        file: &FileHits,
+        selector: String,
+        target: Target,
+        stands: Stands,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        let p = palette(cx);
+        let path = file.path.clone();
+        let line = target.line + 1;
         div()
             .id(SharedString::from(selector.clone()))
             .debug_selector(move || selector)
@@ -737,6 +943,9 @@ impl Workbench {
             .gap(u(8.))
             .font_family(mono(cx))
             .text_size(u(11.))
+            .when(stands.apart, |row| {
+                row.border_t_1().border_color(hsla(p.line))
+            })
             .cursor_pointer()
             .hover(move |style| style.bg(p.hover()))
             .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
@@ -744,22 +953,7 @@ impl Workbench {
                 this.remember_search(cx);
                 this.open_at(&path, preview, Some(target.clone()), window, cx);
             }))
-            .child(
-                div()
-                    .w(u(34.))
-                    .flex_none()
-                    .text_right()
-                    .text_color(hsla(p.muted))
-                    .child((hit.line + 1).to_string()),
-            )
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .overflow_hidden()
-                    .whitespace_nowrap()
-                    .child(lit(&hit.text, &hit.at, match_style(cx))),
-            )
+            .child(line_number(line, p.muted))
     }
 
     /// The sheet that lists what a replace would change.
@@ -792,5 +986,122 @@ impl Workbench {
             ));
         let accept = main_button("Replace", false, cx);
         (body, accept)
+    }
+}
+
+fn line_number(line: usize, ink: u32) -> Div {
+    div()
+        .w(u(34.))
+        .flex_none()
+        .text_right()
+        .text_color(hsla(ink))
+        .child(line.to_string())
+}
+
+fn line_text() -> Div {
+    div()
+        .flex_1()
+        .min_w_0()
+        .overflow_hidden()
+        .whitespace_nowrap()
+}
+
+/// What shows while the pointer rests on a match: the lines around it.
+fn card(shown: &[Shown], cx: &App) -> Div {
+    let p = palette(cx);
+    div()
+        .debug_selector(|| "search.card".into())
+        .max_w(u(620.))
+        .overflow_hidden()
+        .py(u(2.))
+        .flex()
+        .flex_col()
+        .font_family(mono(cx))
+        .text_size(u(11.))
+        .children(shown.iter().map(|shown| {
+            let is_match = !shown.at.is_empty();
+            div()
+                .h(u(18.))
+                .flex()
+                .items_center()
+                .gap(u(8.))
+                .when(!is_match, |line| line.text_color(hsla(p.muted)))
+                .child(line_number(shown.line + 1, p.muted))
+                .child(div().whitespace_nowrap().child(lit(
+                    &shown.text,
+                    &shown.at,
+                    match_style(cx),
+                )))
+        }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    // The glob of GPUI brings a `test` of its own along.
+    use std::prelude::v1::test;
+
+    fn hit(line: usize, indent: usize) -> Hit {
+        Hit {
+            line,
+            text: "journal".into(),
+            at: std::iter::once(0..7).collect(),
+            column: indent,
+            indent,
+        }
+    }
+
+    fn near(line: usize, indent: usize, text: &str) -> Near {
+        Near {
+            line,
+            text: text.into(),
+            indent,
+        }
+    }
+
+    fn file() -> FileHits {
+        FileHits {
+            path: PathBuf::from("a.rs"),
+            name: "a.rs".into(),
+            hits: vec![hit(2, 8), hit(3, 12), hit(9, 4)],
+            near: vec![near(1, 4, "if open {"), near(4, 4, "}"), near(10, 0, "")],
+            count: 3,
+            unsaved: false,
+        }
+    }
+
+    #[test]
+    fn lines_that_follow_each_other_stand_together() {
+        let rows = rows_around(0, &file());
+        let line = |place, apart, indent| Row::Line(0, place, Stands { apart, indent });
+        assert_eq!(
+            rows,
+            [
+                line(Place::Near(0), false, 4),
+                line(Place::Hit(0), false, 4),
+                line(Place::Hit(1), false, 4),
+                line(Place::Near(1), false, 4),
+                line(Place::Hit(2), true, 4),
+                line(Place::Near(2), false, 4),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_card_keeps_the_shape_of_the_text() {
+        let file = file();
+        let card = card_of(&file, &file.hits[0]);
+        let shown: Vec<(usize, &str)> = card.iter().map(|s| (s.line, s.text.as_str())).collect();
+        assert_eq!(
+            shown,
+            [
+                (1, "if open {"),
+                (2, "    journal"),
+                (3, "        journal"),
+                (4, "}")
+            ]
+        );
+        assert_eq!(card[2].at[0], 8..15);
+        assert_eq!(kept(400, 0), 40);
     }
 }

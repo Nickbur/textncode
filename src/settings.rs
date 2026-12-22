@@ -3,8 +3,9 @@
 //! it is read.
 
 use crate::text::encoding::{Charset, LineEnding};
-use crate::text::sameness::Leniency;
+use crate::text::sameness::{Leniency, Overlooked};
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
@@ -231,6 +232,10 @@ pub struct Settings {
     pub auto_close: bool,
     /// The closing tag of HTML changes together with the opening one.
     pub linked_tags: bool,
+    /// Words of the open files while others are typed.
+    pub offer_words: bool,
+    /// Copies of the files that are not committed yet.
+    pub keep_versions: bool,
     pub trim_on_save: bool,
     pub spaces_on_save: bool,
     /// Files whose tabs stay tabs.
@@ -285,12 +290,15 @@ pub struct Settings {
     /// Tags with a message go along with the commits they name.
     pub push_tags: bool,
     pub fetch_seconds: u32,
+    pub overlook: Overlooked,
     pub confirm_discard: bool,
     /// A hard reset waits until the branch name is typed.
     pub typed_reset: bool,
     pub search_case: bool,
     pub search_regex: bool,
     pub search_unsaved: bool,
+    /// The lines above and below each match stand in the results.
+    pub search_around: bool,
     /// Files every search of a project leaves out.
     pub search_leave_out: String,
     pub search_cap: usize,
@@ -343,6 +351,8 @@ impl Default for Settings {
             rulers: "80, 120".into(),
             auto_close: true,
             linked_tags: true,
+            offer_words: true,
+            keep_versions: true,
             trim_on_save: true,
             spaces_on_save: true,
             keep_tabs: "*.go, Makefile, *.mk".into(),
@@ -380,11 +390,13 @@ impl Default for Settings {
             merge: MergeMode::default(),
             push_tags: false,
             fetch_seconds: 180,
+            overlook: Overlooked::default(),
             confirm_discard: true,
             typed_reset: true,
             search_case: false,
             search_regex: false,
             search_unsaved: true,
+            search_around: false,
             search_leave_out: "node_modules, vendor".into(),
             search_cap: 50_000,
             compare_leave_out: "node_modules, target, dist, build, .DS_Store".into(),
@@ -408,28 +420,83 @@ impl Default for Settings {
     }
 }
 
+/// What was wrong with the saved settings.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Repairs {
+    /// They were out of range and are what they are at first.
+    pub standard: Vec<&'static str>,
+    /// Names in the file that mean nothing here, from an older or a newer
+    /// version.
+    pub unknown: Vec<String>,
+}
+
+impl Repairs {
+    /// Nothing of the file could be read.
+    fn whole() -> Repairs {
+        Repairs {
+            standard: vec![WHOLE_FILE],
+            unknown: Vec::new(),
+        }
+    }
+
+    /// Whether the file should be written anew, so that this is told only once.
+    /// One that can't be read at all may still be mended by hand.
+    pub fn are_settled(&self) -> bool {
+        let is_whole = self.standard == [WHOLE_FILE];
+        !is_whole && !(self.standard.is_empty() && self.unknown.is_empty())
+    }
+}
+
+const WHOLE_FILE: &str = "the settings file";
+
+/// The names in a file that the settings don't have, those inside of a group as
+/// "group.name". The keys of the commands are no names of settings.
+fn unknown(file: &Value) -> Vec<String> {
+    let known = serde_json::to_value(Settings::default()).unwrap_or_default();
+    let (Some(file), Some(known)) = (file.as_object(), known.as_object()) else {
+        return Vec::new();
+    };
+    let mut unknown = Vec::new();
+    for (name, value) in file {
+        match (value, known.get(name)) {
+            (_, None) => unknown.push(name.clone()),
+            (Value::Object(inner), Some(Value::Object(group))) if name != "keys" => {
+                let strange = inner.keys().filter(|key| !group.contains_key(*key));
+                unknown.extend(strange.map(|key| format!("{name}.{key}")));
+            }
+            _ => {}
+        }
+    }
+    unknown
+}
+
 impl Settings {
-    /// The saved settings, with the names of those that had to be repaired. A
-    /// missing file means a first launch.
-    pub fn load(path: &Path) -> (Settings, Vec<&'static str>) {
+    /// The saved settings, with what had to be repaired. A missing file means a
+    /// first launch.
+    pub fn load(path: &Path) -> (Settings, Repairs) {
         let text = match std::fs::read_to_string(path) {
             Ok(text) => text,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                return (Settings::default(), Vec::new());
+                return (Settings::default(), Repairs::default());
             }
             Err(e) => {
                 log::warn!("the settings can't be read: {e}");
-                return (Settings::default(), vec!["the settings file"]);
+                return (Settings::default(), Repairs::whole());
             }
         };
-        match serde_json::from_str::<Settings>(&text) {
-            Ok(mut settings) => {
-                let repaired = settings.repair();
-                (settings, repaired)
+        let file = serde_json::from_str::<Value>(&text);
+        let read = file.and_then(|file| {
+            let unknown = unknown(&file);
+            Ok((serde_json::from_value::<Settings>(file)?, unknown))
+        });
+        match read {
+            Ok((mut settings, unknown)) => {
+                let standard = settings.repair();
+                (settings, Repairs { standard, unknown })
             }
             Err(e) => {
                 log::warn!("the settings can't be read: {e}");
-                (Settings::default(), vec!["the settings file"])
+                (Settings::default(), Repairs::whole())
             }
         }
     }
@@ -569,21 +636,40 @@ mod tests {
             ..Settings::default()
         };
         settings.save(&path).unwrap();
-        assert_eq!(Settings::load(&path), (settings, Vec::new()));
+        assert_eq!(Settings::load(&path), (settings, Repairs::default()));
     }
 
     #[test]
     fn a_missing_damaged_or_older_file_falls_back_to_defaults() {
         let folder = Folder::new("settings-damaged");
         let path = folder.0.join("settings.json");
-        assert_eq!(Settings::load(&path), (Settings::default(), Vec::new()));
+        assert_eq!(
+            Settings::load(&path),
+            (Settings::default(), Repairs::default())
+        );
         std::fs::write(&path, "{ not json").unwrap();
-        assert_eq!(Settings::load(&path).1, ["the settings file"]);
-        std::fs::write(&path, r#"{"appearance":"light","gone":1}"#).unwrap();
-        let (older, repaired) = Settings::load(&path);
+        let broken = Settings::load(&path).1;
+        assert_eq!(broken.standard, ["the settings file"]);
+        assert!(!broken.are_settled(), "it is left as it is");
+        assert_eq!(Settings::load(&folder.0).1, broken);
+        std::fs::write(&path, r#"{"appearance":"light"}"#).unwrap();
+        let (older, repairs) = Settings::load(&path);
         assert_eq!(older.appearance, Appearance::Light);
-        assert_eq!((older.tab_width, repaired.len()), (4, 0));
-        assert_eq!(Settings::load(&folder.0).1, ["the settings file"]);
+        assert_eq!((older.tab_width, repairs), (4, Repairs::default()));
+    }
+
+    #[test]
+    fn names_nobody_knows_are_told() {
+        let folder = Folder::new("settings-unknown");
+        let path = folder.0.join("settings.json");
+        let text = r#"{"font_size":20,"gone":1,"overlook":{"spaces":true,"colour":1},"keys":{"Save":"f2"}}"#;
+        std::fs::write(&path, text).unwrap();
+        let (settings, repairs) = Settings::load(&path);
+        assert_eq!((settings.font_size, settings.overlook.spaces), (20, true));
+        assert_eq!(repairs.unknown, ["gone", "overlook.colour"]);
+        assert!(repairs.standard.is_empty() && repairs.are_settled());
+        settings.save(&path).unwrap();
+        assert_eq!(Settings::load(&path).1, Repairs::default());
     }
 
     #[test]
@@ -594,7 +680,7 @@ mod tests {
         std::fs::write(&path, text).unwrap();
         let (settings, repaired) = Settings::load(&path);
         assert_eq!(settings, Settings::default());
-        assert_eq!(repaired.len(), 8);
+        assert_eq!(repaired.standard.len(), 8);
         assert_eq!(settings.charset(), Charset::UTF8);
     }
 

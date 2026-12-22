@@ -172,6 +172,7 @@ fn read_symbols(text: &str, language: &Language) -> Vec<(Symbol, usize)> {
     let lines: Vec<&str> = text.lines().collect();
     outline::of(text, language)
         .into_iter()
+        .filter(Symbol::is_open)
         .map(|symbol| {
             let deep = lines.get(symbol.line).map_or(0, |line| indent(line));
             (symbol, deep)

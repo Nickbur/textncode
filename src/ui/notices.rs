@@ -14,6 +14,8 @@ const MOST: usize = 4;
 pub(crate) enum Offered {
     UndoReplace,
     UndoDiscard,
+    /// The notes this notice closed, by its own number.
+    ReopenNotes(u64),
     ShowUnsaved,
     /// The page of Settings with the terminal.
     Terminal,
@@ -24,7 +26,7 @@ pub(crate) enum Offered {
 impl Offered {
     fn label(self) -> &'static str {
         match self {
-            Offered::UndoReplace | Offered::UndoDiscard => "Undo",
+            Offered::UndoReplace | Offered::UndoDiscard | Offered::ReopenNotes(_) => "Undo",
             Offered::ShowUnsaved => "Show",
             Offered::Terminal => "Settings",
             Offered::Update => super::updates::next_step(),
@@ -76,6 +78,7 @@ impl Workbench {
             Offered::Update => cx.defer(super::updates::go_on),
             Offered::UndoReplace => self.undo_replace(cx),
             Offered::UndoDiscard => self.undo_discard(cx),
+            Offered::ReopenNotes(closing) => self.undo_closing(closing, cx),
             Offered::ShowUnsaved => {
                 let dirty = self.tabs().find(|tab| tab.is_dirty()).map(|tab| tab.id);
                 if let Some(id) = dirty {
