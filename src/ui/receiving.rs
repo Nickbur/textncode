@@ -4,15 +4,90 @@
 
 use super::dialogs::{Dialog, Leave};
 use super::{Workbench, config, open_window, settings_window, workbenches};
-use crate::instance::Wish;
+use crate::instance::{Waiter, Wish};
 use gpui_kit::*;
-use std::path::PathBuf;
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::rc::Rc;
+use std::time::Duration;
 
 /// The window that was used last. While another program is in front, none of
 /// ours is active.
 struct Front(WeakEntity<Workbench>);
 
 impl Global for Front {}
+
+/// A file that has no tab by then gets none.
+const TO_OPEN: Duration = Duration::from_secs(60);
+
+/// How long what other launches ask for waits for a window that can't be
+/// reached: as long as a second launch waits to be heard (`instance::claim`).
+const HOLD: Duration = Duration::from_secs(10);
+
+/// Whether every window can be reached now. While the system holds one (the
+/// menu of its window, or a drag of its frame on Windows) it can't be changed,
+/// and [`workbenches`] passes it over: a file would open in a new window, and
+/// a quit wouldn't ask about that window's unsaved text.
+pub fn all_reachable(cx: &mut App) -> bool {
+    cx.windows()
+        .into_iter()
+        .all(|window| window.update(cx, |_, _, _| ()).is_ok())
+}
+
+/// What other launches ask for waits while a window can't be reached: their
+/// requests stay on the disk until the next look. Never for longer than
+/// [`HOLD`], so a window that stays held up stops nothing for good.
+#[derive(Debug, Default)]
+pub struct Holding(Option<std::time::Instant>);
+
+impl Holding {
+    /// Whether to leave what came for the next look.
+    pub fn waits(&mut self, is_reachable: bool, now: std::time::Instant) -> bool {
+        if is_reachable {
+            self.0 = None;
+            return false;
+        }
+        let since = *self.0.get_or_insert(now);
+        now.duration_since(since) < HOLD
+    }
+}
+
+/// Files another launch waits for, until their tabs are there. Which window
+/// takes a file is decided later, and reading it takes a moment.
+#[derive(Default)]
+struct Awaited(HashMap<PathBuf, Vec<Rc<Waiter>>>);
+
+impl Global for Awaited {}
+
+/// The launch behind `token` goes on when the tabs of these files are closed.
+pub fn expect(paths: &[PathBuf], token: Option<PathBuf>, cx: &mut App) {
+    let Some(waiter) = token.map(Waiter::new) else {
+        return;
+    };
+    for path in paths.iter().filter(|path| !path.is_dir()) {
+        await_file(path, vec![waiter.clone()], cx);
+    }
+    // The window may be closed before the file has its tab.
+    let waiter = Rc::downgrade(&waiter);
+    cx.spawn(async move |cx| {
+        cx.background_executor().timer(TO_OPEN).await;
+        cx.update(|cx| {
+            for waiters in cx.default_global::<Awaited>().0.values_mut() {
+                waiters.retain(|known| !std::ptr::eq(Rc::as_ptr(known), waiter.as_ptr()));
+            }
+        });
+    })
+    .detach();
+}
+
+pub(super) fn await_file(path: &Path, waiters: Vec<Rc<Waiter>>, cx: &mut App) {
+    let awaited = cx.default_global::<Awaited>();
+    awaited
+        .0
+        .entry(path.to_path_buf())
+        .or_default()
+        .extend(waiters);
+}
 
 /// What became of the wish to quit.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -102,13 +177,20 @@ pub(super) fn share(
 
 /// Do what another launch was asked for.
 pub fn receive(wish: Wish, cx: &mut App) -> Option<Quitting> {
+    // macOS puts the window of a program that isn't in front behind the one
+    // that is, the terminal the launch came from; Windows has its own way
+    // (`instance::pass_on_the_front`).
+    if matches!(wish, Wish::Open { .. } | Wish::Compare { .. }) {
+        cx.activate(true);
+    }
     match wish {
         // Started once more, the program opens one more window.
         Wish::Open { paths, .. } if paths.is_empty() => {
             open_window(Vec::new(), cx);
             None
         }
-        Wish::Open { paths, apart } => {
+        Wish::Open { paths, apart, wait } => {
+            expect(&paths, wait, cx);
             let windows = workbenches(cx);
             let places = windows.iter().map(|window| window.read(cx).as_place());
             let places = places.collect();
@@ -122,6 +204,7 @@ pub fn receive(wish: Wish, cx: &mut App) -> Option<Quitting> {
             None
         }
         Wish::Compare { paths, how, wait } => {
+            let wait = wait.map(Waiter::new);
             let windows = workbenches(cx);
             let in_front = front(&windows, cx).and_then(|window| windows.get(window).cloned());
             match in_front {
@@ -185,15 +268,23 @@ pub fn quit(cx: &mut App) -> Quitting {
         window.update(cx, |this, cx| this.ask_before_quitting(cx));
         return Quitting::Asks;
     }
-    for window in windows {
+    write_down(cx);
+    cx.quit();
+    Quitting::Done
+}
+
+/// Write down what every window holds: its tabs and unsaved text, the drafts
+/// of its messages and where it stands. Also when the program is quit past
+/// [`quit`]: from the Dock or the menu of macOS, or when the user logs out.
+pub fn write_down(cx: &mut App) {
+    for window in workbenches(cx) {
         window.update(cx, |this, cx| {
             this.keep_session_now(cx);
             this.keep_drafts(cx);
+            this.put_down_writing(cx);
         });
     }
     super::frame::write(cx);
-    cx.quit();
-    Quitting::Done
 }
 
 /// How many windows there are beside the Settings window.
@@ -206,10 +297,29 @@ pub(super) fn count(cx: &App) -> usize {
 }
 
 impl Workbench {
+    /// A tab is there for a file: a launch that waits for the file waits for
+    /// the tab from now on.
+    pub(super) fn take_waiters(&mut self, id: u64, cx: &mut Context<Self>) {
+        let Some(path) = self.tab(id).and_then(|tab| tab.path()) else {
+            return;
+        };
+        let Some(waiters) = cx
+            .try_global::<Awaited>()
+            .filter(|awaited| awaited.0.contains_key(path))
+            .map(|_| path.to_path_buf())
+            .and_then(|path| cx.global_mut::<Awaited>().0.remove(&path))
+        else {
+            return;
+        };
+        self.waiters.entry(id).or_default().extend(waiters);
+        self.notify("Another program waits until this tab is closed", None, cx);
+    }
+
     /// Remember that this window was used last.
     pub(super) fn came_to_front(&self, window: &Window, cx: &mut Context<Self>) {
         if window.is_window_active() {
             cx.set_global(Front(cx.weak_entity()));
+            super::motion::follow(cx);
             super::frame::used(self.frame, cx);
             self.check_cut(cx);
         }
@@ -262,6 +372,22 @@ mod tests {
             folder: Some(folder.to_path_buf()),
             is_free: false,
         }
+    }
+
+    #[test]
+    fn what_comes_waits_for_a_held_window_a_while_at_most() {
+        let mut holding = Holding::default();
+        let start = std::time::Instant::now();
+        assert!(!holding.waits(true, start));
+        assert!(holding.waits(false, start));
+        assert!(holding.waits(false, start + HOLD / 2));
+        assert!(
+            !holding.waits(false, start + HOLD),
+            "it isn't held up for good"
+        );
+        // Once the window is free, the next hold counts anew.
+        assert!(!holding.waits(true, start + HOLD));
+        assert!(holding.waits(false, start + HOLD * 2));
     }
 
     #[test]

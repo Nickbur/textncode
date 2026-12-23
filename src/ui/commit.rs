@@ -171,6 +171,7 @@ impl Workbench {
             repository.form.kept.clear();
         }
         self.keep_drafts(cx);
+        self.keep_viewed(cx);
         self.keep_session(cx);
     }
 
@@ -257,7 +258,8 @@ impl Workbench {
                     args.push("--no-edit");
                     return git.change(&args);
                 }
-                args.extend(["--file=-", "--cleanup=strip"]);
+                // Not "strip": a typed line that begins with "#" is no comment.
+                args.extend(["--file=-", "--cleanup=whitespace"]);
                 git.change_with(&args, Some(message.as_bytes()))
             },
             move |this, cx| {
@@ -310,10 +312,11 @@ impl Workbench {
         self.change(
             None,
             |git| {
-                let first = git
-                    .read(&["rev-parse", "--verify", "--quiet", "HEAD~1"])
-                    .is_err();
-                if first {
+                // The commit as it was written. A shallow clone hides the parent
+                // of its oldest one, and that must not delete the branch.
+                let written = git.read(&["cat-file", "commit", "HEAD"])?;
+                let mut head = written.lines().take_while(|line| !line.is_empty());
+                if !head.any(|line| line.starts_with("parent ")) {
                     git.change(&["update-ref", "-d", "HEAD"])
                 } else {
                     git.change(&["reset", "--soft", "HEAD~1"])
@@ -342,8 +345,9 @@ impl Workbench {
         let settings = config::settings(cx);
         let flag = settings.pull.flag();
         let push = push_arguments(settings);
-        self.change(
+        self.change_as(
             Some("Syncing"),
+            true,
             move |git| {
                 git.change(&["pull", "--no-edit", flag])?;
                 git.change(&push)
@@ -369,7 +373,16 @@ impl Workbench {
     }
 
     /// Stage or unstage several files, such as those of a folder.
-    pub(super) fn stage_files(&mut self, names: Vec<String>, stage: bool, cx: &mut Context<Self>) {
+    pub(super) fn stage_files(
+        &mut self,
+        mut names: Vec<String>,
+        stage: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if !stage {
+            let old = self.renamed_from(&names);
+            names.extend(old);
+        }
         // Before the first commit there is nothing to restore from.
         let born = self.status().is_some_and(|status| status.commit.is_some());
         self.change(
@@ -378,13 +391,30 @@ impl Workbench {
                 let args: &[&str] = match (stage, born) {
                     (true, _) => &["add"],
                     (false, true) => &["restore", "--staged"],
-                    (false, false) => &["rm", "--cached", "--quiet"],
+                    // Forced, it still leaves the files alone; without that
+                    // git refuses one that was edited after it was staged.
+                    (false, false) => &["rm", "--cached", "--force", "--quiet"],
                 };
                 git.change_files(args, &names)
             },
             |_, _| {},
             cx,
         );
+    }
+
+    /// The names staged renames had before. Unstaging only the new one would
+    /// leave the old file staged as deleted.
+    fn renamed_from(&self, names: &[String]) -> Vec<String> {
+        let staged = self.status().map(|status| status.staged.as_slice());
+        let staged = staged.unwrap_or_default();
+        // The source of a copy has a row of its own when it changed.
+        let has_row = |name: &str| staged.iter().any(|entry| entry.name == name);
+        staged
+            .iter()
+            .filter(|entry| names.contains(&entry.name))
+            .filter_map(|entry| entry.old_name.clone())
+            .filter(|old| !has_row(old))
+            .collect()
     }
 
     /// Files that git has no copy of.
@@ -425,7 +455,12 @@ impl Workbench {
                 if !tracked.is_empty() {
                     git.change_files(&["restore", "--worktree"], &tracked)?;
                 }
-                for (path, _) in &before[..untracked.len()] {
+                for (path, kept) in &before[..untracked.len()] {
+                    // What can't be read can't come back with Undo: it stays.
+                    if let Kept::Unreadable(why) = kept {
+                        ::log::warn!("not deleted, it can't be read: {}: {why}", logged(path));
+                        continue;
+                    }
                     match std::fs::remove_file(path) {
                         Ok(()) => removal::empty_folders(path, &[&git.root, &open]),
                         Err(e) => ::log::warn!("cannot delete {}: {e}", logged(path)),

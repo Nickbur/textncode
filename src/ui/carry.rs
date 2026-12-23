@@ -9,7 +9,8 @@ use super::restore::{kept_tab, open_kept};
 use super::tabs::Content;
 use super::text_tab::{Contents, TextTab};
 use super::versions::Subject;
-use super::{Workbench, frame, show_window};
+use super::{Workbench, frame, receiving, show_window};
+use crate::files::disk::{Stamp, WHOLE};
 use crate::keeping::Unsaved;
 use crate::session::{self, Found, Store};
 use gpui_kit::*;
@@ -38,6 +39,7 @@ enum Cargo {
         source: Source,
     },
     Versions(Subject),
+    Between(session::Branches),
     Run(Cmd),
     Act(Act),
 }
@@ -62,6 +64,12 @@ impl Workbench {
         };
         let folder = self.project.as_ref().map(|project| project.folder.clone());
         let root = self.repository().map(|git| git.root.clone());
+        // A launch that waits for the tab waits for it over there.
+        let waiters = self.waiters.remove(&id).unwrap_or_default();
+        let path = self
+            .tab(id)
+            .and_then(|tab| tab.path())
+            .map(Path::to_path_buf);
         // Nothing is lost by closing it: the text goes along.
         self.close_now(&[id], window, cx);
         let place = self.frame.map(frame::beside);
@@ -72,6 +80,10 @@ impl Workbench {
         show_window(store, place, cx, move |workbench, window, cx| {
             if let Some(folder) = folder {
                 workbench.open_folder(folder, window, cx);
+            }
+            match path {
+                Some(path) if !waiters.is_empty() => receiving::await_file(&path, waiters, cx),
+                _ => workbench.next_done = waiters,
             }
             workbench.take_cargo(cargo, root, window, cx);
         });
@@ -87,11 +99,30 @@ impl Workbench {
             }
             return Ok(Cargo::Huge(Box::new(huge.pack(cx))));
         }
+        // They are compared again over there.
+        match &tab.content {
+            Content::Between(between) => return Ok(Cargo::Between(between.branches.clone())),
+            Content::Folders(folders) => {
+                return Ok(Cargo::Act(Act::Compare(folders.sides.clone())));
+            }
+            Content::Picture(picture) if picture.version.is_some() => {
+                return Err("Open this version from the history over there");
+            }
+            Content::Picture(picture) if tab.path().is_some() => {
+                return Ok(Cargo::Act(Act::Open(picture.path.clone())));
+            }
+            Content::Picture(picture) => {
+                return Ok(Cargo::Act(Act::Preview(picture.path.clone(), false)));
+            }
+            _ => {}
+        }
         if let Some((kept, unsaved)) = kept_tab(tab, true, cx) {
             return Ok(Cargo::Text(Box::new(kept), unsaved));
         }
         Ok(match &tab.content {
-            Content::Huge(_) => unreachable!("it went along with its text"),
+            Content::Huge(_) | Content::Folders(_) | Content::Between(_) | Content::Picture(_) => {
+                unreachable!("they are on their way already")
+            }
             Content::Text(text) if text.waiting.is_some() => {
                 return Err("git waits for this tab; answer it first");
             }
@@ -115,13 +146,16 @@ impl Workbench {
             }
             Content::Merge(_) if tab.is_dirty() => return Err("Save the solved conflicts first"),
             Content::Merge(merge) => Cargo::Act(Act::Merge(merge.name.clone())),
-            Content::Versions(versions) => Cargo::Versions(versions.subject.clone()),
+            Content::Versions(versions) => match versions.outside() {
+                Some(path) => Cargo::Act(Act::HistoryOf(path)),
+                None => Cargo::Versions(versions.subject.clone()),
+            },
             Content::History(_) => Cargo::Run(Cmd::History),
             Content::Reflog(_) => Cargo::Run(Cmd::Reflog),
             Content::Refused(refused) => Cargo::Act(Act::Open(refused.path.clone())),
-            Content::Folders(folders) => Cargo::Act(Act::Compare(folders.sides.clone())),
+
             Content::Pair(pair) if pair.is_dirty() => return Err("Save both sides first"),
-            Content::Pair(pair) => Cargo::Act(Act::Compare(pair.paths())),
+            Content::Pair(pair) => Cargo::Act(Act::CompareGiven(pair.given(cx))),
             Content::Preview(preview) => Cargo::Act(Act::Preview(preview.path.clone(), false)),
         })
     }
@@ -196,6 +230,7 @@ impl Workbench {
                 source,
             } => self.show_diff(&name, old_name, source, false, window, cx),
             Cargo::Versions(subject) => self.show_versions(subject, window, cx),
+            Cargo::Between(branches) => self.compare_branches(branches, window, cx),
             Cargo::Run(cmd) => self.run(cmd, window, cx),
             Cargo::Act(act) => self.act(act, window, cx),
         }
@@ -210,6 +245,20 @@ impl Workbench {
         cx: &mut Context<Self>,
     ) {
         let charset = super::config::settings(cx).charset();
+        // What is put into a text is held whole, like a paste: a file read in
+        // parts (spec 3.2) is opened in a tab of its own instead.
+        let large = paths
+            .iter()
+            .find(|path| Stamp::of(path).is_some_and(|stamp| stamp.size > WHOLE));
+        if let Some(path) = large {
+            let name = crate::files::name_of(path);
+            self.notify(
+                format!("{name} is too large to be put into a text; open it"),
+                None,
+                cx,
+            );
+            return;
+        }
         let read = |path: &Path| match crate::files::disk::read(path, None, charset, false) {
             Ok(loaded) => Ok(loaded.decoded.text),
             Err(_) => Err(crate::files::name_of(path)),

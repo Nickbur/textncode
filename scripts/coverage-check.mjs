@@ -1,7 +1,7 @@
 // The Rust half of the coverage gate (`npm run build`): reads the JSON summary of `cargo llvm-cov` and fails below 80%
-// of the lines and regions of all the code, or below 90% in one of the logic groups: files and text,
-// git, and the project search. Each group counts its files together. Nothing is left out
-// of the count: the window has its off-screen tests.
+// of the lines and regions of all the code, or below 90% in one of the logic groups: text, files, git,
+// the huge files and the notes. Each group counts its files together. Nothing is left out of the count:
+// the window has its off-screen tests.
 //
 //     node scripts/coverage-check.mjs target/llvm-cov-summary.json
 
@@ -17,6 +17,7 @@ export const GROUPS = [
     { name: 'files', files: [/^files\//, /^(session|settings|remembered)\.rs$/], except: [] },
     { name: 'git', files: [/^git\//], except: [] },
     { name: 'huge', files: [/^huge\//, /^(journal|keeping)\.rs$/], except: [] },
+    { name: 'notes', files: [/^notes\//, /^ui\/note_places\.rs$/], except: [] },
 ];
 
 /** A file's path from src/, with forward slashes: `audio/chain.rs`. */

@@ -45,12 +45,22 @@ impl Lines {
     }
 }
 
+/// How a change is drawn.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Tone {
+    Changed,
+    Moved,
+    /// It is there, and the comparison leaves it out.
+    Quiet,
+}
+
 /// Lines that stand beside each other: the same on both sides, or a change.
 #[derive(Debug, PartialEq, Eq)]
 struct Block {
     old: Range<usize>,
     new: Range<usize>,
     changed: bool,
+    tone: Tone,
     /// The row it begins at, in two columns and in one.
     at: [usize; 2],
 }
@@ -80,7 +90,7 @@ impl Block {
 
 /// How the view shows the comparison.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(super) struct Shape {
+pub(crate) struct Shape {
     pub inline: bool,
     /// Nothing is folded.
     pub whole: bool,
@@ -95,10 +105,10 @@ pub(super) struct DiffMap {
 }
 
 impl DiffMap {
-    pub fn new(old: Arc<String>, new: Arc<String>, changes: &[Change]) -> DiffMap {
+    pub fn new(old: Arc<String>, new: Arc<String>, changes: Vec<(Change, Tone)>) -> DiffMap {
         let (old, new) = (Lines::new(old), Lines::new(new));
         let mut blocks: Vec<Block> = Vec::with_capacity(changes.len() * 2 + 1);
-        let mut add = |old: Range<usize>, new: Range<usize>, changed: bool| {
+        let mut add = |old: Range<usize>, new: Range<usize>, tone: Option<Tone>| {
             if old.is_empty() && new.is_empty() {
                 return;
             }
@@ -108,20 +118,21 @@ impl DiffMap {
             blocks.push(Block {
                 old,
                 new,
-                changed,
+                changed: tone.is_some(),
+                tone: tone.unwrap_or(Tone::Quiet),
                 at,
             });
         };
         let (mut old_at, mut new_at) = (0, 0);
-        for change in changes {
-            add(old_at..change.old.start, new_at..change.new.start, false);
-            add(change.old.clone(), change.new.clone(), true);
+        for (change, tone) in changes {
+            add(old_at..change.old.start, new_at..change.new.start, None);
             (old_at, new_at) = (change.old.end, change.new.end);
+            add(change.old, change.new, Some(tone));
         }
         add(
             old_at..old.starts.len().max(old_at),
             new_at..new.starts.len().max(new_at),
-            false,
+            None,
         );
         DiffMap { old, new, blocks }
     }
@@ -449,12 +460,20 @@ fn draw(
     } else {
         ((bounds.left(), half), (bounds.left() + half + gap, half))
     };
-    for block in map.blocks.iter().filter(|block| block.changed) {
+    let colours = |tone: Tone| match tone {
+        Tone::Changed => Some((p.remove, p.add)),
+        Tone::Moved => Some((p.accent, p.accent)),
+        Tone::Quiet => None,
+    };
+    for block in &map.blocks {
+        let Some((gone, come)) = colours(block.tone) else {
+            continue;
+        };
         let start = block.start(inline);
         let below = if inline { block.old.len() } else { 0 };
         let sides = [
-            (left, start, block.old.len(), p.remove),
-            (right, start + below, block.new.len(), p.add),
+            (left, start, block.old.len(), gone),
+            (right, start + below, block.new.len(), come),
         ];
         for ((left, width), start, rows, colour) in sides {
             if rows > 0 {
@@ -466,24 +485,24 @@ fn draw(
     // Where several lines share a pixel, one of them stands for all.
     let every = (LEAST / step).ceil().max(1.) as usize;
     for row in (0..rows).step_by(every) {
-        let changed = map.block_at(row, inline).is_some_and(|(_, b)| b.changed);
+        let tone = map.block_at(row, inline).map(|(_, block)| block.tone);
+        let tone = tone.and_then(colours);
         let (old, new) = map.lines_of(row, inline);
         let sides = [
-            (&map.old, old, left, p.remove),
-            (&map.new, new, right, p.add),
+            (&map.old, old, left, tone.map(|tone| tone.0), false),
+            (&map.new, new, right, tone.map(|tone| tone.1), true),
         ];
-        for (lines, line, (left, width), colour) in sides {
+        for (lines, line, (left, width), colour, is_new) in sides {
             let Some(line) = line else {
                 continue;
             };
             // In one column the same line would be drawn twice.
-            if inline && !changed && colour == p.remove {
+            if inline && colour.is_none() && !is_new && new.is_some() {
                 continue;
             }
-            let ink = if changed {
-                hsla(colour)
-            } else {
-                hsla(p.muted).opacity(0.45)
+            let ink = match colour {
+                Some(colour) => hsla(colour),
+                None => hsla(p.muted).opacity(0.45),
             };
             let margin = px(4.);
             let letters = (f32::from(width - margin * 2.)).max(0.) as usize;
@@ -530,7 +549,8 @@ mod tests {
                 new: 63..63,
             },
         ];
-        DiffMap::new(lines(100), lines(100), &changes)
+        let changes = changes.map(|change| (change, Tone::Changed));
+        DiffMap::new(lines(100), lines(100), changes.into())
     }
 
     #[test]
@@ -572,7 +592,7 @@ mod tests {
             old: 0..0,
             new: 0..5,
         };
-        let map = DiffMap::new(lines(0), lines(5), &[added]);
+        let map = DiffMap::new(lines(0), lines(5), vec![(added, Tone::Changed)]);
         assert_eq!((map.rows(false), map.blocks.len()), (5, 1));
         assert_eq!(map.lines_of(4, false), (None, Some(4)));
         assert_eq!(DiffMap::default().rows(false), 0);

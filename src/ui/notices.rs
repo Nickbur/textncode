@@ -2,6 +2,7 @@
 
 use super::Workbench;
 use super::controls::{icon_button, text_button};
+use super::motion::{From, appear};
 use super::theme::{POPOVER, hsla, palette, u};
 use gpui_kit::*;
 use std::time::Duration;
@@ -14,6 +15,8 @@ const MOST: usize = 4;
 pub(crate) enum Offered {
     UndoReplace,
     UndoDiscard,
+    /// The notes this notice closed, by its own number.
+    ReopenNotes(u64),
     ShowUnsaved,
     /// The page of Settings with the terminal.
     Terminal,
@@ -24,7 +27,7 @@ pub(crate) enum Offered {
 impl Offered {
     fn label(self) -> &'static str {
         match self {
-            Offered::UndoReplace | Offered::UndoDiscard => "Undo",
+            Offered::UndoReplace | Offered::UndoDiscard | Offered::ReopenNotes(_) => "Undo",
             Offered::ShowUnsaved => "Show",
             Offered::Terminal => "Settings",
             Offered::Update => super::updates::next_step(),
@@ -76,6 +79,7 @@ impl Workbench {
             Offered::Update => cx.defer(super::updates::go_on),
             Offered::UndoReplace => self.undo_replace(cx),
             Offered::UndoDiscard => self.undo_discard(cx),
+            Offered::ReopenNotes(closing) => self.undo_closing(closing, cx),
             Offered::ShowUnsaved => {
                 let dirty = self.tabs().find(|tab| tab.is_dirty()).map(|tab| tab.id);
                 if let Some(id) = dirty {
@@ -89,7 +93,7 @@ impl Workbench {
         let p = palette(cx);
         let rows = self.notices.iter().map(|notice| {
             let id = notice.id;
-            div()
+            let row = div()
                 .debug_selector(|| "notice".into())
                 .occlude()
                 .max_w(u(460.))
@@ -116,7 +120,8 @@ impl Workbench {
                 .child(
                     icon_button(format!("notice.{id}"), "close", "Dismiss", cx)
                         .on_click(cx.listener(move |this, _, _, cx| this.dismiss(id, cx))),
-                )
+                );
+            appear(row, ("notice", id), From::Below)
         });
         deferred(
             div()

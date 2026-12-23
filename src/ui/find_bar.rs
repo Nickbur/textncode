@@ -3,6 +3,7 @@
 
 use super::command::Cmd;
 use super::controls::{button, chip, command_button, field, icon_button};
+use super::motion::{From, appear};
 use super::theme::{hsla, palette, tabular_numbers, u};
 use super::{Workbench, config, editing};
 use crate::files::grouped;
@@ -193,6 +194,7 @@ impl Workbench {
             editor.set_cursor_position(position, window, cx);
             editor.set_selected_range(hit, cx);
         });
+        editing::reveal(&editor, cx);
         let query = self.find.query.read(cx).focus_handle(cx);
         window.focus(&query, cx);
     }
@@ -336,7 +338,7 @@ impl Workbench {
         id: u64,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) -> Option<Div> {
+    ) -> Option<AnimationElement<Div>> {
         let find = &self.find;
         let here = self.active_tab().is_some_and(|tab| tab.id == id);
         if !find.open || !here {
@@ -429,22 +431,22 @@ impl Workbench {
             .border_b_1()
             .border_color(hsla(p.line))
             .child(first);
-        Some(bar.when(find.replacing, |bar| {
-            bar.child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(u(6.))
-                    .child(div().w(u(280.)).child(field(&find.with, false, window, cx)))
-                    .child(
-                        button("Replace", cx).on_click(
+        let bar =
+            bar.when(find.replacing, |bar| {
+                bar.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(u(6.))
+                        .child(div().w(u(280.)).child(field(&find.with, false, window, cx)))
+                        .child(button("Replace", cx).on_click(
                             cx.listener(|this, _, window, cx| this.replace_one(window, cx)),
-                        ),
-                    )
-                    .child(button("Replace all", cx).on_click(
-                        cx.listener(|this, _, window, cx| this.replace_every(window, cx)),
-                    )),
-            )
-        }))
+                        ))
+                        .child(button("Replace all", cx).on_click(
+                            cx.listener(|this, _, window, cx| this.replace_every(window, cx)),
+                        )),
+                )
+            });
+        Some(appear(bar, "find-appear", From::Above))
     }
 }

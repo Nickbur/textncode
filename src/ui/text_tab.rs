@@ -4,7 +4,7 @@
 use super::tabs::Content;
 use super::theme::{hsla, palette};
 use super::{Workbench, config};
-use crate::files::disk::{LONG_LINE, Loaded, SaveError, Stamp, Tier};
+use crate::files::disk::{self, LONG_LINE, Loaded, SaveError, Stamp, Tier};
 use crate::git::blame::Source;
 use crate::git::diff::Mark;
 use crate::settings::Settings;
@@ -12,6 +12,8 @@ use crate::text::editorconfig::Rules;
 use crate::text::encoding::Format;
 use crate::text::language::{self, Language};
 use crate::text::outline::Symbol;
+use crate::text::syntax::Role;
+use crate::text::words::Words;
 use crate::text::{lines, tags};
 use gpui_kit::component::input::{
     EditorState, InputEvent, LineDecoration, LineDecorationProvider, OverviewRulerDecoration,
@@ -45,6 +47,8 @@ pub(crate) enum Trouble {
     /// Another program wrote over a file that is read in parts: what nobody
     /// touched here is gone.
     Overwritten,
+    /// A side of a comparison has grown into a file that is read in parts.
+    TooLarge,
 }
 
 impl Trouble {
@@ -55,6 +59,16 @@ impl Trouble {
             SaveError::Failed(why) => Trouble::SaveFailed(why),
         }
     }
+}
+
+/// What stands on the disk under the name of a text.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum OnDisk {
+    /// What was read from there or written to it last.
+    Same,
+    /// Another program wrote something else.
+    Another(Stamp),
+    Gone,
 }
 
 /// Whether a file is indented with spaces, and how wide: what the project asks
@@ -120,6 +134,10 @@ pub(crate) struct TextTab {
     pub first_line: String,
     /// The file in the repository whose old version this is.
     pub version_of: Option<PathBuf>,
+    /// A side of a comparison that has no file.
+    pub is_copy: bool,
+    /// Where the file lies, when a link led to it.
+    pub link: Option<PathBuf>,
     /// Where a long text goes once its lines are wrapped.
     pub scroll_after: Rc<Cell<f64>>,
     /// The setting for wrapping as the editor has it.
@@ -131,6 +149,8 @@ pub(crate) struct TextTab {
     pub size: u64,
     pub spaces: bool,
     pub width: usize,
+    /// The project asks for this way of indenting.
+    pub indent_asked: bool,
     /// What `.editorconfig` asks for on saving.
     pub trim: Option<bool>,
     pub final_newline: Option<bool>,
@@ -146,6 +166,7 @@ pub(crate) struct TextTab {
     /// The text in the index, which the marks are counted against.
     pub base: Option<Arc<String>>,
     pub tints: Tints,
+    pub notes: super::note_marks::Watched,
     pub sheet: super::paint::Sheet,
     pub layer: super::overlay::Layer,
     /// Set by an edit: the marks are out of date.
@@ -155,6 +176,8 @@ pub(crate) struct TextTab {
     pub words: RangeDecorationCollection,
     /// The symbols with the version of the text they were read from.
     pub outline: RefCell<(u64, Symbols)>,
+    /// The same for its words, which are offered while others are typed.
+    pub vocabulary: RefCell<(Option<u64>, Rc<Words>)>,
     /// The tag at the caret and its partner, when they have one name.
     pub linked: Option<Linked>,
     pair: RangeDecorationCollection,
@@ -209,6 +232,28 @@ pub(crate) struct Contents {
     pub lossy: bool,
     /// The name that tells the language of a text without a file.
     pub named_like: Option<PathBuf>,
+}
+
+impl TextTab {
+    /// A copy of a text without a file, as a side of a comparison. It counts
+    /// as saved until somebody types into it.
+    pub fn copied(
+        name: String,
+        text: String,
+        like: Option<PathBuf>,
+        window: &mut Window,
+        cx: &mut Context<Workbench>,
+    ) -> TextTab {
+        let contents = Contents {
+            text,
+            named_like: like,
+            ..Contents::untitled(name, Format::default())
+        };
+        let mut tab = TextTab::new(contents, window, cx);
+        tab.version_of = None;
+        tab.is_copy = true;
+        tab
+    }
 }
 
 impl Contents {
@@ -290,11 +335,16 @@ impl TextTab {
         let events = cx.subscribe_in(&editor, window, Workbench::editor_event);
         let moves = cx.observe(&editor, |this, editor, cx| {
             this.caret_moved(&editor, cx);
+            this.leave_words(&editor, cx);
+            if this.text().is_some_and(|text| text.editor == editor) {
+                this.note_spot(cx);
+            }
             cx.notify();
         });
+        Workbench::lead_names(&editor, cx);
         let tints = Tints::default();
         let sheet = super::paint::sheet();
-        let (hits, words, pair, ruler) = editor.update(cx, |editor, cx| {
+        let (hits, words, pair, ruler, notes) = editor.update(cx, |editor, cx| {
             let shown = if tier == Tier::Full {
                 language
             } else {
@@ -307,9 +357,11 @@ impl TextTab {
                 editor.create_range_decorations_collection(Vec::new(), cx),
                 editor.create_range_decorations_collection(Vec::new(), cx),
                 editor.create_overview_ruler_decorations_collection(Vec::new(), cx),
+                editor.create_overview_ruler_decorations_collection(Vec::new(), cx),
             )
         });
         TextTab {
+            link: contents.path.as_deref().and_then(disk::leads_to),
             path: contents.path,
             name: contents.name,
             first_line: if contents.named_like.is_some() {
@@ -318,6 +370,7 @@ impl TextTab {
                 first_line(&saved)
             },
             version_of: contents.named_like,
+            is_copy: false,
             scroll_after,
             wraps: Cell::new(settings.word_wrap),
             editor,
@@ -328,6 +381,7 @@ impl TextTab {
             size: contents.size,
             spaces,
             width,
+            indent_asked: contents.rules.spaces.is_some() && settings.editorconfig,
             trim: contents.rules.trim.filter(|_| settings.editorconfig),
             final_newline: contents
                 .rules
@@ -341,12 +395,14 @@ impl TextTab {
             waiting: None,
             base: None,
             tints,
+            notes: super::note_marks::Watched::new(notes),
             sheet,
             layer: super::overlay::Layer::default(),
             stale: false,
             hits,
             words,
             outline: RefCell::new((u64::MAX, Rc::default())),
+            vocabulary: RefCell::default(),
             linked: None,
             pair,
             ruler,
@@ -356,14 +412,60 @@ impl TextTab {
         }
     }
 
+    /// Where the file lies, also when a link led to it.
+    pub fn real_path(&self) -> Option<PathBuf> {
+        self.link.clone().or_else(|| self.path.clone())
+    }
+
     pub fn text(&self, cx: &App) -> String {
         self.editor.read(cx).text().to_string()
+    }
+
+    /// What the part of a line at these bytes is, as far as it is colored.
+    pub fn role_at(&self, row: usize, column: usize) -> Option<Role> {
+        let sheet = self.sheet.borrow();
+        let spans = sheet.spans(row).iter();
+        spans
+            .skip_while(|span| span.to <= column)
+            .map(|span| span.role)
+            .next()
     }
 
     /// Compare with the disk; whether the answer is another one than before.
     pub fn look_dirty(&mut self, cx: &App) -> bool {
         let dirty = self.format != self.saved_format || *self.editor.read(cx).text() != self.saved;
         std::mem::replace(&mut self.dirty, dirty) != dirty
+    }
+
+    /// Look whether another program wrote into the file; `None` for a text
+    /// that never was in one. A file that only got another date, as after a
+    /// branch was switched forth and back, is the same.
+    pub fn look_at_disk(&mut self) -> Option<OnDisk> {
+        let (path, stamp) = (self.path.as_deref()?, self.stamp?);
+        let Some(now) = Stamp::of(path) else {
+            return Some(OnDisk::Gone);
+        };
+        if now == stamp {
+            return Some(OnDisk::Same);
+        }
+        let charset = self.saved_format.charset;
+        let is_same = now.size == stamp.size
+            && disk::read(path, Some(charset), charset, true).is_ok_and(|loaded| {
+                loaded.decoded.format.ending == self.saved_format.ending
+                    && self.saved == loaded.decoded.text.as_str()
+            });
+        if is_same {
+            self.stamp = Some(now);
+            return Some(OnDisk::Same);
+        }
+        Some(OnDisk::Another(now))
+    }
+
+    /// The file is another one and the text has unsaved changes: both stay
+    /// until the user has chosen.
+    pub fn is_overtaken(&mut self, now: Stamp) {
+        self.stamp = Some(now);
+        self.trouble = Some(Trouble::ChangedOnDisk);
     }
 
     /// Show the marks in the text and beside the scrollbar.
@@ -586,6 +688,7 @@ impl Workbench {
                 tab.preview &= !tab.is_dirty();
                 self.matches_changed(cx);
                 self.refresh_previews(cx);
+                self.words_typed(editor, cx);
                 self.settle(window, cx);
                 cx.notify();
             }
@@ -593,6 +696,7 @@ impl Workbench {
                 self.pair_focused(editor);
                 self.focused_editor(editor, cx);
             }
+            InputEvent::Blur => self.word_menu = None,
             _ => {}
         }
     }
@@ -600,24 +704,37 @@ impl Workbench {
     /// The settings were changed in some window.
     pub(super) fn settings_changed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let settings = config::settings(cx).clone();
-        for tab in self.text_tabs() {
-            // Everything is wrapped again by this, and a file that is opened
-            // changes the settings, too.
-            let wraps = tab.wraps.replace(settings.word_wrap) != settings.word_wrap;
-            tab.editor.update(cx, |editor, cx| {
-                if wraps {
-                    editor.set_soft_wrap(settings.word_wrap, window, cx);
-                }
-                editor.set_show_whitespaces(settings.show_whitespace, window, cx);
-                editor.set_auto_close(settings.auto_close, window, cx);
-                editor.set_indent_guides(settings.indent_guides, window, cx);
-            });
+        for tab in self.tabs() {
+            // Two compared files stay line beside line, so they never wrap.
+            let is_beside = matches!(tab.content, Content::Pair(_));
+            for text in tab.texts() {
+                // Everything is wrapped again by this, and a file that is
+                // opened changes the settings, too.
+                let wraps =
+                    !is_beside && text.wraps.replace(settings.word_wrap) != settings.word_wrap;
+                text.editor.update(cx, |editor, cx| {
+                    if wraps {
+                        editor.set_soft_wrap(settings.word_wrap, window, cx);
+                    }
+                    editor.set_show_whitespaces(settings.show_whitespace, window, cx);
+                    editor.set_auto_close(settings.auto_close, window, cx);
+                    editor.set_indent_guides(settings.indent_guides, window, cx);
+                });
+            }
         }
         for huge in self.tabs().filter_map(super::tabs::Tab::huge_tab) {
             huge.editor.update(cx, |_, cx| cx.notify());
         }
         self.tree_settings(cx);
         self.repaint_diffs(cx);
+        self.review_order.take();
+        let ids: Vec<u64> = self.tabs().map(|tab| tab.id).collect();
+        for id in ids {
+            self.order_between(id, cx);
+        }
+        if std::mem::replace(&mut self.overlook, settings.overlook) != settings.overlook {
+            self.overlook_again(cx);
+        }
         cx.notify();
     }
 
@@ -630,9 +747,11 @@ impl Workbench {
         }
         for tab in self.tabs() {
             let state = match &tab.content {
-                Content::Diff(diff) => &diff.state,
                 Content::Versions(versions) => &versions.state,
-                _ => continue,
+                _ => match tab.diff() {
+                    Some(diff) => &diff.state,
+                    None => continue,
+                },
             };
             state.update(cx, |state, cx| {
                 state.set_syntax_highlighter(super::paint::diff_painter(look), cx);

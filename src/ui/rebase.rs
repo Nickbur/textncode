@@ -56,6 +56,13 @@ struct Ended {
     step: Option<Step>,
 }
 
+/// A commit in a list of the palette, with what is done with it.
+fn commit_item(commit: log::Commit, note: String, act: fn(String) -> Act) -> Item {
+    Item::new(commit.subject, Choice::Do(act(commit.hash)))
+        .icon("commit")
+        .note(note)
+}
+
 impl Workbench {
     /// Choose the commit to begin with.
     pub(super) fn choose_rebase(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -67,10 +74,20 @@ impl Workbench {
             let commits = log::read_whole(git, &filter).unwrap_or_default();
             let item = |commit: log::Commit| {
                 let note = format!("{}, {}", commit.short(), log::age(commit.time));
-                let act = Act::RebaseFrom(commit.hash);
-                Item::new(commit.subject, Choice::Do(act))
-                    .icon("commit")
-                    .note(note)
+                commit_item(commit, note, Act::RebaseFrom)
+            };
+            commits.into_iter().map(item).collect()
+        });
+    }
+
+    /// Choose a commit of another branch, to make it here as well.
+    pub(super) fn choose_cherry_pick(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.offer_later(Offer::CherryPick, window, cx, |git| {
+            let commits = log::elsewhere(git).unwrap_or_default();
+            let item = |commit: log::Commit| {
+                let age = log::age(commit.time);
+                let note = format!("{}, {}, {age}", commit.short(), commit.author);
+                commit_item(commit, note, Act::CherryPick)
             };
             commits.into_iter().map(item).collect()
         });
@@ -94,7 +111,10 @@ impl Workbench {
     /// The same for what the branch has and `onto` hasn't.
     pub(super) fn rebase_asking(&mut self, onto: String, cx: &mut Context<Self>) {
         self.run_asking(Way::Begin, cx, move |_| {
-            Some(vec!["rebase".into(), "--interactive".into(), onto])
+            let args = ["rebase", "--interactive", git::END_OF_OPTIONS];
+            let mut args: Vec<String> = args.map(String::from).to_vec();
+            args.push(onto);
+            Some(args)
         });
     }
 

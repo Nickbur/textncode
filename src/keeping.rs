@@ -162,8 +162,8 @@ impl State {
         text: Unsaved,
     ) -> anyhow::Result<()> {
         if let Some(known) = written
-            && !known.journal.is_long()
-            && let Some(entries) = known.of.entries(&text)
+            && !known.journal.needs_new()
+            && let Some((entries, typed)) = known.of.entries(&text)
         {
             if entries.is_empty() {
                 return Ok(());
@@ -172,7 +172,7 @@ impl State {
             entries.iter().for_each(|entry| entry.write(&mut bytes));
             match known.journal.append(&bytes) {
                 Ok(()) => {
-                    known.of.take(text);
+                    known.of.take(text, typed);
                     return Ok(());
                 }
                 // Something may be half written: what comes after it would
@@ -219,11 +219,11 @@ fn begin(store: &Store, number: u64, text: Unsaved) -> anyhow::Result<Written> {
 }
 
 impl Of {
-    /// What makes the text that is written into `text`; `None` when it has to
-    /// be written whole.
-    fn entries(&self, text: &Unsaved) -> Option<Vec<Entry>> {
+    /// What makes the text that is written into `text`, with how much of the
+    /// typed text that writes down; `None` when it has to be written whole.
+    fn entries(&self, text: &Unsaved) -> Option<(Vec<Entry>, u64)> {
         match (self, text) {
-            (Of::Whole(old), Unsaved::Whole(new)) => Some(
+            (Of::Whole(old), Unsaved::Whole(new)) => Some((
                 difference(old, new)
                     .map(|(gone, came)| {
                         let text = new.slice(came).to_string();
@@ -231,26 +231,28 @@ impl Of {
                     })
                     .into_iter()
                     .collect(),
-            ),
+                0,
+            )),
             (Of::Parts(original, added), Unsaved::Parts(text, news))
                 if Arc::ptr_eq(original, text.original()) =>
             {
-                let typed = text
-                    .added()
-                    .read(*added..text.added().len(), str::to_string);
+                // The window goes on typing meanwhile: what is written is
+                // counted once, here.
+                let end = text.added().len();
+                let typed = text.added().read(*added..end, str::to_string);
                 let typed = (!typed.is_empty()).then_some(Entry::Added(typed));
                 let news = news.iter().cloned().map(Entry::Changes);
-                Some(typed.into_iter().chain(news).collect())
+                Some((typed.into_iter().chain(news).collect(), end))
             }
             _ => None,
         }
     }
 
-    /// The text is written now.
-    fn take(&mut self, text: Unsaved) {
+    /// The text is written now, of a large one the typed text up to `typed`.
+    fn take(&mut self, text: Unsaved, typed: u64) {
         *self = match text {
             Unsaved::Whole(rope) => Of::Whole(rope),
-            Unsaved::Parts(text, _) => Of::Parts(text.original().clone(), text.added().len()),
+            Unsaved::Parts(text, _) => Of::Parts(text.original().clone(), typed),
         };
     }
 }

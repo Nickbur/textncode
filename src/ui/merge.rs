@@ -3,11 +3,14 @@
 //! its markers, an editor like any other; the buttons take a side for the
 //! conflict they stand at.
 
+use super::act::Act;
 use super::controls::{button, chip, drawing, icon_button, inactive, main_button};
+use super::dialogs::{Dialog, Question};
 use super::tabs::Content;
 use super::text_tab::Tints;
 use super::theme::{hsla, mono, palette, tabular_numbers, u};
 use super::{Workbench, config, editing};
+use crate::files::disk::{self, Stamp};
 use crate::git::diff::{self, Mark};
 use crate::text::encoding::{self, Charset, Format};
 use crate::text::language::{self, Language};
@@ -100,7 +103,19 @@ pub(crate) struct MergeTab {
     /// Three files compared outside git (spec 18.5): where the result goes,
     /// and the names of the left, the right and the base.
     pub target: Option<(PathBuf, [String; 3])>,
+    /// The file the result goes to, as it was when it was read or written.
+    stamp: Option<Stamp>,
     _subscriptions: Vec<Subscription>,
+}
+
+impl MergeTab {
+    /// Where the result goes.
+    fn path(&self) -> PathBuf {
+        match &self.target {
+            Some((target, _)) => target.clone(),
+            None => super::project::under(&self.root, &self.name),
+        }
+    }
 }
 
 /// The three versions git keeps in the index during a merge.
@@ -109,6 +124,15 @@ struct Versions {
     ours: String,
     theirs: String,
     file: encoding::Decoded,
+}
+
+/// The text of a file, if it can be written back as it was. git puts no
+/// markers into a picture, and saving one as a text would break it.
+fn whole_text(bytes: &[u8]) -> Option<encoding::Decoded> {
+    if encoding::is_binary(bytes) {
+        return None;
+    }
+    Some(encoding::decode(bytes, Charset::UTF8)).filter(|file| !file.lossy)
 }
 
 impl Workbench {
@@ -130,14 +154,19 @@ impl Workbench {
         let reading = cx.background_spawn({
             let name = name.clone();
             async move {
-                let bytes = std::fs::read(&path).ok()?;
-                let file = encoding::decode(&bytes, Charset::UTF8);
+                let Ok(bytes) = std::fs::read(&path) else {
+                    // Deleted on one side: there is no file to merge into.
+                    return Err("One side deleted this file: choose Ours or Theirs in the list");
+                };
+                let Some(file) = whole_text(&bytes) else {
+                    return Err("Not a text file: choose Ours or Theirs in the list");
+                };
                 let version = |stage: &str| {
                     git.file_at(stage, &name)
                         .map(|bytes| encoding::decode_as(&bytes, file.format.charset, false).text)
                         .unwrap_or_default()
                 };
-                Some(Versions {
+                Ok(Versions {
                     base: version(":1"),
                     ours: version(":2"),
                     theirs: version(":3"),
@@ -148,13 +177,8 @@ impl Workbench {
         cx.spawn_in(window, async move |this, cx| {
             let versions = reading.await;
             let _ = this.update_in(cx, |this, window, cx| match versions {
-                Some(versions) => this.add_merge(name, versions, None, window, cx),
-                // Deleted on one side: there is no file to merge into.
-                None => this.notify(
-                    "One side deleted this file: choose Ours or Theirs in the list",
-                    None,
-                    cx,
-                ),
+                Ok(versions) => this.add_merge(name, versions, None, window, cx),
+                Err(why) => this.notify(why, None, cx),
             });
         })
         .detach();
@@ -175,8 +199,10 @@ impl Workbench {
         let reading = cx.background_spawn({
             let names = names.clone();
             async move {
-                let read = |path: &Path| -> Option<encoding::Decoded> {
-                    Some(encoding::decode(&std::fs::read(path).ok()?, Charset::UTF8))
+                let read = |path: &Path| -> Result<encoding::Decoded, &'static str> {
+                    let bytes =
+                        std::fs::read(path).map_err(|_| "One of the three files can't be read")?;
+                    whole_text(&bytes).ok_or("One of the three files is not a text file")
                 };
                 let (left, right, base) = (read(&left)?, read(&right)?, read(&base)?);
                 let (text, _) = crate::text::three::merged(
@@ -190,7 +216,7 @@ impl Workbench {
                     },
                 );
                 let format = left.format;
-                Some(Versions {
+                Ok::<_, &'static str>(Versions {
                     base: base.text,
                     ours: left.text,
                     theirs: right.text,
@@ -205,13 +231,13 @@ impl Workbench {
         cx.spawn_in(window, async move |this, cx| {
             let versions = reading.await;
             let _ = this.update_in(cx, |this, window, cx| match versions {
-                Some(versions) => {
+                Ok(versions) => {
                     let name = crate::files::name_of(&target);
                     this.add_merge(name, versions, Some((target, names)), window, cx);
                 }
-                None => {
+                Err(why) => {
                     this.let_waiting_go();
-                    this.notify("One of the three files can't be read", None, cx);
+                    this.notify(why, None, cx);
                 }
             });
         })
@@ -292,8 +318,10 @@ impl Workbench {
             dirty: false,
             incoming,
             target,
+            stamp: None,
             _subscriptions: vec![typed],
         };
+        tab.stamp = Stamp::of(&tab.path());
         tab.count(&versions.file.text);
         self.add(Content::Merge(Box::new(tab)), false, window, cx);
         self.show_conflict(window, cx);
@@ -389,6 +417,9 @@ impl Workbench {
             editor.set_selected_range(start..end, cx);
             editor.replace(new, window, cx);
         });
+        // The editor tells of its change only later, and what follows must not
+        // look for conflicts in lines that are gone.
+        self.merge_changed(&result, cx);
         if super::config::settings(cx).next_conflict {
             self.show_conflict(window, cx);
         }
@@ -398,16 +429,32 @@ impl Workbench {
         let Some(Content::Merge(merge)) = self.tab(id).map(|tab| &tab.content) else {
             return false;
         };
-        let path = match &merge.target {
-            Some((target, _)) => target.clone(),
-            None => super::project::under(&merge.root, &merge.name),
-        };
+        let path = merge.path();
+        if Stamp::of(&path).is_some_and(|now| Some(now) != merge.stamp) {
+            let name = crate::files::name_of(&path);
+            let question = Question {
+                title: "Write over the file".into(),
+                text: format!(
+                    "Another program changed {name} since it was opened here. The result takes the place of what it wrote."
+                ),
+                items: Vec::new(),
+                accept: "Write over it",
+                typed: None,
+                danger: true,
+                tick: None,
+                other: None,
+                then: Act::SaveMergeOver(id),
+            };
+            self.show_dialog(Dialog::Ask(Box::new(question)), cx);
+            return false;
+        }
         let text = merge.result.read(cx).text().to_string();
-        let saved = crate::files::disk::save(&path, &text, merge.format);
+        let saved = disk::save(&path, &text, merge.format);
         match saved {
-            Ok(_) => {
+            Ok(stamp) => {
                 if let Some(Content::Merge(merge)) = self.tab_mut(id).map(|tab| &mut tab.content) {
                     merge.dirty = false;
+                    merge.stamp = Some(stamp);
                 }
                 self.reread_files(cx);
                 cx.notify();
@@ -421,12 +468,20 @@ impl Workbench {
         }
     }
 
+    /// The user has seen that the file is another one and wants the result.
+    pub(super) fn save_merge_over(&mut self, id: u64, cx: &mut Context<Self>) {
+        if let Some(Content::Merge(merge)) = self.tab_mut(id).map(|tab| &mut tab.content) {
+            merge.stamp = Stamp::of(&merge.path());
+        }
+        self.save_merge(id, cx);
+    }
+
     /// Save the result, tell git that the file is done and close the tab.
     fn finish_merge(&mut self, id: u64, window: &mut Window, cx: &mut Context<Self>) {
         let Some(Content::Merge(merge)) = self.tab(id).map(|tab| &tab.content) else {
             return;
         };
-        let name = merge.name.clone();
+        let (root, name) = (merge.root.clone(), merge.name.clone());
         if !merge.conflicts.is_empty() {
             self.notify("Some conflicts are left in the result", None, cx);
             return;
@@ -440,6 +495,8 @@ impl Workbench {
         }
         if self.save_merge(id, cx) {
             self.close_now(&[id], window, cx);
+            // Closing turned the window to the repository of the next tab.
+            self.aim_at(&root, cx);
             self.show_changes(cx);
             self.stage_files(vec![name], true, cx);
         }

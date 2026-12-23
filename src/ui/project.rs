@@ -7,6 +7,7 @@
 
 use super::changes::CommitForm;
 use super::tabs::{Content, Tab};
+use super::working::Busy;
 use super::{Section, Workbench, config};
 use crate::files::disk::Kept;
 use crate::files::nesting::Nesting;
@@ -50,8 +51,9 @@ pub(crate) struct Repository {
     /// By the name in the repository.
     pub marks: HashMap<String, Change>,
     pub form: CommitForm,
+    pub reviewed: super::reviewing::Reviewed,
     /// Counts the looks at it, so a slow one doesn't replace a newer.
-    looks: u64,
+    pub looks: u64,
 }
 
 pub(crate) struct Project {
@@ -173,6 +175,13 @@ impl Workbench {
             .find(|repository| repository.git.root == root)
     }
 
+    pub(super) fn repository_mut(&mut self, root: &Path) -> Option<&mut Repository> {
+        let repositories = &mut self.project.as_mut()?.repositories;
+        repositories
+            .iter_mut()
+            .find(|repository| repository.git.root == root)
+    }
+
     /// Make a repository the current one.
     pub(super) fn aim(&mut self, index: usize, cx: &mut Context<Self>) {
         if let Some(project) = &mut self.project
@@ -217,6 +226,7 @@ impl Workbench {
             Content::Reflog(reflog) => Some(reflog.root.clone()),
             Content::Merge(merge) => Some(merge.root.clone()),
             Content::Versions(versions) => Some(versions.root.clone()),
+            Content::Between(between) => Some(between.root.clone()),
             _ => tab.path().map(Path::to_path_buf),
         });
         if let Some(place) = place {
@@ -319,6 +329,8 @@ impl Workbench {
         self.watch_folder(&folder);
         self.find_repositories(cx);
         self.list_files(cx);
+        self.refresh_note_places(cx);
+        cx.defer(Workbench::tell_shown_folders);
         self.settle(window, cx);
         cx.notify();
     }
@@ -326,6 +338,7 @@ impl Workbench {
     pub(super) fn close_folder(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.project = None;
         self.watch = None;
+        cx.defer(Workbench::tell_shown_folders);
         self.search.clear();
         for tab in self.tabs_mut() {
             if let Content::Text(text) = &mut tab.content {
@@ -366,7 +379,7 @@ impl Workbench {
         let Some(folder) = self.project.as_ref().map(|project| project.folder.clone()) else {
             return;
         };
-        if self.git_missing {
+        if self.git_unfit.is_some() {
             return;
         }
         let above = config::settings(cx).parent_repository;
@@ -403,13 +416,14 @@ impl Workbench {
             let repository = match old {
                 Some(index) => known.swap_remove(index),
                 None => {
-                    let draft = crate::remembered::of(&data, &git.root).draft;
+                    let notes = crate::remembered::of(&data, &git.root);
                     if !first {
                         project.chosen.insert(git.root.clone());
                     }
                     Repository {
                         name: git.name(),
-                        form: CommitForm::new(&git.root, draft, window, cx),
+                        form: CommitForm::new(&git.root, notes.draft, window, cx),
+                        reviewed: super::reviewing::Reviewed::of(notes.viewed),
                         git,
                         status: None,
                         refs: Refs::default(),
@@ -430,6 +444,7 @@ impl Workbench {
             project.chosen = there;
         }
         project.current = 0;
+        self.review_order.take();
         self.set_current(&before);
         if first {
             self.aim_at_tab(cx);
@@ -472,6 +487,9 @@ impl Workbench {
         for (index, one) in asked.into_iter().enumerate() {
             turns[index % AT_ONCE].push(one);
         }
+        for (git, _) in turns.iter().flatten() {
+            self.begin_busy(Busy::Reading, &git.root, cx);
+        }
         for turn in turns.into_iter().filter(|turn| !turn.is_empty()) {
             cx.spawn(async move |this, cx| {
                 for (git, number) in turn {
@@ -482,10 +500,11 @@ impl Workbench {
                             (status, Refs::read(&git).unwrap_or_default())
                         })
                         .await;
-                    if this
-                        .update(cx, |this, cx| this.seen(&root, number, seen, cx))
-                        .is_err()
-                    {
+                    let seen = this.update(cx, |this, cx| {
+                        this.end_busy(Busy::Reading, &root, cx);
+                        this.seen(&root, number, seen, cx);
+                    });
+                    if seen.is_err() {
                         return;
                     }
                 }
@@ -540,6 +559,9 @@ impl Workbench {
         }
         self.in_window(cx, Self::leave_messages);
         self.read_bases(cx);
+        self.review_order.take();
+        self.refresh_viewed(root, cx);
+        self.keep_uncommitted(root, cx);
         self.refresh_changes(root, moved, cx);
         cx.notify();
     }
@@ -661,6 +683,7 @@ impl Workbench {
             Content::Reflog(reflog) => reflog.root == root,
             Content::Merge(merge) => merge.root == root,
             Content::Versions(versions) => versions.root == root,
+            Content::Between(between) => between.root == root,
             _ => false,
         }
     }
@@ -674,11 +697,27 @@ impl Workbench {
         done: impl FnOnce(&mut Self, &mut Context<Self>) + 'static,
         cx: &mut Context<Self>,
     ) {
+        self.change_as(label, false, work, done, cx);
+    }
+
+    /// The same, and with `remote` the work talks to a server: the sync
+    /// buttons of the repository turn meanwhile.
+    pub(super) fn change_as(
+        &mut self,
+        label: Option<&'static str>,
+        remote: bool,
+        work: impl FnOnce(&Git) -> git::Result<String> + Send + 'static,
+        done: impl FnOnce(&mut Self, &mut Context<Self>) + 'static,
+        cx: &mut Context<Self>,
+    ) {
         let Some(git) = self.repository().cloned() else {
             return;
         };
         if self.is_git_waiting(&git.root, cx) {
             return;
+        }
+        if remote {
+            self.begin_busy(Busy::Remote, &git.root, cx);
         }
         let several = self.repositories().len() > 1;
         let job = label.map(|label| {
@@ -700,6 +739,9 @@ impl Workbench {
         cx.spawn(async move |this, cx| {
             let (result, clash) = working.await;
             let _ = this.update(cx, |this, cx| {
+                if remote {
+                    this.end_busy(Busy::Remote, &root, cx);
+                }
                 let stopped = job.is_some_and(|job| {
                     this.done_working(&job, cx);
                     job.is_stopped()

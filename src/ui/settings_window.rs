@@ -11,6 +11,7 @@ use crate::assets::LOGO;
 use crate::config::{PRODUCT_NAME, folders_path, sessions_dir};
 use crate::files::disk::reason;
 use crate::files::{human_size, name_of};
+use crate::git::Unfit;
 use crate::session::Store;
 use crate::settings::{
     Appearance, Every, FETCH_INTERVALS, FONT_SIZES, MergeMode, PullMode, SCALES, Settings,
@@ -87,8 +88,9 @@ enum Control {
     Theme,
     Recovery,
     TryTerminal,
-    /// text\ncode as git difftool and mergetool (spec 18.6).
-    GitTool,
+    /// text\ncode as git difftool and mergetool (spec 18.6), or as the editor
+    /// git opens for messages (spec 3.8).
+    GitTold(Told),
     /// What is known about a newer version.
     Updates,
 }
@@ -240,6 +242,13 @@ const fn row(page: Page, label: &'static str, about: &'static str, control: Cont
     }
 }
 
+/// The wheel zooms with the key that stands for Ctrl on each system.
+const WHEEL_ZOOM: &str = if cfg!(target_os = "macos") {
+    "Cmd and the wheel change the text size"
+} else {
+    "Ctrl and the wheel change the text size"
+};
+
 #[rustfmt::skip]
 const SETTINGS: &[Setting] = &[
     row(Page::Appearance, "Theme", "System follows the operating system", Control::Theme),
@@ -250,7 +259,7 @@ const SETTINGS: &[Setting] = &[
     row(Page::Editor, "Font", "The first one that this computer has", Control::Text(|s| &mut s.font)),
     row(Page::Editor, "Text size", "The text of files and diffs", Control::Choice(Choice::FontSize)),
     row(Page::Editor, "Line height", "From one line to the next", Control::Choice(Choice::LineHeight)),
-    row(Page::Editor, "Zoom with the wheel", "Ctrl and the wheel change the text size", Control::Switch(|s| &mut s.wheel_zoom)),
+    row(Page::Editor, "Zoom with the wheel", WHEEL_ZOOM, Control::Switch(|s| &mut s.wheel_zoom)),
     row(Page::Editor, "Word wrap", "Long lines go on below instead of past the edge", Control::Switch(|s| &mut s.word_wrap)),
     row(Page::Editor, "Minimap", "The whole file small at the right", Control::Switch(|s| &mut s.minimap)),
     row(Page::Editor, "Indent guides", "Thin lines between the levels", Control::Switch(|s| &mut s.indent_guides)),
@@ -265,13 +274,15 @@ const SETTINGS: &[Setting] = &[
     row(Page::Editor, "Smooth scrolling and caret", "Off when the system asks for less motion", Control::Switch(|s| &mut s.smooth)),
     row(Page::Editor, "Close brackets and quotes", "Typing one adds the other", Control::Switch(|s| &mut s.auto_close)),
     row(Page::Editor, "Edit both HTML tags", "The closing tag follows the opening one", Control::Switch(|s| &mut s.linked_tags)),
+    row(Page::Editor, "Offer words while typing", "Those of the open files; Tab takes one", Control::Switch(|s| &mut s.offer_words)),
     row(Page::Editor, "Indent with spaces", "Off means a tab; a file's own indent goes first", Control::Switch(|s| &mut s.spaces)),
     row(Page::Editor, "Indent width", "For files that don't show one", Control::Choice(Choice::TabWidth)),
     row(Page::Editor, "Respect .editorconfig", "Indent, trimming and the last line from the project", Control::Switch(|s| &mut s.editorconfig)),
     row(Page::Editor, "Simplify large files", "No colors above 4 MB. Files above 32 MB never have them", Control::Switch(|s| &mut s.simplify_large)),
 
     row(Page::Files, "Bring back unsaved tabs", "After quitting and after a crash", Control::Switch(|s| &mut s.restore_unsaved)),
-    row(Page::Files, "Kept between two runs", "Unsaved text, messages of commits nobody made, old searches", Control::Recovery),
+    row(Page::Files, "Keep earlier versions", "Of files that are not committed yet, for two weeks; they are in the history of the file", Control::Switch(|s| &mut s.keep_versions)),
+    row(Page::Files, "Kept between two runs", "Unsaved text, earlier versions, messages of commits nobody made, marks of viewed files, old searches", Control::Recovery),
     row(Page::Files, "Start with an empty tab", "When there is nothing to bring back", Control::Switch(|s| &mut s.start_empty)),
     row(Page::Files, "Trim trailing spaces on save", "Where .editorconfig says nothing", Control::Switch(|s| &mut s.trim_on_save)),
     row(Page::Files, "Tabs to spaces on save", "In files that are indented with spaces", Control::Switch(|s| &mut s.spaces_on_save)),
@@ -292,6 +303,7 @@ const SETTINGS: &[Setting] = &[
     row(Page::Search, "Match case", "A capital letter in the query does it too", Control::Switch(|s| &mut s.search_case)),
     row(Page::Search, "Regular expressions", "How a new window starts", Control::Switch(|s| &mut s.search_regex)),
     row(Page::Search, "Search unsaved text", "Open tabs as they are, not as they were saved", Control::Switch(|s| &mut s.search_unsaved)),
+    row(Page::Search, "Lines around a match", "Two above it and two below, in the results of a project", Control::Switch(|s| &mut s.search_around)),
     row(Page::Search, "Stop after", "Matches in one search of a project", Control::Choice(Choice::Cap)),
 
     row(Page::Git, "Commit everything", "When nothing is staged", Control::Switch(|s| &mut s.commit_all)),
@@ -303,11 +315,15 @@ const SETTINGS: &[Setting] = &[
     row(Page::Git, "Prune on fetch", "Remote branches that are gone from the server go here too", Control::Switch(|s| &mut s.prune)),
     row(Page::Git, "Prune tags as well", "Deletes every tag the server doesn't have, your own unsent ones too", Control::Switch(|s| &mut s.prune_tags)),
     row(Page::Git, "Look in the folders above", "A folder inside a repository shows that repository", Control::Switch(|s| &mut s.parent_repository)),
+    row(Page::Git, "Leave out spaces", "Changes of spaces and tabs alone don't show in comparisons", Control::Switch(|s| &mut s.overlook.spaces)),
+    row(Page::Git, "Leave out blank lines", "The same for lines without text", Control::Switch(|s| &mut s.overlook.blank)),
+    row(Page::Git, "Color moved blocks", "Lines that only moved have a color of their own", Control::Switch(|s| &mut s.overlook.moved)),
     row(Page::Git, "Go to the next conflict", "After one is solved", Control::Switch(|s| &mut s.next_conflict)),
     row(Page::Git, "Delete unmerged branches", "How the question about a branch starts", Control::Switch(|s| &mut s.force_branch)),
     row(Page::Git, "Ask before discarding", "Undo brings them back until the window closes", Control::Switch(|s| &mut s.confirm_discard)),
     row(Page::Git, "Type the branch for a hard reset", "When it would leave commits behind", Control::Switch(|s| &mut s.typed_reset)),
-    row(Page::Git, "Use for git difftool and mergetool", "Writes text\\ncode into the global settings of git", Control::GitTool),
+    row(Page::Git, "Use for git difftool and mergetool", "Writes text\\ncode into the global settings of git", Control::GitTold(Told::Tool)),
+    row(Page::Git, "Edit messages of git here", "For git in a terminal: writes text\\ncode into its global settings as the editor", Control::GitTold(Told::Editor)),
 
     row(Page::Compare, "Leave out of folders", "Besides what .gitignore leaves out", Control::Text(|s| &mut s.compare_leave_out)),
     row(Page::Compare, "Folders by size and date", "Quick, without reading the files", Control::Switch(|s| &mut s.compare_quick)),
@@ -342,8 +358,10 @@ pub(super) struct SettingsWindow {
     said: Option<String>,
     /// The next press deletes what is kept.
     clearing: bool,
+    /// How much is kept between two runs, once that is counted.
+    kept: Option<u64>,
     /// The lines for git are shown; the next press writes them.
-    tooling: bool,
+    telling: Option<Told>,
     /// The section the next press sets back.
     resetting: Option<Page>,
     scroll: ScrollHandle,
@@ -354,10 +372,20 @@ pub(super) struct SettingsWindow {
     _subscriptions: Vec<Subscription>,
 }
 
-/// What git is told: the keys of its global settings and their values. git
-/// runs the commands through its shell, so the path has forward slashes.
-fn tool_lines(exe: &std::path::Path) -> Vec<(String, String)> {
+/// What git is told to do with this program.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Told {
+    Tool,
+    Editor,
+}
+
+/// The keys of the global settings of git and their values. git runs the
+/// commands through its shell, so the path has forward slashes.
+fn git_lines(told: Told, exe: &std::path::Path) -> Vec<(String, String)> {
     let exe = exe.display().to_string().replace('\\', "/");
+    if told == Told::Editor {
+        return vec![("core.editor".into(), format!("\"{exe}\" --wait"))];
+    }
     [
         ("diff.tool", "textncode".to_string()),
         (
@@ -376,9 +404,21 @@ fn tool_lines(exe: &std::path::Path) -> Vec<(String, String)> {
     .collect()
 }
 
+/// What stands there, when it is another program.
+fn read_from_git(key: &str, place: &[String]) -> Option<String> {
+    let read = std::process::Command::new("git")
+        .arg("config")
+        .args(place)
+        .args(["--get", key])
+        .output()
+        .ok()?;
+    let value = String::from_utf8_lossy(&read.stdout).trim().to_string();
+    (!value.is_empty() && !value.contains("textncode")).then_some(value)
+}
+
 /// Write the lines with git itself, to `place`: its global settings, or a file
 /// of a test's own.
-fn write_tool(lines: &[(String, String)], place: &[String]) -> Result<(), String> {
+fn write_to_git(lines: &[(String, String)], place: &[String]) -> Result<(), String> {
     for (key, value) in lines {
         let done = std::process::Command::new("git")
             .arg("config")
@@ -483,12 +523,14 @@ impl SettingsWindow {
         let lost = cx.on_focus_lost(window, |this, window, cx| window.focus(&this.focus, cx));
         subscriptions.push(lost);
         filter.update(cx, |input, cx| input.focus(window, cx));
+        Self::count_kept(cx);
         SettingsWindow {
+            kept: None,
             focus: cx.focus_handle(),
             filter,
             recording: None,
             said: None,
-            tooling: false,
+            telling: None,
             clearing: false,
             resetting: None,
             scroll: ScrollHandle::new(),
@@ -513,12 +555,13 @@ impl SettingsWindow {
     }
 
     /// The first press shows the lines, the second one writes them.
-    fn use_for_git(&mut self, cx: &mut Context<Self>) {
-        self.tooling = !self.tooling;
-        if self.tooling {
+    fn tell_git(&mut self, told: Told, cx: &mut Context<Self>) {
+        if self.telling != Some(told) {
+            self.telling = Some(told);
             cx.notify();
             return;
         }
+        self.telling = None;
         let exe = std::env::current_exe().unwrap_or_default();
         // A test must not change the settings of the computer it runs on.
         let place = if cfg!(test) {
@@ -527,9 +570,14 @@ impl SettingsWindow {
         } else {
             vec!["--global".to_string()]
         };
-        self.said = Some(match write_tool(&tool_lines(&exe), &place) {
-            Ok(()) => "git difftool and git mergetool open text\\ncode now".into(),
-            Err(why) => format!("git refused: {why}"),
+        let editor = read_from_git("core.editor", &place);
+        self.said = Some(match (write_to_git(&git_lines(told, &exe), &place), told) {
+            (Ok(()), Told::Tool) => "git difftool and git mergetool open text\\ncode now".into(),
+            (Ok(()), Told::Editor) => match editor {
+                Some(before) => format!("git opens text\\ncode for messages now, and not {before}"),
+                None => "git opens text\\ncode for messages now".into(),
+            },
+            (Err(why), _) => format!("git refused: {why}"),
         });
         cx.notify();
     }
@@ -598,8 +646,27 @@ impl SettingsWindow {
         self.clearing = !self.clearing;
         if !self.clearing {
             super::clear_kept(cx);
+            Self::count_kept(cx);
         }
         cx.notify();
+    }
+
+    /// Off the main thread: the copies may be in use, and there can be many.
+    fn count_kept(cx: &mut Context<Self>) {
+        let data = config::shared(cx).read(cx).data.clone();
+        let shelf = config::shelf(cx);
+        let counting = cx.background_spawn(async move {
+            let notes = std::fs::metadata(folders_path(&data)).map_or(0, |meta| meta.len());
+            Store::size(&sessions_dir(&data)) + notes + shelf.open().size()
+        });
+        cx.spawn(async move |this, cx| {
+            let kept = counting.await;
+            let _ = this.update(cx, |this, cx| {
+                this.kept = Some(kept);
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     /// The first press asks, the second one does it.
@@ -811,8 +878,9 @@ impl SettingsWindow {
                 .child(field(&self.fields[&index], false, window, cx))
                 .into_any_element(),
             Control::Updates => super::updates::row(cx).into_any_element(),
-            Control::GitTool => {
-                let lines = tool_lines(&std::env::current_exe().unwrap_or_default());
+            Control::GitTold(told) => {
+                let is_asked = self.telling == Some(told);
+                let lines = git_lines(told, &std::env::current_exe().unwrap_or_default());
                 let shown = lines
                     .iter()
                     .map(|(key, value)| div().child(format!("git config --global {key} {value}")));
@@ -827,16 +895,17 @@ impl SettingsWindow {
                     .gap(u(4.))
                     .child(
                         button(
-                            if self.tooling {
+                            if is_asked {
                                 "Press again to write"
                             } else {
                                 "Use text\\ncode"
                             },
                             cx,
                         )
-                        .on_click(cx.listener(|this, _, _, cx| this.use_for_git(cx))),
+                        .debug_selector(move || format!("git.{told:?}"))
+                        .on_click(cx.listener(move |this, _, _, cx| this.tell_git(told, cx))),
                     )
-                    .when(self.tooling, |column| {
+                    .when(is_asked, |column| {
                         column.child(
                             div()
                                 .debug_selector(|| "git-tool.lines".into())
@@ -855,9 +924,7 @@ impl SettingsWindow {
                 .on_click(cx.listener(|this, _, _, cx| this.try_terminal(cx)))
                 .into_any_element(),
             Control::Recovery => {
-                let data = &config::shared(cx).read(cx).data;
-                let notes = std::fs::metadata(folders_path(data)).map_or(0, |meta| meta.len());
-                let size = Store::size(&sessions_dir(data)) + notes;
+                let size = self.kept.map(human_size).unwrap_or_default();
                 let label = if self.clearing {
                     "Press again to clear"
                 } else {
@@ -867,7 +934,7 @@ impl SettingsWindow {
                     .flex()
                     .items_center()
                     .gap(u(12.))
-                    .child(div().text_color(hsla(p.muted)).child(human_size(size)))
+                    .child(div().text_color(hsla(p.muted)).child(size))
                     .child(
                         button(label, cx)
                             .tooltip(hint("What the open windows show stays"))
@@ -972,7 +1039,7 @@ fn reset(settings: &mut Settings, page: Page) {
             }
             Control::Text(words) => words(settings).clone_from(words(&mut standard)),
             Control::Theme => settings.appearance = standard.appearance,
-            Control::Recovery | Control::TryTerminal | Control::GitTool | Control::Updates => {}
+            Control::Recovery | Control::TryTerminal | Control::GitTold(_) | Control::Updates => {}
         }
     }
 }
@@ -1023,7 +1090,11 @@ fn in_repository(file: &str) -> String {
 fn about(cx: &App) -> Div {
     let p = palette(cx);
     let data = config::shared(cx).read(cx).data.clone();
-    let git = crate::git::version().map_or_else(|| "not found".into(), |v| format!("git {v}"));
+    let git = match (crate::git::unfit(), crate::git::version()) {
+        (Some(Unfit::Old(version)), _) => format!("git {version}, too old"),
+        (_, Some(version)) => format!("git {version}"),
+        (_, None) => "git not found".into(),
+    };
     let name = div()
         .text_size(u(18.))
         .font_family(mono(cx))

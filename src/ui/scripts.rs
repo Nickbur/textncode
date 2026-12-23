@@ -2,8 +2,9 @@
 //! sidebar and the buttons beside the scripts of an open `package.json`.
 
 use super::act::Act;
+use super::change_rows::arrow;
 use super::command::Do;
-use super::controls::{button, drawing, field, file_icon, hint, icon_button, lit, match_style};
+use super::controls::{button, field, file_icon, hint, icon_button, lit, match_style};
 use super::files_view::{SEARCH_HERE, TERMINAL_HERE};
 use super::notices::Offered;
 use super::tabs::Target;
@@ -265,11 +266,7 @@ impl Workbench {
                     return div().into_any_element();
                 };
                 let (path, menu_path) = (package.path.clone(), package.path.clone());
-                let arrow = if *open {
-                    "chevron-down"
-                } else {
-                    "chevron-right"
-                };
+                let open = *open;
                 line(format!("package.{}", package.name))
                     .pl(u(8.))
                     .on_click(cx.listener(move |this, _, _, cx| {
@@ -284,7 +281,7 @@ impl Workbench {
                             package_menu(&menu_path).show(event.position, window, cx);
                         },
                     )
-                    .child(drawing(arrow, 14., hsla(p.muted)))
+                    .child(arrow(open, cx))
                     .child(file_icon("package.json", cx))
                     .child(
                         div()

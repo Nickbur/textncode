@@ -1,7 +1,8 @@
 //! Commits (spec 8.6): the pages of the history, and what one commit did.
 
+use super::review::Contents;
 use super::status::Change;
-use super::{EMPTY_TREE, Git, Result};
+use super::{EMPTY_TREE, END_OF_OPTIONS, Git, Result};
 use jiff::civil::Date;
 use jiff::tz::TimeZone;
 use jiff::{Timestamp, ToSpan as _};
@@ -55,6 +56,18 @@ impl Commit {
         let now = Timestamp::now().to_zoned_datetime(zone.clone());
         day(self.time, now.year(), &zone)
     }
+}
+
+/// "16 Dec 14:12:07", for things that follow each other within a minute.
+pub fn moment(seconds: i64) -> String {
+    Timestamp::from_second(seconds).map_or_else(
+        |_| String::new(),
+        |time| {
+            time.to_zoned_datetime(TimeZone::system())
+                .strftime("%-d %b %H:%M:%S")
+                .to_string()
+        },
+    )
 }
 
 fn day(seconds: i64, this_year: i16, zone: &TimeZone) -> String {
@@ -235,6 +248,27 @@ pub fn read_whole(git: &Git, filter: &Filter) -> Result<Vec<Commit>> {
     read_part(git, filter, 0, MOST)
 }
 
+/// The commits of other branches that this one doesn't have, without merges:
+/// git picks none of those by itself.
+pub fn elsewhere(git: &Git) -> Result<Vec<Commit>> {
+    let count = format!("--max-count={MOST}");
+    let text = git.read(&[
+        "log",
+        "-z",
+        "--date-order",
+        "--decorate=full",
+        "--no-merges",
+        FIELDS,
+        &count,
+        "--branches",
+        "--remotes",
+        "--not",
+        "HEAD",
+        "--",
+    ])?;
+    Ok(parse(&text))
+}
+
 fn read_part(git: &Git, filter: &Filter, skip: usize, count: usize) -> Result<Vec<Commit>> {
     let skip = format!("--skip={skip}");
     let count = format!("--max-count={count}");
@@ -261,15 +295,16 @@ fn read_part(git: &Git, filter: &Filter, skip: usize, count: usize) -> Result<Ve
     ];
     args.extend(time.iter().flatten().map(String::as_str));
     args.extend(author.as_deref());
-    match &filter.rev {
-        Some(rev) => args.push(rev),
+    let revs = match &filter.rev {
+        Some(rev) => vec![END_OF_OPTIONS, rev],
         // The other entries of the stash are reachable from its first one only
         // through the reflog, so `--all` shows one line and not a tangle.
-        None => args.extend(["--branches", "--tags", "--remotes", "HEAD"]),
-    }
+        None => vec!["--branches", "--tags", "--remotes", "HEAD"],
+    };
     let asked = |extra: Option<&str>| {
         let mut args = args.clone();
         args.extend(extra);
+        args.extend(&revs);
         // Without this a name that is both a branch and a file is refused.
         args.push("--");
         args.extend(filter.path.as_deref());
@@ -354,6 +389,7 @@ pub struct Touched {
     pub change: Change,
     /// Lines added and removed; `None` for a file that is not text.
     pub lines: Option<(usize, usize)>,
+    pub contents: Contents,
 }
 
 /// The whole message of a commit.
@@ -369,7 +405,7 @@ pub fn base_of(commit: &Commit) -> &str {
 
 /// What differs between two commits or trees.
 pub fn touched(git: &Git, from: &str, to: &str) -> Result<Vec<Touched>> {
-    let names = git.read(&["diff", "--name-status", "-z", "-M", from, to])?;
+    let names = git.read(&["diff", "--raw", "--no-abbrev", "-z", "-M", from, to])?;
     let counts = git.read(&["diff", "--numstat", "-z", "-M", from, to])?;
     Ok(parse_touched(&names, &counts))
 }
@@ -395,7 +431,11 @@ fn parse_touched(names: &str, counts: &str) -> Vec<Touched> {
     }
     let mut touched = Vec::new();
     let mut fields = names.split('\0');
-    while let (Some(state), Some(name)) = (fields.next(), fields.next()) {
+    // ":100644 100644 old new M", then the name, or both names of a rename.
+    while let (Some(record), Some(name)) = (fields.next(), fields.next()) {
+        let mut parts = record.split(' ').skip(2);
+        let mut next = || parts.next().unwrap_or_default();
+        let (contents, state) = (Contents::new(next(), next()), next());
         let change = match state.chars().next() {
             Some('A') => Change::Added,
             Some('D') => Change::Deleted,
@@ -413,15 +453,70 @@ fn parse_touched(names: &str, counts: &str) -> Vec<Touched> {
             name: name.to_string(),
             old_name,
             change,
+            contents,
         });
     }
     touched
+}
+
+/// Two branches, tags or commits beside each other (spec 8.9).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Between {
+    /// The commits that are compared.
+    pub from: String,
+    pub to: String,
+    pub files: Vec<Touched>,
+    /// How many commits only the second one has.
+    pub commits: usize,
+}
+
+/// Compare `from` with `to`. With `since` only what the second one did after
+/// the two parted counts, as in a pull request.
+pub fn between(git: &Git, from: &str, to: &str, since: bool) -> Result<Between> {
+    let commit = |rev: &str| {
+        let rev = format!("{rev}^{{commit}}");
+        git.read(&["rev-parse", "--verify", "--end-of-options", &rev])
+            .map(|hash| hash.trim_end().to_string())
+    };
+    let (first, second) = (commit(from)?, commit(to)?);
+    let base = if since {
+        // Two that never were one are compared as they are.
+        git.read(&["merge-base", &first, &second])
+            .map_or(first.clone(), |hash| hash.trim_end().to_string())
+    } else {
+        first.clone()
+    };
+    let only = git.read(&["rev-list", "--count", &format!("{first}..{second}")])?;
+    Ok(Between {
+        files: touched(git, &base, &second)?,
+        commits: only.trim_end().parse().unwrap_or_default(),
+        from: base,
+        to: second,
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::testing::{Folder, git};
+
+    #[test]
+    fn a_name_that_looks_like_an_option_is_only_a_name() {
+        let folder = Folder::repository("log-option");
+        folder.commit("First", &[("a.txt", "a")]);
+        git(
+            &folder.0,
+            &["update-ref", "refs/tags/--output=planted", "HEAD"],
+        );
+        let repository = Git::discover(&folder.0).unwrap();
+        let filter = Filter {
+            rev: Some("--output=planted".into()),
+            text: "first".into(),
+            ..Filter::default()
+        };
+        assert_eq!(read(&repository, &filter, 0).unwrap().len(), 1);
+        assert!(!folder.0.join("planted").exists());
+    }
 
     #[test]
     fn the_age_is_told_in_words() {
@@ -579,6 +674,36 @@ mod tests {
         let long_ago = typed_day("2001-01-01").unwrap();
         assert_eq!(count(Period::Between(long_ago, Some(long_ago))), 0);
         assert_eq!(count(Period::Between(long_ago, None)), 1);
+    }
+
+    #[test]
+    fn two_branches_are_compared_from_where_they_parted_or_whole() {
+        let folder = Folder::repository("log-between");
+        folder.commit("First", &[("a.txt", "a\n"), ("b.txt", "b\n")]);
+        git(&folder.0, &["switch", "--quiet", "--create", "side"]);
+        folder.commit("Side", &[("a.txt", "a\nmore\n")]);
+        folder.commit("Side again", &[("new.txt", "n\n")]);
+        git(&folder.0, &["switch", "--quiet", "main"]);
+        folder.commit("Main", &[("b.txt", "b\nmain\n")]);
+        let repository = Git::discover(&folder.0).unwrap();
+        let names = |found: &Between| -> Vec<String> {
+            let files = found.files.iter();
+            files.map(|file| file.name.clone()).collect()
+        };
+        let added = between(&repository, "main", "side", true).unwrap();
+        assert_eq!(names(&added), ["a.txt", "new.txt"]);
+        assert_eq!((added.commits, added.files[0].lines), (2, Some((1, 0))));
+        let ids = &added.files[1].contents;
+        assert!(ids.old.is_empty() && !ids.new.is_empty());
+        let whole = between(&repository, "main", "side", false).unwrap();
+        assert_eq!(names(&whole), ["a.txt", "b.txt", "new.txt"]);
+        assert_ne!(whole.from, added.from);
+        assert!(between(&repository, "main", "nowhere", true).is_err());
+        // Branches with nothing in common are compared whole.
+        git(&folder.0, &["switch", "--quiet", "--orphan", "alone"]);
+        folder.commit("Alone", &[("c.txt", "c\n")]);
+        let alone = between(&repository, "main", "alone", true).unwrap();
+        assert_eq!(names(&alone), ["a.txt", "b.txt", "c.txt"]);
     }
 
     #[test]

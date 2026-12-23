@@ -2,7 +2,7 @@
 //! the marks beside the line numbers, and taking over a part of the changes,
 //! for staging and reverting them one by one.
 
-use similar::{Algorithm, DiffOp, TextDiff};
+use similar::{Algorithm, DiffOp, DiffableStrRef, TextDiff};
 use std::ops::Range;
 use std::time::Duration;
 
@@ -23,7 +23,7 @@ pub enum Side {
     New,
 }
 
-fn compare<'a>(old: &'a str, new: &'a str) -> TextDiff<'a, 'a, str> {
+fn compare<'a, T: DiffableStrRef + ?Sized>(old: &'a T, new: &'a T) -> TextDiff<'a, 'a, T::Output> {
     TextDiff::configure()
         .algorithm(Algorithm::Patience)
         .timeout(PATIENCE)
@@ -49,6 +49,33 @@ pub fn changes(old: &str, new: &str) -> Vec<Change> {
     changes
 }
 
+/// The lines of `new` that are not in `old` as they are, from 0. What both
+/// begin and end with is left out first, so one typed letter in a file of many
+/// megabytes costs next to nothing.
+pub fn changed_lines(old: &str, new: &str) -> Vec<Range<usize>> {
+    let same = |pair: &(&str, &str)| pair.0 == pair.1;
+    let (old_lines, new_lines): (Vec<&str>, Vec<&str>) = (
+        old.split_inclusive('\n').collect(),
+        new.split_inclusive('\n').collect(),
+    );
+    let sides = || old_lines.iter().copied().zip(new_lines.iter().copied());
+    let head = sides().take_while(same).count();
+    let backwards = old_lines[head..].iter().rev().copied();
+    let tail = backwards
+        .zip(new_lines[head..].iter().rev().copied())
+        .take_while(same)
+        .count();
+    let (old_end, new_end) = (old_lines.len() - tail, new_lines.len() - tail);
+    changes(
+        &old_lines[head..old_end].concat(),
+        &new_lines[head..new_end].concat(),
+    )
+    .into_iter()
+    .filter(|change| !change.new.is_empty())
+    .map(|change| change.new.start + head..change.new.end + head)
+    .collect()
+}
+
 /// A patch from `old` to `new` with `context` lines around each change. A
 /// missing side makes the file a new or a deleted one.
 pub fn patch(name: &str, old: Option<&str>, new: Option<&str>, context: usize) -> String {
@@ -57,6 +84,22 @@ pub fn patch(name: &str, old: Option<&str>, new: Option<&str>, context: usize) -
         .context_radius(context)
         .to_string();
     format!("{}{body}", head(name, old.is_some(), new.is_some()))
+}
+
+/// The same of the bytes of two files, as they are: the line endings and the
+/// encoding stay, so that `git apply` and `patch` find the lines in the files
+/// (spec 18.6).
+pub fn patch_bytes(name: &str, old: Option<&[u8]>, new: Option<&[u8]>, context: usize) -> Vec<u8> {
+    let mut out = head(name, old.is_some(), new.is_some()).into_bytes();
+    let diff = compare(old.unwrap_or_default(), new.unwrap_or_default());
+    let mut unified = diff.unified_diff();
+    unified.context_radius(context);
+    // Hunk by hunk: the writer of the whole diff goes through text and turns
+    // bytes of other encodings into U+FFFD.
+    for hunk in unified.iter_hunks() {
+        hunk.to_writer(&mut out).expect("a Vec takes every byte");
+    }
+    out
 }
 
 /// The lines a patch begins with.
@@ -80,15 +123,25 @@ pub fn head(name: &str, has_old: bool, has_new: bool) -> String {
     )
 }
 
-/// `old` with only those changes taken over from `new` whose lines `picked`
-/// agrees to.
-pub fn take(old: &str, new: &str, picked: impl Fn(Side, usize) -> bool) -> String {
+/// `old` with only those of `changes` taken over from `new` whose lines
+/// `picked` agrees to. The lines outside of the changes can differ when the
+/// comparison left something out: they stay as they are in `rest`.
+pub fn take(
+    old: &str,
+    new: &str,
+    changes: &[Change],
+    rest: Side,
+    picked: impl Fn(Side, usize) -> bool,
+) -> String {
     let old_lines: Vec<&str> = old.split_inclusive('\n').collect();
     let new_lines: Vec<&str> = new.split_inclusive('\n').collect();
     let mut out: Vec<&str> = Vec::with_capacity(old_lines.len());
-    let mut at = 0;
-    for change in changes(old, new) {
-        out.extend(&old_lines[at..change.old.start]);
+    let (mut old_at, mut new_at) = (0, 0);
+    for change in changes {
+        match rest {
+            Side::Old => out.extend(&old_lines[old_at..change.old.start]),
+            Side::New => out.extend(&new_lines[new_at..change.new.start]),
+        }
         out.extend(
             change
                 .old
@@ -103,9 +156,12 @@ pub fn take(old: &str, new: &str, picked: impl Fn(Side, usize) -> bool) -> Strin
                 .filter(|line| picked(Side::New, *line))
                 .map(|line| new_lines[line]),
         );
-        at = change.old.end;
+        (old_at, new_at) = (change.old.end, change.new.end);
     }
-    out.extend(&old_lines[at..]);
+    match rest {
+        Side::Old => out.extend(&old_lines[old_at..]),
+        Side::New => out.extend(&new_lines[new_at..]),
+    }
     // The last line of a file can lack its ending; in the middle it needs one.
     let last = out.len().saturating_sub(1);
     let mut text = String::with_capacity(old.len().max(new.len()));
@@ -165,6 +221,22 @@ mod tests {
     const OLD: &str = "one\ntwo\nthree\nfour\nfive\nsix\nseven\neight\nnine\n";
     const NEW: &str = "one\n2\nthree\nfour\nfive\nsix\nseven\nnine\nten\n";
 
+    /// The same for the changes of an ordinary comparison.
+    fn taken(old: &str, new: &str, picked: impl Fn(Side, usize) -> bool) -> String {
+        take(old, new, &changes(old, new), Side::Old, picked)
+    }
+
+    #[test]
+    fn the_lines_that_differ_are_found_between_what_is_the_same() {
+        assert_eq!(changed_lines(OLD, NEW), [1..2, 8..9]);
+        assert!(changed_lines(OLD, OLD).is_empty());
+        // Lines that only went away leave none behind.
+        assert!(changed_lines("a\nb\nc\n", "a\nc\n").is_empty());
+        assert_eq!(changed_lines("a\na\n", "a\na\na\n"), vec![2..3]);
+        assert_eq!(changed_lines("", "a\nb"), vec![0..2]);
+        assert!(changed_lines("a", "").is_empty());
+    }
+
     #[test]
     fn changes_are_runs_of_lines() {
         let found = changes(OLD, NEW);
@@ -193,18 +265,21 @@ mod tests {
     #[test]
     fn one_change_of_several_is_taken_over() {
         let second = |side, line| side == Side::Old && line == 7;
-        assert_eq!(take(OLD, NEW, second), OLD.replace("eight\n", ""));
-        assert_eq!(take(OLD, NEW, |_, _| true), NEW);
-        assert_eq!(take(OLD, NEW, |_, _| false), OLD);
+        assert_eq!(taken(OLD, NEW, second), OLD.replace("eight\n", ""));
+        assert_eq!(taken(OLD, NEW, |_, _| true), NEW);
+        assert_eq!(taken(OLD, NEW, |_, _| false), OLD);
         let added_only = |side, line| side == Side::New && line == 1;
-        assert_eq!(take(OLD, NEW, added_only), OLD.replace("two\n", "two\n2\n"));
+        assert_eq!(
+            taken(OLD, NEW, added_only),
+            OLD.replace("two\n", "two\n2\n")
+        );
     }
 
     #[test]
     fn a_missing_last_line_ending_never_glues_lines() {
-        assert_eq!(take("a", "a\nb", |_, _| true), "a\nb");
-        assert_eq!(take("a", "b", |side, _| side == Side::New), "a\nb");
-        assert_eq!(take("a\nb", "a\n", |_, _| true), "a\n");
+        assert_eq!(taken("a", "a\nb", |_, _| true), "a\nb");
+        assert_eq!(taken("a", "b", |side, _| side == Side::New), "a\nb");
+        assert_eq!(taken("a\nb", "a\n", |_, _| true), "a\n");
     }
 
     /// git itself judges the patches: each one has to apply to the index.

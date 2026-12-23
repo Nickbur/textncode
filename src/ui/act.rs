@@ -3,10 +3,12 @@
 
 use super::Workbench;
 use super::commit::How;
+use super::compare_view::{Given, Loose};
 use super::dialogs::{Dialog, Question};
 use super::diff_sides::Source;
 use super::history_filter::Narrow;
 use super::palette::Offer;
+use super::reviewing::Stop;
 use super::versions::Subject;
 use crate::git::log::PAGE;
 use crate::settings::TreeOrder;
@@ -51,8 +53,16 @@ pub enum Act {
     Duplicate(Vec<PathBuf>),
     /// Two or three files or folders, from the left (spec 18.1).
     Compare(Vec<PathBuf>),
+    /// Two sides, one of them a text without a file.
+    CompareGiven(Vec<Given>),
     ChooseForComparing(PathBuf),
     CompareWithChosen(PathBuf),
+    /// The same for a tab, which may have no file.
+    ChooseTab(u64),
+    CompareTab(u64),
+    CompareWithClipboard(u64),
+    /// A side of the section by something else than a path.
+    FillSide(usize, Loose),
     // A comparison of folders, by the number of its tab
     CompareOpen(u64),
     /// From one side to another.
@@ -89,6 +99,8 @@ pub enum Act {
     TabToWindow(u64),
     /// Put in the replacements that were worked out for a large file.
     ReplaceFar(u64),
+    /// The result of a merge, over what another program wrote.
+    SaveMergeOver(u64),
     // How the open file is read and saved
     SaveWith(Charset),
     ReopenWith(Charset),
@@ -104,6 +116,17 @@ pub enum Act {
     DiscardAll,
     ResolveOurs(Vec<String>),
     ResolveTheirs(Vec<String>),
+    /// Mark changed files as viewed, or take the marks away.
+    View(Vec<Stop>, bool),
+    /// Choose the branch a file of the current repository is compared with.
+    ChooseBranchForFile(String),
+    /// The file that was asked about, as a branch has it.
+    FileInBranch(String),
+    /// The branch one is on against another one.
+    CompareWithBranch(String),
+    /// Another branch on a side of an open comparison, by its tab.
+    BetweenFrom(u64, String),
+    BetweenTo(u64, String),
     /// Add a file to `.gitignore`.
     Ignore(String),
     Commit(How),
@@ -115,6 +138,8 @@ pub enum Act {
     /// With the changes put aside first; `true` brings them along.
     SwitchStashed(String, bool),
     BranchFrom(String),
+    /// The same for a new branch and where it begins.
+    CreateStashed(String, String, bool),
     RenameBranch(String),
     DeleteBranch(String),
     ForceDeleteBranch(String),
@@ -137,6 +162,9 @@ pub enum Act {
     AddRemote,
     RemoveRemote(String),
     ForcePush,
+    /// The same as it was asked about: the lease names the remote branch and
+    /// the commit it was at then. `None` without a branch to write over.
+    ForcePushOver(Option<String>),
     StashStaged,
     StashApply(usize),
     StashPop(usize),
@@ -157,6 +185,11 @@ pub enum Act {
     /// What a commit did to a file.
     ShowCommitted(String, String),
     FileHistory(String),
+    /// The same by the place of the file, which may be in no repository.
+    HistoryOf(PathBuf),
+    /// A copy by its number, and the file it was taken of.
+    OpenEarlier(u64, PathBuf),
+    RestoreEarlier(u64, PathBuf),
     FolderHistory(PathBuf),
     /// A commit and the name of a file in it.
     OpenVersion(String, String),
@@ -285,16 +318,41 @@ impl Workbench {
                     "Go back",
                 )
             }),
+            Act::RestoreEarlier(_, path) => Some(Question {
+                danger: false,
+                ..ask(
+                    "Go back to this version",
+                    format!(
+                        "{} gets what this copy holds. Undo brings the present text back.",
+                        crate::files::name_of(path)
+                    ),
+                    "Go back",
+                )
+            }),
             Act::ForcePush => {
-                let lost = self.commits_to_overwrite();
-                let text = if lost.is_empty() {
-                    "The branch on the remote is replaced with yours, unless somebody pushed to it since the last fetch.".to_string()
-                } else {
-                    "These commits disappear from the remote, unless somebody pushed since the last fetch; then nothing happens.".to_string()
+                // A fetch in the meantime must not widen what is written over.
+                let seen = self.push_target();
+                let lost = seen
+                    .as_ref()
+                    .map(|(_, commit)| self.commits_to_overwrite(commit))
+                    .unwrap_or_default();
+                let text = match &seen {
+                    None => {
+                        "git knows no branch on the remote to write over, so this pushes only what takes nothing away."
+                    }
+                    Some(_) if lost.is_empty() => {
+                        "The branch on the remote is replaced with yours, unless somebody pushed to it since the last fetch."
+                    }
+                    Some(_) => {
+                        "These commits disappear from the remote, unless somebody pushed since the last fetch; then nothing happens."
+                    }
                 };
+                let lease =
+                    seen.map(|(branch, commit)| format!("--force-with-lease={branch}:{commit}"));
                 Some(Question {
                     items: lost,
-                    ..ask("Force push", text, "Force push")
+                    then: Act::ForcePushOver(lease),
+                    ..ask("Force push", text.to_string(), "Force push")
                 })
             }
             Act::DeleteBranch(name) => Some(Question {
@@ -381,12 +439,23 @@ impl Workbench {
             Act::PasteInto(place) => self.paste_into(&place, window, cx),
             Act::Duplicate(paths) => self.carry(paths, None, false, cx),
             Act::Compare(sides) => self.start_compare(sides, window, cx),
-            Act::ChooseForComparing(path) => self.choose_for_comparing(path, cx),
+            Act::CompareGiven(sides) => self.compare_given(sides, window, cx),
+            Act::ChooseForComparing(path) => self.choose_for_comparing(Given::Path(path), cx),
             Act::CompareWithChosen(path) => {
-                if let Some(chosen) = Self::chosen_for_comparing(cx) {
-                    self.start_compare(vec![chosen, path], window, cx);
+                self.compare_with_chosen(Given::Path(path), window, cx);
+            }
+            Act::ChooseTab(id) => {
+                if let Some(side) = self.given_of_tab(id, cx) {
+                    self.choose_for_comparing(side, cx);
                 }
             }
+            Act::CompareTab(id) => {
+                if let Some(side) = self.given_of_tab(id, cx) {
+                    self.compare_with_chosen(side, window, cx);
+                }
+            }
+            Act::CompareWithClipboard(id) => self.compare_with_clipboard(id, window, cx),
+            Act::FillSide(side, loose) => self.fill_loose(side, loose, window, cx),
             Act::CompareOpen(id) => self.open_picked(id, window, cx),
             Act::CompareCopy(id, from, to) => self.copy_across(id, from, to, cx),
             Act::CompareAlike(id, from, to, whole) | Act::CompareAlikeNow(id, from, to, whole) => {
@@ -426,6 +495,7 @@ impl Workbench {
             Act::MoveTab(id) => self.move_tab(id, window, cx),
             Act::TabToWindow(id) => self.tab_to_window(id, window, cx),
             Act::ReplaceFar(id) => self.replace_now(id, cx),
+            Act::SaveMergeOver(id) => self.save_merge_over(id, cx),
             Act::SaveWith(charset) => self.save_with(charset, window, cx),
             Act::ReopenWith(charset) => self.reopen_with(charset, window, cx),
             Act::Ending(ending) => self.set_ending(ending, cx),
@@ -445,12 +515,33 @@ impl Workbench {
             }
             Act::ShowInGraph(hash) => self.show_in_graph(hash, window, cx),
             Act::FileHistory(name) => self.show_versions(Subject::File(name), window, cx),
+            Act::HistoryOf(path) => self.show_history_of(&path, window, cx),
+            Act::OpenEarlier(number, path) => self.open_earlier(number, &path, window, cx),
+            Act::RestoreEarlier(number, path) => self.restore_earlier(number, path, window, cx),
             Act::FolderHistory(folder) => self.show_folder_history(&folder, window, cx),
             Act::OpenVersion(rev, name) => self.open_version(&rev, &name, window, cx),
             Act::RestoreVersion(rev, name) => self.restore_version(&rev, &name, window, cx),
             Act::ShowChange(name) => self.show_change(&name, false, false, window, cx),
             Act::ShowStaged(name) => self.show_change(&name, true, false, window, cx),
             Act::Merge(name) => self.open_merge(&name, window, cx),
+            Act::View(stops, on) => self.view(stops, on, cx),
+            Act::ChooseBranchForFile(name) => {
+                self.asked_file = Some((self.root(), name));
+                self.offer(Offer::FileBranches, window, cx);
+            }
+            Act::FileInBranch(rev) => {
+                if let Some((root, name)) = self.asked_file.take() {
+                    self.aim_at(&root, cx);
+                    self.show_diff(&name, None, Source::Branch { rev }, false, window, cx);
+                }
+            }
+            Act::CompareWithBranch(from) => self.compare_with_branch(from, window, cx),
+            Act::BetweenFrom(id, name) => {
+                self.turn_between(id, |branches| branches.from = name, cx);
+            }
+            Act::BetweenTo(id, name) => {
+                self.turn_between(id, |branches| branches.to = name, cx);
+            }
             Act::Discard(names) => self.discard(names, cx),
             Act::DiscardAll => self.discard_everything(window, cx),
             Act::Stage(names) => self.stage_files(names, true, cx),

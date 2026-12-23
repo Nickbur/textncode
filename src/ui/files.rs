@@ -5,7 +5,7 @@ use super::act::Act;
 use super::dialogs::{Dialog, Naming, Purpose, Question};
 use super::editing::Fix;
 use super::tabs::Content;
-use super::text_tab::Trouble;
+use super::text_tab::{OnDisk, TextTab, Trouble};
 use super::{Workbench, config};
 use crate::files::disk::{self, SaveError};
 use crate::files::removal::{self, Kept};
@@ -13,7 +13,8 @@ use crate::files::tree::{NameError, check_name};
 use crate::files::{counted_paths, listed, logged, name_of, named};
 use crate::git::job::Job;
 use crate::text::encoding::{Charset, Format, LineEnding};
-use crate::text::{language, lines};
+use crate::text::language;
+use crate::text::lines::{self, Reach, Tidy};
 use gpui_kit::*;
 use std::cell::RefCell;
 use std::collections::BTreeMap;
@@ -173,6 +174,9 @@ impl Workbench {
             self.save_as(id, window, cx);
             return Saving::Failed;
         };
+        if let Some(why_not) = self.saved_by_another(id, cx) {
+            return why_not;
+        }
         self.tidy(id, window, cx);
         let Some(text) = self.tab(id).and_then(|tab| tab.text_tab()) else {
             return Saving::Failed;
@@ -186,6 +190,34 @@ impl Workbench {
         Saving::Done
     }
 
+    /// Before a file is written: whether another program has put something
+    /// there that would be lost. With nothing unsaved here that is taken over,
+    /// otherwise the user chooses.
+    fn saved_by_another(&mut self, id: u64, cx: &mut Context<Self>) -> Option<Saving> {
+        let text = self.tab_mut(id)?.text_tab_mut()?;
+        if let Some(OnDisk::Another(now)) = text.look_at_disk() {
+            if !text.dirty {
+                self.reload(id, cx);
+                return Some(Saving::Done);
+            }
+            text.is_overtaken(now);
+        }
+        if text.trouble != Some(Trouble::ChangedOnDisk) {
+            return None;
+        }
+        let name = text.name.clone();
+        self.tell_overtaken(&name, cx);
+        Some(Saving::Failed)
+    }
+
+    pub(super) fn tell_overtaken(&mut self, name: &str, cx: &mut Context<Self>) {
+        let said = format!(
+            "{name} was not saved: another program changed it. Choose above the text what stays"
+        );
+        self.notify(said, None, cx);
+        cx.notify();
+    }
+
     fn saved(
         &mut self,
         id: u64,
@@ -195,6 +227,8 @@ impl Workbench {
         let Some(text) = self.tab_mut(id).and_then(|tab| tab.text_tab_mut()) else {
             return false;
         };
+        let before = (text.saved.clone(), text.saved_format);
+        let path = text.path.clone();
         let ok = match result {
             Ok(stamp) => {
                 text.saved = text.editor.read(cx).text().clone();
@@ -212,6 +246,11 @@ impl Workbench {
             }
         };
         if ok {
+            if let Some(path) = path {
+                self.keep_outside(&path, &before.0.to_string(), before.1, cx);
+            }
+            let side = self.tab(id).map_or(0, super::tabs::Tab::side);
+            self.follow_notes(id, side, cx);
             self.keep_session(cx);
             self.look(cx);
         }
@@ -220,21 +259,33 @@ impl Workbench {
     }
 
     /// Trim the ends of lines and end the file with a newline, where the
-    /// project or the settings ask for it.
+    /// project or the settings ask for it. What only the settings ask for is
+    /// done to the lines that were changed: in a file of somebody else the rest
+    /// would drown the change (spec 3.4).
     fn tidy(&mut self, id: u64, window: &mut Window, cx: &mut Context<Self>) {
         let settings = config::settings(cx).clone();
         let Some(tab) = self.tab(id).and_then(|tab| tab.text_tab()) else {
             return;
         };
         let text = tab.text(cx);
-        let mut tidy = if tab.trim.unwrap_or(settings.trim_on_save) {
-            lines::trim_trailing(&text)
-        } else {
-            text.clone()
+        let to_spaces =
+            settings.spaces_on_save && tab.spaces && !keeps_tabs(&tab.name, &settings.keep_tabs);
+        let wanted = Tidy {
+            trim: match tab.trim {
+                Some(asked) => asked.then_some(Reach::Whole),
+                None => settings.trim_on_save.then_some(Reach::Changed),
+            },
+            spaces: to_spaces.then_some(if tab.indent_asked {
+                Reach::Whole
+            } else {
+                Reach::Changed
+            }),
+            width: tab.width,
+            breaks: super::preview::is_markdown(tab.language),
         };
-        if settings.spaces_on_save && tab.spaces && !keeps_tabs(&tab.name, &settings.keep_tabs) {
-            tidy = lines::spaces_for_tabs(&tidy, tab.width);
-        }
+        let mut tidy = lines::tidied(&text, &wanted, || {
+            crate::git::diff::changed_lines(&tab.saved.to_string(), &text)
+        });
         if tab.final_newline == Some(true) && !tidy.is_empty() && !tidy.ends_with('\n') {
             tidy.push('\n');
         }
@@ -251,17 +302,37 @@ impl Workbench {
     }
 
     pub(super) fn save_as(&mut self, id: u64, window: &mut Window, cx: &mut Context<Self>) {
-        let name = match self.tab(id).map(|tab| &tab.content) {
-            Some(Content::Text(text)) if text.path.is_none() => format!("{}.txt", text.name),
-            Some(Content::Text(text)) => text.name.clone(),
-            Some(Content::Huge(huge)) => huge.name.clone(),
+        let Some(tab) = self.tab(id) else {
+            return;
+        };
+        let name = match (tab.text_tab(), tab.huge_tab()) {
+            (Some(text), _) if text.path.is_none() => format!("{}.txt", text.name),
+            (Some(text), _) => text.name.clone(),
+            (_, Some(huge)) => huge.name.clone(),
             _ => return,
         };
         let asking = ask(Asked::Place, self.start_folder(), &name, window);
         cx.spawn_in(window, async move |this, cx| {
             if let Some(path) = asking.await {
                 let _ = this.update_in(cx, |this, window, cx| {
+                    let there = disk::Stamp::of(&path);
                     this.name_tab(id, path, cx);
+                    // What stands there is written over: the dialog of the
+                    // system has asked about that.
+                    if let Some(text) = this.tab_mut(id).and_then(|tab| tab.text_tab_mut()) {
+                        text.stamp = None;
+                        text.trouble = None;
+                    }
+                    // A large text is still read from its old file, which has
+                    // to be as it was; only a change of that file is behind.
+                    if let Some(huge) = this.huge_tab_mut(id) {
+                        if let Some(there) = there {
+                            huge.stamp = there;
+                        }
+                        if huge.trouble == Some(Trouble::ChangedOnDisk) {
+                            huge.trouble = None;
+                        }
+                    }
                     this.save_tab(id, window, cx);
                 });
             }
@@ -273,6 +344,7 @@ impl Workbench {
     fn name_tab(&mut self, id: u64, path: PathBuf, cx: &mut Context<Self>) {
         if let Some(huge) = self.huge_tab_mut(id) {
             huge.name = name_of(&path);
+            huge.link = disk::leads_to(&path);
             huge.path = Some(path);
             huge.read_only = false;
             cx.notify();
@@ -287,6 +359,7 @@ impl Workbench {
             &text.text(cx),
             &config::settings(cx).file_types,
         );
+        text.link = disk::leads_to(&path);
         text.path = Some(path);
         text.base = None;
         text.read_only = false;
@@ -308,14 +381,14 @@ impl Workbench {
         let dirty: Vec<u64> = self
             .tabs()
             .filter(|tab| {
-                let is_file = tab.text_tab().is_some_and(|text| text.path.is_some());
+                let is_file = |text: &TextTab| text.dirty && text.path.is_some();
                 let is_huge = tab.huge_tab().is_some_and(|huge| huge.path.is_some());
-                tab.is_dirty() && (is_file || is_huge)
+                tab.texts().iter().any(|text| is_file(text)) || (tab.is_dirty() && is_huge)
             })
             .map(|tab| tab.id)
             .collect();
         for id in dirty {
-            if self.save_tab(id, window, cx) == Saving::Failed {
+            if self.save_any(id, window, cx) == Saving::Failed {
                 self.show_tab(id, window, cx);
                 break;
             }
@@ -409,18 +482,18 @@ impl Workbench {
             Fix::Close => self.close_tabs(vec![id], window, cx),
             Fix::Encoding => self.pick_encoding(window, cx),
             Fix::SaveAsUtf8 => {
-                match self.tab_mut(id).map(|tab| &mut tab.content) {
-                    Some(Content::Text(text)) => text.format.charset = Charset::UTF8,
-                    Some(Content::Huge(huge)) => huge.format.charset = Charset::UTF8,
-                    _ => {}
+                if let Some(text) = self.tab_mut(id).and_then(|tab| tab.text_tab_mut()) {
+                    text.format.charset = Charset::UTF8;
+                } else if let Some(huge) = self.huge_tab_mut(id) {
+                    huge.format.charset = Charset::UTF8;
                 }
                 self.save_tab(id, window, cx);
             }
             Fix::MakeWritable => {
-                let path = self
-                    .tab(id)
-                    .and_then(|tab| tab.path())
-                    .map(Path::to_path_buf);
+                let path = self.tab(id).and_then(|tab| {
+                    let text = tab.text_tab().and_then(|text| text.path.as_deref());
+                    text.or(tab.path()).map(Path::to_path_buf)
+                });
                 if let Some(Err(e)) = path.map(|path| disk::make_writable(&path)) {
                     self.notify(
                         format!("Couldn't change it: {}", disk::reason(&e)),
@@ -429,18 +502,18 @@ impl Workbench {
                     );
                     return;
                 }
-                match self.tab_mut(id).map(|tab| &mut tab.content) {
-                    Some(Content::Text(text)) => text.read_only = false,
-                    Some(Content::Huge(huge)) => huge.read_only = false,
-                    _ => {}
+                if let Some(text) = self.tab_mut(id).and_then(|tab| tab.text_tab_mut()) {
+                    text.read_only = false;
+                } else if let Some(huge) = self.huge_tab_mut(id) {
+                    huge.read_only = false;
                 }
                 self.save_tab(id, window, cx);
             }
             Fix::Keep => {
-                match self.tab_mut(id).map(|tab| &mut tab.content) {
-                    Some(Content::Text(text)) => text.trouble = None,
-                    Some(Content::Huge(huge)) => huge.trouble = None,
-                    _ => {}
+                if let Some(text) = self.tab_mut(id).and_then(|tab| tab.text_tab_mut()) {
+                    text.trouble = None;
+                } else if let Some(huge) = self.huge_tab_mut(id) {
+                    huge.trouble = None;
                 }
                 cx.notify();
             }
@@ -584,7 +657,10 @@ impl Workbench {
         }
         for (old, new) in moved {
             self.tree.choice.moved(old, new);
+            self.trail.moved(old, new);
         }
+        self.move_earlier(moved, cx);
+        config::notes(cx).moved(moved);
         if let Some(project) = &mut self.project {
             project.tree.refresh();
             for (_, new) in moved {

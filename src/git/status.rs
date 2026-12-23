@@ -59,6 +59,15 @@ pub struct Entry {
     pub change: Change,
 }
 
+/// How many files are new, gone, and changed otherwise. A file counts once,
+/// in whatever lists it stands.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Tally {
+    pub added: usize,
+    pub deleted: usize,
+    pub changed: usize,
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Status {
     /// `None` when HEAD stands on a commit and not on a branch.
@@ -72,6 +81,8 @@ pub struct Status {
     pub changed: Vec<Entry>,
     pub untracked: Vec<Entry>,
     pub conflicts: Vec<Entry>,
+    /// What git calls a tracked file in the last commit and in the index.
+    pub ids: HashMap<String, (String, String)>,
     pub operation: Option<Operation>,
     /// How far a waiting rebase is.
     pub step: Option<Step>,
@@ -94,6 +105,16 @@ impl Status {
         Ok(status)
     }
 
+    /// What git calls a file in the last commit; empty when it isn't there.
+    pub fn committed(&self, name: &str) -> &str {
+        self.ids.get(name).map_or("", |ids| ids.0.as_str())
+    }
+
+    /// The same for the index.
+    pub fn staged_id(&self, name: &str) -> &str {
+        self.ids.get(name).map_or("", |ids| ids.1.as_str())
+    }
+
     pub fn is_clean(&self) -> bool {
         self.staged.is_empty()
             && self.changed.is_empty()
@@ -104,6 +125,39 @@ impl Status {
     /// How many files wait for a commit.
     pub fn count(&self) -> usize {
         self.staged.len() + self.changed.len() + self.untracked.len() + self.conflicts.len()
+    }
+
+    /// The files that differ from the last commit, by what happened to them.
+    /// A new file stays new when it is changed again, and a changed one that
+    /// is deleted then is gone.
+    pub fn tally(&self) -> Tally {
+        let rank = |change: Change| match change {
+            Change::Added | Change::Untracked => 2,
+            Change::Deleted => 1,
+            Change::Modified | Change::Renamed | Change::Conflict => 0,
+        };
+        let mut files: HashMap<&str, u8> = HashMap::new();
+        for entry in [
+            &self.staged,
+            &self.changed,
+            &self.untracked,
+            &self.conflicts,
+        ]
+        .into_iter()
+        .flatten()
+        {
+            let known = files.entry(&entry.name).or_default();
+            *known = (*known).max(rank(entry.change));
+        }
+        let mut tally = Tally::default();
+        for rank in files.into_values() {
+            match rank {
+                2 => tally.added += 1,
+                1 => tally.deleted += 1,
+                _ => tally.changed += 1,
+            }
+        }
+        tally
     }
 
     /// How the branch is called in the interface.
@@ -170,12 +224,14 @@ pub fn parse(text: &str) -> Status {
             "1" => {
                 if let (Some(states), Some(name)) = (rest.get(..2), rest.splitn(8, ' ').nth(7)) {
                     tracked(states, name, None, &mut status);
+                    status.ids.insert(name.to_string(), ids(rest));
                 }
             }
             "2" => {
                 let old_name = records.next();
                 if let (Some(states), Some(name)) = (rest.get(..2), rest.splitn(9, ' ').nth(8)) {
                     tracked(states, name, old_name, &mut status);
+                    status.ids.insert(name.to_string(), ids(rest));
                 }
             }
             "u" => {
@@ -191,6 +247,13 @@ pub fn parse(text: &str) -> Status {
         }
     }
     status
+}
+
+/// "XY sub mH mI mW hH hI name": the last two before the name.
+fn ids(record: &str) -> (String, String) {
+    let mut fields = record.split(' ').skip(5);
+    let mut next = || fields.next().unwrap_or_default().to_string();
+    (next(), next())
 }
 
 fn header(line: &str, status: &mut Status) {
@@ -271,10 +334,22 @@ mod tests {
             ["M a.txt", "M b b.txt", "D gone.txt"]
         );
         assert_eq!(names(&status.untracked), ["U docs/new.md"]);
+        let ids = |name: &str| (status.committed(name).len(), status.staged_id(name).len());
+        assert_eq!(ids("a.txt"), (40, 40));
+        assert_ne!(status.committed("a.txt"), status.staged_id("a.txt"));
+        assert_eq!(ids("new name.txt"), (40, 40));
+        assert_eq!(ids("docs/new.md"), (0, 0));
         assert_eq!((status.head().as_str(), status.is_clean()), ("main", false));
         let marks = status.marks();
         assert_eq!(marks["docs"], Change::Untracked);
         assert_eq!(marks["a.txt"], Change::Modified);
+        // a.txt is staged and changed again, and counts once.
+        let tally = Tally {
+            added: 1,
+            deleted: 1,
+            changed: 3,
+        };
+        assert_eq!(status.tally(), tally);
     }
 
     #[test]
@@ -299,6 +374,19 @@ mod tests {
     }
 
     #[test]
+    fn a_file_counts_by_what_became_of_it() {
+        let text = "1 MD N... 100644 100644 000000 a b gone.rs\0\
+            1 AM N... 000000 100644 100644 a b fresh.rs\0\
+            1 .M N... 100644 100644 100644 a b kept.rs\0? notes.txt\0";
+        let tally = Tally {
+            added: 2,
+            deleted: 1,
+            changed: 1,
+        };
+        assert_eq!(parse(text).tally(), tally);
+    }
+
+    #[test]
     fn conflicts_and_a_head_without_a_branch_have_their_place() {
         let text = "# branch.oid 9c1a44e0aa\0# branch.head (detached)\0\
             u UU N... 100644 100644 100644 100644 a b c src/both sides.rs\0\
@@ -308,7 +396,9 @@ mod tests {
         assert_eq!(names(&status.conflicts), ["C src/both sides.rs"]);
         assert_eq!(names(&status.staged), ["M link"]);
         assert_eq!(status.marks()["src"], Change::Conflict);
+        assert_eq!(status.tally().changed, 2);
         assert_eq!(parse("# branch.oid (initial)\0").head(), "no commits");
+        assert_eq!(parse("").tally(), Tally::default());
     }
 
     #[test]

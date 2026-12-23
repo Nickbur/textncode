@@ -4,6 +4,7 @@
 use super::act::{Act, short};
 use super::command::{Cmd, Do, Run};
 use super::controls::button;
+use super::motion::{From, appear};
 use super::text_tab::TextTab;
 use super::theme::{POPOVER, hsla, mono, palette, u};
 use super::{Workbench, config};
@@ -115,7 +116,7 @@ impl Render for Card {
         let body = body.trim();
         let shown: Vec<&str> = body.lines().take(LINES).collect();
         let change = Act::ShowCommitted(hash.clone(), self.name.clone());
-        div().p(u(6.)).child(
+        let card = div().p(u(6.)).child(
             div()
                 .debug_selector(|| "author-card".into())
                 .max_w(u(460.))
@@ -162,7 +163,8 @@ impl Render for Card {
                         )
                         .child(button("Copy hash", cx).on_click(act(Act::Copy(hash)))),
                 ),
-        )
+        );
+        appear(card, "author-appear", From::Above)
     }
 }
 

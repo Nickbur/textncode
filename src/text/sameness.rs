@@ -38,6 +38,34 @@ impl Default for Leniency {
     }
 }
 
+/// What the comparisons of git leave out (spec 8.3).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Overlooked {
+    /// How many spaces and tabs there are.
+    pub spaces: bool,
+    pub blank: bool,
+    /// Blocks that only moved get a color of their own.
+    pub moved: bool,
+}
+
+impl Overlooked {
+    pub fn is_nothing(self) -> bool {
+        self == Overlooked::default()
+    }
+
+    pub fn rules(self) -> Leniency {
+        Leniency {
+            // How git itself treats them is settled before.
+            endings: false,
+            spaces: self.spaces,
+            blank: self.blank,
+            case: false,
+            patterns: false,
+        }
+    }
+}
+
 /// The rules, ready to judge lines.
 #[derive(Clone, Debug)]
 pub struct Lenient {

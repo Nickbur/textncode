@@ -6,6 +6,8 @@ use super::act::Act;
 use super::command::Do;
 use super::controls::{chip, file_icon, folder_icon, icon_button, text_button};
 use super::dialogs::Question;
+use super::motion::{FreshRows, fresh_row, key};
+use super::reviewing::{Stop, beside, contents_beside, view_label, viewed_mark};
 use super::tabs::Content;
 use super::theme::{hsla, palette, u};
 use super::{Workbench, config};
@@ -13,9 +15,10 @@ use crate::files::choice::{Choice, topmost};
 use crate::files::compare::{
     BASE, Compared, Item, Kind, LEFT, Leaving, Likeness, RIGHT, Row, State,
 };
-use crate::files::{copying, human_size, name_of};
+use crate::files::{copying, human_size, listed, name_of};
 use crate::git::job::Job;
-use crate::text::sameness::{Lenient, patterns};
+use crate::git::review::Viewed;
+use crate::text::sameness::{Leniency, Lenient, patterns};
 use gpui_kit::component::native_menu::NativeMenu;
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::prelude::FluentBuilder as _;
@@ -85,9 +88,21 @@ pub(crate) struct FoldersTab {
     pub shows: Shows,
     /// By size and date instead of what the files hold.
     pub quick: bool,
+    /// What the states of `compared` were decided by: the switch above, the
+    /// settings of what is no difference and their patterns. Other rules
+    /// decide every file anew.
+    judged_by: Option<(bool, Leniency, String)>,
+    /// The files that were viewed (spec 8.8).
+    pub marks: Viewed,
+    /// The paths of the files that differ, from the top to the bottom, until
+    /// something is another way.
+    order: std::cell::OnceCell<Vec<String>>,
+    viewed: std::cell::OnceCell<HashSet<String>>,
     pub choice: Choice,
     pub focus: FocusHandle,
     scroll: UniformListScrollHandle,
+    /// The rows a folder that opened brought, which fade in.
+    fresh: FreshRows,
     job: Option<Arc<Job>>,
     heard: Option<Receiver<Heard>>,
     /// The disk changed and the comparison waits for a pause since then.
@@ -108,19 +123,33 @@ impl FoldersTab {
         .map(|mut watcher| {
             for side in &sides {
                 if let Err(e) = watcher.watch(side, RecursiveMode::Recursive) {
-                    log::warn!("a side of a comparison is not watched: {e}");
+                    // The error names the folder: the paths of the user stay out
+                    // of the log (spec 13).
+                    log::warn!("a side of a comparison is not watched: {:?}", e.kind);
                 }
             }
             watcher
         });
+        let data = &config::shared(cx).read(cx).data;
+        let marks = beside(&sides)
+            .and_then(|(first, others)| {
+                let mut notes = crate::remembered::of(data, &first);
+                notes.beside.remove(&others)
+            })
+            .unwrap_or_default();
         FoldersTab {
             compared: Compared::empty(&sides),
+            marks,
+            order: std::cell::OnceCell::new(),
+            viewed: std::cell::OnceCell::new(),
             sides,
             states: Vec::new(),
             open: HashSet::new(),
             shows: Shows::default(),
             quick: config::settings(cx).compare_quick,
+            judged_by: None,
             choice: Choice::default(),
+            fresh: FreshRows::default(),
             focus: cx.focus_handle(),
             scroll: UniformListScrollHandle::default(),
             job: None,
@@ -152,6 +181,74 @@ impl FoldersTab {
         names.join(" - ")
     }
 
+    /// The files that differ, in the order of the rows.
+    pub fn files_that_differ(&self) -> &[String] {
+        self.order.get_or_init(|| {
+            // Nothing was read yet.
+            if self.states.is_empty() {
+                return Vec::new();
+            }
+            let differences = self.compared.differences(&self.states);
+            let paths = differences.into_iter();
+            paths
+                .map(|item| self.compared.items[item].path.clone())
+                .collect()
+        })
+    }
+
+    /// What two compared files are called here, when they lie on both sides
+    /// under one name.
+    pub fn path_of(&self, files: &[PathBuf]) -> Option<String> {
+        let mut inside = files.iter().zip(&self.sides).map(|(file, side)| {
+            let inside = file.strip_prefix(side).ok()?;
+            Some(inside.to_string_lossy().replace('\\', "/"))
+        });
+        let first = inside.next()??;
+        let is_same = inside.all(|path| path.as_ref() == Some(&first));
+        (is_same && files.len() > 1 && self.compared.find(&first).is_some()).then_some(first)
+    }
+
+    /// The files that are as they were viewed.
+    fn viewed(&self) -> &HashSet<String> {
+        self.viewed.get_or_init(|| {
+            if self.marks.is_empty() {
+                return HashSet::new();
+            }
+            let items = self.compared.items.iter();
+            items
+                .filter(|item| !item.is_folder())
+                .filter(|item| self.marks.has(&item.path, &contents_beside(item)))
+                .map(|item| item.path.clone())
+                .collect()
+        })
+    }
+
+    pub fn is_viewed(&self, path: &str) -> bool {
+        self.viewed().contains(path)
+    }
+
+    pub fn change_marks(&mut self, change: impl FnOnce(&mut Viewed)) {
+        change(&mut self.marks);
+        self.viewed.take();
+    }
+
+    /// The files of the picked rows, those in picked folders among them.
+    fn picked_files(&self) -> Vec<String> {
+        let picked: Vec<&str> = self
+            .picked()
+            .into_iter()
+            .map(|item| self.compared.items[item].path.as_str())
+            .collect();
+        let is_picked = |path: &str| {
+            picked.iter().any(|picked| {
+                let inside = path.strip_prefix(picked);
+                inside.is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+            })
+        };
+        let files = self.files_that_differ().iter();
+        files.filter(|path| is_picked(path)).cloned().collect()
+    }
+
     fn is_three(&self) -> bool {
         self.sides.len() > BASE
     }
@@ -165,7 +262,12 @@ impl FoldersTab {
         }
     }
 
-    fn rows(&self) -> Vec<Row> {
+    /// Bring a row into view, for the keys.
+    pub(super) fn scroll_to(&self, index: usize) {
+        self.scroll.scroll_to_item(index, ScrollStrategy::Nearest);
+    }
+
+    pub(super) fn rows(&self) -> Vec<Row> {
         let shows = self.shows;
         self.compared
             .rows(&self.states, &self.open, &|state| shows.wants(state))
@@ -251,28 +353,36 @@ impl Workbench {
         self.listen_to_folders(id, cx);
     }
 
-    fn folders_mut(&mut self, id: u64) -> Option<&mut FoldersTab> {
+    pub(super) fn folders_mut(&mut self, id: u64) -> Option<&mut FoldersTab> {
         match self.tab_mut(id).map(|tab| &mut tab.content) {
             Some(Content::Folders(folders)) => Some(folders),
             _ => None,
         }
     }
 
-    fn folders(&self, id: u64) -> Option<&FoldersTab> {
+    pub(super) fn folders(&self, id: u64) -> Option<&FoldersTab> {
         match self.tab(id).map(|tab| &tab.content) {
             Some(Content::Folders(folders)) => Some(folders),
             _ => None,
         }
     }
 
+    /// `Compare again`: every file is read anew, also those that look as they
+    /// did.
+    fn compare_folders_again(&mut self, id: u64, cx: &mut Context<Self>) {
+        if let Some(tab) = self.folders_mut(id) {
+            tab.judged_by = None;
+        }
+        self.read_folders(id, cx);
+    }
+
     /// Read both sides again beside the window; what is as it was keeps its
-    /// state.
+    /// state, as long as it was decided by the same rules.
     pub(super) fn read_folders(&mut self, id: u64, cx: &mut Context<Self>) {
         let settings = config::settings(cx).clone();
-        let lenient = match Lenient::new(
-            settings.compare.clone(),
-            &patterns(&settings.compare_patterns),
-        ) {
+        let mut rules = settings.compare.clone();
+        let mut written = settings.compare_patterns.clone();
+        let lenient = match Lenient::new(rules.clone(), &patterns(&written)) {
             Ok(lenient) => lenient,
             Err(why) => {
                 self.notify(
@@ -280,9 +390,10 @@ impl Workbench {
                     None,
                     cx,
                 );
-                let mut rules = settings.compare.clone();
                 rules.patterns = false;
-                Lenient::new(rules, &[]).unwrap_or_else(|_| unreachable!("no patterns, no error"))
+                written.clear();
+                Lenient::new(rules.clone(), &[])
+                    .unwrap_or_else(|_| unreachable!("no patterns, no error"))
             }
         };
         let Some(tab) = self.folders_mut(id) else {
@@ -291,6 +402,13 @@ impl Workbench {
         if let Some(job) = tab.job.take() {
             job.stop();
         }
+        let rules = Some((tab.quick, rules, written));
+        let before = if tab.judged_by == rules {
+            tab.compared.clone()
+        } else {
+            Compared::empty(&tab.sides)
+        };
+        tab.judged_by = rules;
         let likeness = Likeness {
             quick: tab.quick,
             lenient,
@@ -299,7 +417,7 @@ impl Workbench {
             list: settings.compare_leave_out.clone(),
             show: tab.shows.left_out,
         };
-        let (sides, before) = (tab.sides.clone(), tab.compared.clone());
+        let sides = tab.sides.clone();
         let job = Arc::new(Job::default());
         let (send, heard) = channel();
         tab.heard = Some(heard);
@@ -372,6 +490,8 @@ impl Workbench {
         }
         if changed {
             tab.states = tab.compared.states();
+            tab.order.take();
+            tab.viewed.take();
             cx.notify();
         }
         if tab.disk.try_iter().count() > 0 {
@@ -410,6 +530,13 @@ impl Workbench {
         };
         let p = palette(cx);
         let rows = Rc::new(tab.rows());
+        let path_key = |row: &Row| key(&tab.compared.items[row.item].path);
+        let keys: Vec<u64> = rows.iter().map(path_key).collect();
+        self.take_rows(
+            move |this| this.folders(id).map(|tab| &tab.fresh),
+            keys.iter().copied(),
+            cx,
+        );
         let sides = tab.shown_sides();
         let has_keys = tab.focus.is_focused(window);
         let count = rows.len();
@@ -417,9 +544,12 @@ impl Workbench {
             "folders",
             count,
             cx.processor(move |this, range: std::ops::Range<usize>, _, cx| {
-                rows[range]
-                    .iter()
-                    .map(|row| this.folders_row(id, row, has_keys, cx))
+                range
+                    .map(|index| {
+                        let view = this.folders_row(id, &rows[index], has_keys, cx);
+                        let fresh = this.folders(id).map(|tab| &tab.fresh);
+                        fresh_row(view, keys[index], fresh)
+                    })
                     .collect::<Vec<_>>()
             }),
         )
@@ -450,7 +580,7 @@ impl Workbench {
             .flex()
             .flex_col()
             .track_focus(&tab.focus)
-            .key_context("Compare")
+            .key_context("Compare Folders")
             .child(self.folders_head(id, cx))
             .child(
                 div()
@@ -496,6 +626,15 @@ impl Workbench {
         }
         if tab.quick {
             said.push("by size and date".into());
+        }
+        let viewed = if tab.marks.is_empty() {
+            0
+        } else {
+            let files = tab.files_that_differ().iter();
+            files.filter(|path| tab.is_viewed(path)).count()
+        };
+        if viewed > 0 {
+            said.push(format!("{viewed} viewed"));
         }
         let shows = tab.shows;
         let toggle = |change: fn(&mut FoldersTab)| {
@@ -622,8 +761,11 @@ impl Workbench {
                 ),
             )
             .child(
-                icon_button("folders.again", "refresh", "Compare again", cx)
-                    .on_click(cx.listener(move |this, _, _, cx| this.read_folders(id, cx))),
+                icon_button("folders.again", "refresh", "Compare again", cx).on_click(cx.listener(
+                    move |this, _, _, cx| {
+                        this.compare_folders_again(id, cx);
+                    },
+                )),
             )
     }
 
@@ -693,6 +835,7 @@ impl Workbench {
                 .child(said)
         });
         let selector = format!("folders.row.{}", item.path);
+        let is_viewed = !row.opens && tab.is_viewed(&item.path);
         let opens = row.opens;
         let (click_path, menu_path) = (path.clone(), path.clone());
         div()
@@ -704,6 +847,17 @@ impl Workbench {
             .flex()
             .items_center()
             .when(row.left_out, |view| view.opacity(0.5))
+            .when(is_viewed, |view| {
+                view.child(
+                    div()
+                        .absolute()
+                        .left(u(3.))
+                        .h_full()
+                        .flex()
+                        .items_center()
+                        .child(viewed_mark(cx)),
+                )
+            })
             .when(chosen, |view| view.bg(p.chosen()))
             .when(!chosen, |view| view.hover(move |style| style.bg(p.hover())))
             .when(current, |view| {
@@ -800,7 +954,9 @@ impl Workbench {
                     .child(name.to_string()),
             )
             .child(small(
-                if is_folder {
+                if present.unreadable || matches!(row.state, State::Unreadable(_)) {
+                    "unreadable".into()
+                } else if is_folder {
                     String::new()
                 } else {
                     human_size(present.size)
@@ -867,7 +1023,12 @@ impl Workbench {
     }
 
     /// Two files open as a comparison; a file one side alone has opens.
-    fn open_folders_row(&mut self, id: u64, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn open_folders_row(
+        &mut self,
+        id: u64,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let Some(tab) = self.folders(id) else {
             return;
         };
@@ -915,6 +1076,14 @@ impl Workbench {
         let act = |act: Act| Box::new(Do(act));
         let sides = tab.shown_sides();
         let mut menu = NativeMenu::new().menu("Compare or open", act(Act::CompareOpen(id)));
+        let files = tab.picked_files();
+        if !files.is_empty() {
+            let is_viewed = files.iter().all(|path| tab.is_viewed(path));
+            let stop = |path: String| Stop::Beside { tab: id, path };
+            let stops = files.into_iter().map(stop).collect();
+            let view = act(Act::View(stops, !is_viewed));
+            menu = menu.menu(view_label(is_viewed), view);
+        }
         menu = menu.separator();
         for from in &sides {
             for to in &sides {
@@ -1064,6 +1233,18 @@ impl Workbench {
             .map(|item| tab.compared.path_of(*item, to))
             .collect();
         let pairs = self.pairs(id, &copy, from, to);
+        // On a volume that takes `README.md` and `Readme.md` for one name, the
+        // file a copy goes to can be one that is to be deleted: it stays, and
+        // the copy writes over it.
+        let doomed: Vec<PathBuf> = doomed
+            .into_iter()
+            .filter(|path| {
+                let is_written = |(_, to): &(PathBuf, PathBuf)| {
+                    same_file::is_same_file(path, to).unwrap_or(false)
+                };
+                !pairs.iter().any(is_written)
+            })
+            .collect();
         if !doomed.is_empty() {
             self.delete(doomed, cx);
         }
@@ -1084,6 +1265,42 @@ impl Workbench {
 
     pub(super) fn open_picked(&mut self, id: u64, window: &mut Window, cx: &mut Context<Self>) {
         self.open_folders_row(id, window, cx);
+    }
+
+    /// Compare the files of a row in place of the ones compared before it, on
+    /// the way from file to file.
+    pub(super) fn open_beside(
+        &mut self,
+        id: u64,
+        path: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(tab) = self.folders_mut(id) else {
+            return;
+        };
+        let Some(item) = tab.compared.find(path) else {
+            return;
+        };
+        for folder in tab.compared.above(item) {
+            tab.open.insert(folder);
+        }
+        tab.choice.go(Path::new(path));
+        if let Some(index) = tab.rows().iter().position(|row| row.item == item) {
+            tab.scroll.scroll_to_item(index, ScrollStrategy::Nearest);
+        }
+        let files: Vec<PathBuf> = (0..tab.sides.len())
+            .filter(|side| tab.compared.items[item].sides[*side].is_some())
+            .map(|side| tab.compared.path_of(item, side))
+            .collect();
+        let is_list = self.active_folders() == Some(id);
+        match files.as_slice() {
+            // From the list one only goes to the next row.
+            _ if is_list => cx.notify(),
+            [] => {}
+            [one] => self.open(one, true, window, cx),
+            _ => self.compare_files(files, true, window, cx),
+        }
     }
 
     /// To the next file that differs, opening the folders above it.
@@ -1140,16 +1357,36 @@ impl Workbench {
         let Some(tab) = self.folders(id) else {
             return;
         };
-        let patch = tab.compared.patch(&tab.states);
+        let (compared, states) = (tab.compared.clone(), tab.states.clone());
         let folder = tab.sides[LEFT].parent().map(Path::to_path_buf);
-        self.save_patch(patch, folder, window, cx);
+        // Every file that differs is read: not on the way of the window.
+        let making = cx.background_spawn(async move { compared.patch(&states) });
+        cx.spawn_in(window, async move |this, cx| {
+            let patch = making.await;
+            let named =
+                |paths: &[String]| listed(&paths.iter().map(PathBuf::from).collect::<Vec<_>>());
+            let _ = this.update_in(cx, |this, window, cx| {
+                if !patch.unread.is_empty() {
+                    let said =
+                        format!("Couldn't read {}: no patch was saved", named(&patch.unread));
+                    this.notify(said, None, cx);
+                    return;
+                }
+                let note = (!patch.large.is_empty())
+                    .then(|| format!("too large to be in it: {}", named(&patch.large)));
+                this.save_patch(patch.bytes, folder, note, window, cx);
+            });
+        })
+        .detach();
     }
 
-    /// Ask where a patch goes and write it there.
+    /// Ask where a patch goes and write it there. `note` says what it leaves
+    /// out.
     pub(super) fn save_patch(
         &mut self,
-        patch: String,
+        patch: Vec<u8>,
         folder: Option<PathBuf>,
+        note: Option<String>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -1159,8 +1396,12 @@ impl Workbench {
                 return;
             };
             let written = std::fs::write(&path, patch);
+            let saved = match note {
+                Some(note) => format!("Saved as {}; {note}", name_of(&path)),
+                None => format!("Saved as {}", name_of(&path)),
+            };
             let _ = this.update(cx, |this, cx| match written {
-                Ok(()) => this.notify(format!("Saved as {}", name_of(&path)), None, cx),
+                Ok(()) => this.notify(saved, None, cx),
                 Err(e) => this.notify(
                     format!(
                         "Couldn't save the patch: {}",

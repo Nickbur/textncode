@@ -74,6 +74,11 @@ impl Workbench {
                 done.failed.push(name_of(&path));
                 continue;
             };
+            // It became a file that isn't text since it was searched.
+            if encoding::is_binary(&bytes) {
+                done.failed.push(name_of(&path));
+                continue;
+            }
             let decoded = encoding::decode(&bytes, Charset::UTF8);
             let text = &decoded.text;
             let (new, count) = matcher::replace_all(&query, &compiled, text, 0..text.len(), &with);
@@ -183,7 +188,10 @@ impl Workbench {
             return false;
         };
         editor.update(cx, |editor, cx| {
-            let is_same = editor.document.version() == version && !editor.is_locked;
+            // A tab that read its file anew begins at version 0 again.
+            let is_same = editor.document.version() == version
+                && std::sync::Arc::ptr_eq(editor.text().original(), text.original())
+                && !editor.is_locked;
             if is_same {
                 editor.adopt(changes, text, cx);
             }

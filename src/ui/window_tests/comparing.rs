@@ -34,7 +34,7 @@ impl Window {
     }
 
     /// Wait until both sides are read and every file compared.
-    fn compared(&mut self) {
+    pub(super) fn compared(&mut self) {
         for _ in 0..200 {
             std::thread::sleep(Duration::from_millis(10));
             self.wait(250);
@@ -178,6 +178,50 @@ fn two_folders_are_compared_in_a_tab() {
 }
 
 #[test]
+fn other_rules_and_compare_again_decide_every_file_anew() {
+    let mut window = Window::plain(
+        "compare-rules",
+        &[
+            ("harbor/tide.rs", "let tide = 4;\n"),
+            ("fork/tide.rs", "let tide = 5;\n"),
+        ],
+    );
+    let sides = window.sides();
+    // One size and one time: by size and date the two are the same.
+    let time = std::time::SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+    let put = |path: PathBuf, text: &str| {
+        std::fs::write(&path, text).unwrap();
+        let file = std::fs::File::options().write(true).open(&path).unwrap();
+        file.set_modified(time).unwrap();
+    };
+    put(sides[0].join("tide.rs"), "let tide = 4;\n");
+    put(sides[1].join("tide.rs"), "let tide = 5;\n");
+    window.compare(sides.clone());
+    if !window.folders(|tab| tab.quick) {
+        window.click("folders.quick");
+        window.compared();
+    }
+    let differs = |window: &mut Window| {
+        window
+            .shown_rows()
+            .contains(&("tide.rs".to_string(), State::Different))
+    };
+    assert!(!differs(&mut window), "the same by size and date");
+    window.click("folders.quick");
+    window.compared();
+    assert!(differs(&mut window), "what they hold differs");
+    // Changed in a way that leaves the size and the time as they were.
+    put(sides[0].join("tide.rs"), "let tide = 5;\n");
+    window.click("folders.again");
+    window.compared();
+    assert!(!differs(&mut window));
+    put(sides[0].join("tide.rs"), "let tide = 6;\n");
+    window.click("folders.again");
+    window.compared();
+    assert!(differs(&mut window));
+}
+
+#[test]
 fn a_double_click_compares_two_files_and_opens_one() {
     let mut window = Window::plain("compare-open", &SIDES);
     window.compare(window.sides());
@@ -245,6 +289,28 @@ fn files_are_copied_across_and_a_side_made_alike() {
         .read(|this| this.ask_alike(id, LEFT, RIGHT, true))
         .unwrap();
     assert!(question.text.contains("like the left already"));
+}
+
+#[test]
+fn a_name_that_differs_only_in_case_is_written_over_and_not_deleted() {
+    let mut window = Window::plain(
+        "compare-case",
+        &[("harbor/Readme.md", "new\n"), ("fork/README.md", "old\n")],
+    );
+    let sides = window.sides();
+    // A volume that tells the case apart has two files here: nothing to test.
+    if !sides[1].join("Readme.md").exists() {
+        return;
+    }
+    window.compare(sides.clone());
+    window.click("Right like left");
+    window.click("Make alike");
+    window.wait(500);
+    window.until_seen(|window| window.shown_rows().is_empty());
+    assert_eq!(
+        std::fs::read_to_string(sides[1].join("Readme.md")).unwrap(),
+        "new\n"
+    );
 }
 
 #[test]
@@ -391,6 +457,23 @@ fn two_files_are_edited_side_by_side_and_carried_across() {
     assert!(window.pair(|pair, _| !pair.is_dirty()));
 }
 
+#[test]
+fn what_was_typed_into_a_side_outlives_the_other_side() {
+    let mut window = Window::plain("compare-gone", &TIDES);
+    let sides = vec![window.path("harbor/tide.rs"), window.path("fork/tide.rs")];
+    window.act(Act::Compare(sides.clone()));
+    window.wait(500);
+    window.caret(1, 0);
+    window.type_in("// ");
+    window.wait(500);
+    // The right side had nothing unsaved, and its file is gone.
+    std::fs::remove_file(&sides[1]).unwrap();
+    let mut window = window.again();
+    assert_eq!(window.titles(), ["tide.rs"]);
+    assert!(window.text().starts_with("// let tide"));
+    assert!(window.read(|this| this.active_tab().unwrap().is_dirty()));
+}
+
 impl Window {
     fn scrolls(&mut self) -> [f64; 2] {
         self.pair(|pair, cx| {
@@ -460,22 +543,80 @@ fn the_sides_scroll_together_and_never_pull_each_other_back() {
 }
 
 #[test]
+fn a_side_follows_the_disk_and_never_writes_over_it() {
+    let mut window = Window::plain("compare-disk", &SIDES);
+    let sides = ["harbor/src/tide.rs", "fork/src/tide.rs"];
+    let paths = sides.map(|name| window.path(name)).to_vec();
+    window.act(Act::Compare(paths));
+    window.until_seen(|window| window.is_drawn("pair.count"));
+    // Nothing was typed: the side takes what is there now.
+    std::fs::write(window.path(sides[1]), "let tide = 6; // ebb\n").unwrap();
+    window.update(|this, _, cx| this.reread_files(cx));
+    assert_eq!(window.both()[1], "let tide = 6; // ebb\n");
+    assert!(!window.pair(|pair, _| pair.is_dirty()));
+    // The same file is open in a tab as well, and saved there.
+    window.keys("alt-right");
+    assert!(window.pair(|pair, _| pair.sides[RIGHT].dirty));
+    std::fs::write(window.path(sides[1]), "let tide = 7;\n").unwrap();
+    window.click("Save both");
+    assert_eq!(window.file(sides[1]), "let tide = 7;\n");
+    assert!(window.is_drawn("trouble.1") && !window.is_drawn("trouble"));
+    // It can be looked at beside the disk before one decides.
+    window.click("Compare");
+    let changes = window.read(|this| match &this.active_tab().unwrap().content {
+        Content::Diff(diff) => diff.changes.len(),
+        _ => panic!("the side against the disk"),
+    });
+    assert_eq!(changes, 1);
+    window.keys("ctrl-w");
+    window.click("Take the file");
+    assert_eq!(window.both()[1], "let tide = 7;\n");
+    assert!(!window.is_drawn("trouble.1"));
+    // Save all writes both sides, not only the one with the caret.
+    window.update(|this, window, cx| {
+        let pair = this.active_pair().unwrap();
+        for (side, text) in ["left\n", "right\n"].into_iter().enumerate() {
+            let editor = this.pair_editor(pair, side).unwrap();
+            editor.update(cx, |editor, cx| {
+                editor.replace_all(text.to_string(), window, cx)
+            });
+        }
+    });
+    window.keys("ctrl-alt-s");
+    assert_eq!(sides.map(|name| window.file(name)), ["left\n", "right\n"]);
+}
+
+#[test]
+fn a_side_that_became_too_large_says_so() {
+    let mut window = Window::plain("compare-large", &SIDES);
+    let sides = ["harbor/src/tide.rs", "fork/src/tide.rs"];
+    let paths = sides.map(|name| window.path(name)).to_vec();
+    window.act(Act::Compare(paths));
+    window.until_seen(|window| window.is_drawn("pair.count"));
+    let long = format!("// {}\n", "\u{44f}".repeat(120 * 1024));
+    std::fs::write(window.path(sides[0]), long).unwrap();
+    window.update(|this, _, cx| this.reread_files(cx));
+    assert_eq!(window.both()[0], "let tide = 4;\n");
+    assert!(window.is_drawn("trouble"));
+}
+
+#[test]
 fn files_that_are_not_text_are_only_same_or_different() {
-    let png = "\u{89}PNG\r\n\u{1a}\n\0\0\0\rIHDR";
-    let mut window = Window::plain("compare-binary", &[("a.png", png), ("b.png", png)]);
+    let packed = "PK\u{3}\u{4}\0\0\u{8}";
+    let mut window = Window::plain("compare-binary", &[("a.zip", packed), ("b.zip", packed)]);
     window.act(Act::Compare(vec![
-        window.path("a.png"),
-        window.path("b.png"),
+        window.path("a.zip"),
+        window.path("b.zip"),
     ]));
     window.wait(500);
     assert_eq!(
         window.notice(),
-        "a.png and b.png are not text; they are the same"
+        "a.zip and b.zip are not text; they are the same"
     );
-    std::fs::write(window.path("b.png"), b"\x89PNG\r\n\x1a\n\0\0\0\x01").unwrap();
+    std::fs::write(window.path("b.zip"), b"PK\x03\x04\0\0\x09").unwrap();
     window.act(Act::Compare(vec![
-        window.path("a.png"),
-        window.path("b.png"),
+        window.path("a.zip"),
+        window.path("b.zip"),
     ]));
     window.wait(500);
     assert!(window.notice().ends_with("they are different"));
@@ -680,6 +821,212 @@ fn comparisons_come_from_other_launches_and_explorer() {
     window.comes(window.sides(), Comparing::Now, Some(token.clone()));
     window.compared();
     assert!(token.exists());
-    window.update(|this, _, _| this.let_all_waiting_go());
+    window.update(|this, _, _| {
+        this.next_done.clear();
+        this.waiters.clear();
+    });
     assert!(!token.exists());
+}
+
+impl Window {
+    fn copy_text(&mut self, text: &str) {
+        let item = gpui_kit::ClipboardItem::new_string(text.to_string());
+        self.cx.write_to_clipboard(item);
+    }
+
+    fn active_id(&mut self) -> u64 {
+        self.read(|this| this.active_tab().unwrap().id)
+    }
+}
+
+#[test]
+fn the_clipboard_is_compared_with_a_file() {
+    let mut window = Window::plain("compare-clipboard", &TIDES);
+    window.open("fork/tide.rs");
+    window.copy_text("");
+    window.run(Cmd::CompareClipboard);
+    assert_eq!(window.notice(), "There is no text on the clipboard");
+    window.copy_text("let tide = 5;\r\nlet wind = 2;\r\n");
+    window.run(Cmd::CompareClipboard);
+    window.until_seen(|window| window.is_drawn("pair.count"));
+    assert_eq!(window.titles().last().unwrap(), "Clipboard - tide.rs");
+    assert!(window.is_drawn("pair.copy.0") && !window.is_drawn("pair.copy.1"));
+    assert_eq!(window.changes(), 2);
+    let languages = window.pair(|pair, _| pair.sides.each_ref().map(|side| side.language.name));
+    assert_eq!(languages, ["Rust", "Rust"]);
+    assert!(!window.pair(|pair, _| pair.is_dirty()));
+    // The change goes into the file, and nobody is asked about the copy.
+    window.click("pair.right.0");
+    window.click("Save both");
+    assert!(window.file("fork/tide.rs").starts_with("let tide = 5;"));
+    // The copy is there again after a restart.
+    window.wait(800);
+    let mut window = window.again();
+    window.until_seen(|window| window.is_drawn("pair.count"));
+    assert_eq!(window.both()[LEFT], "let tide = 5;\nlet wind = 2;\n");
+    assert!(!window.pair(|pair, _| pair.is_dirty()));
+    window.run(Cmd::CloseTab);
+    assert_eq!(window.titles(), ["tide.rs"], "it closes without a question");
+}
+
+#[test]
+fn tabs_without_a_file_are_compared() {
+    let mut window = Window::plain("compare-untitled", &TIDES);
+    window.run(Cmd::NewFile);
+    window.type_in("one two");
+    let first = window.active_id();
+    window.act(Act::ChooseTab(first));
+    assert_eq!(window.notice(), "one two is chosen for comparing");
+    window.run(Cmd::NewFile);
+    window.type_in("one three");
+    let second = window.active_id();
+    window.act(Act::CompareTab(second));
+    window.until_seen(|window| window.is_drawn("pair.count"));
+    assert_eq!(window.titles().last().unwrap(), "one two - one three");
+    assert_eq!(window.both(), ["one two", "one three"]);
+    // It goes to another window with both texts.
+    let id = window.active_id();
+    window.act(Act::TabToWindow(id));
+    window.wait(500);
+    assert_eq!(window.titles(), ["one two", "one three"]);
+    // A folder is nothing to compare a text with, and neither is a third side.
+    window.act(Act::CompareWithChosen(window.path("fork")));
+    assert_eq!(
+        window.notice(),
+        "A text is compared with a file, not with a folder"
+    );
+    window.act(Act::CompareWithChosen(window.path("gone.rs")));
+    assert!(window.notice().ends_with("is not there"));
+    std::fs::write(window.path("a.bin"), b"\0\x01").unwrap();
+    window.act(Act::CompareWithChosen(window.path("a.bin")));
+    window.wait(300);
+    assert_eq!(window.notice(), "a.bin is too large or not text");
+}
+
+#[test]
+fn a_field_of_the_section_stands_for_the_clipboard_or_a_tab() {
+    use crate::ui::compare_view::Loose;
+    let mut window = Window::plain("compare-loose", &TIDES);
+    window.run(Cmd::NewFile);
+    window.type_in("typed");
+    let id = window.active_id();
+    window.run(Cmd::ShowCompare);
+    window.act(Act::FillSide(LEFT, Loose::Tab(id)));
+    window.act(Act::FillSide(RIGHT, Loose::Clipboard));
+    // What was copied last counts, not what was there when it was chosen.
+    window.copy_text("copied");
+    window.click("Swap");
+    window.click("Compare");
+    window.until_seen(|window| window.is_drawn("pair.count"));
+    assert_eq!(window.both(), ["copied", "typed"]);
+    window.run(Cmd::CloseTab);
+    window.update(|this, window, cx| {
+        this.close_now(&[id], window, cx);
+        this.compare_typed(window, cx);
+    });
+    assert_eq!(window.notice(), "typed is not open any more");
+    window.update(|this, window, cx| {
+        this.compare.three = true;
+        this.fill_loose(RIGHT, Loose::Clipboard, window, cx);
+        this.fill_loose(crate::files::compare::BASE, Loose::Clipboard, window, cx);
+        this.compare_typed(window, cx);
+    });
+    assert_eq!(window.notice(), "A text without a file has one other side");
+}
+
+#[test]
+fn a_launch_waits_for_compared_pictures_as_well() {
+    let mut window = Window::plain("compare-picture-waits", &[("a.txt", "a\n")]);
+    let paths = ["one.png", "two.png"]
+        .map(|name| window.path(name))
+        .to_vec();
+    for (index, path) in paths.iter().enumerate() {
+        let side = index as u32 + 4;
+        let bytes = crate::files::picture::sample(side, side, [1, 2, 3, 255]);
+        std::fs::write(path, bytes).unwrap();
+    }
+    let token = window.token("picture.waits");
+    window.comes(paths, Comparing::Now, Some(token.clone()));
+    window.wait(300);
+    assert!(token.exists() && window.is_drawn("picture.before"));
+    window.run(Cmd::CloseTab);
+    assert!(!token.exists());
+}
+
+#[test]
+fn compared_files_stay_unwrapped_when_wrapping_is_turned_on() {
+    let long = format!("{}\nend\n", "tide ".repeat(400));
+    let files = [("a.txt", long.as_str()), ("b.txt", long.as_str())];
+    let mut window = Window::plain("compare-wrap", &files);
+    window.set(|settings| settings.word_wrap = false);
+    let sides = vec![window.path("a.txt"), window.path("b.txt")];
+    window.act(Act::Compare(sides));
+    window.wait(500);
+    window.set(|settings| settings.word_wrap = true);
+    window.wait(500);
+    let rows_apart = window.pair(|pair, cx| {
+        [LEFT, RIGHT].map(|side| {
+            let editor = pair.sides[side].editor.read(cx);
+            let top = |row| editor.row_bounds(row).unwrap().top();
+            (top(1) - top(0)) / editor.line_height().unwrap()
+        })
+    });
+    assert_eq!(rows_apart, [1., 1.]);
+}
+
+#[test]
+fn the_keys_go_through_the_rows_of_two_folders() {
+    let mut window = Window::plain("compare-keys", &SIDES);
+    window.compare(window.sides());
+    let paths = |window: &mut Window| {
+        window.folders(|tab| {
+            let rows = tab.rows();
+            let items = &tab.compared.items;
+            rows.iter()
+                .map(|row| items[row.item].path.clone())
+                .collect::<Vec<_>>()
+        })
+    };
+    let current = |window: &mut Window| {
+        let current = window.folders(|tab| tab.choice.current().map(Path::to_path_buf));
+        current.map(|path| path.to_string_lossy().into_owned())
+    };
+    let chosen = |window: &mut Window| window.folders(|tab| tab.choice.len());
+    let rows = paths(&mut window);
+    window.click("folders.row.src");
+    assert!(paths(&mut window).len() > rows.len(), "the folder opened");
+    window.keys("left");
+    assert_eq!(paths(&mut window), rows, "and closed with the key");
+    window.keys("right");
+    window.keys("right");
+    let opened = paths(&mut window);
+    let inside = opened
+        .iter()
+        .position(|path| path == "src")
+        .map(|at| opened[at + 1].clone());
+    assert_eq!(current(&mut window), inside, "into the folder");
+    window.keys("left");
+    assert_eq!(current(&mut window).as_deref(), Some("src"), "back to it");
+    window.keys("home");
+    let first = paths(&mut window)[0].clone();
+    assert_eq!(current(&mut window), Some(first));
+    window.keys("shift-down shift-down");
+    assert_eq!(chosen(&mut window), 3);
+    window.keys("ctrl-a");
+    assert_eq!(chosen(&mut window), paths(&mut window).len());
+    window.keys("escape");
+    assert_eq!(chosen(&mut window), 0);
+    window.keys("end");
+    let last = paths(&mut window).last().cloned();
+    assert_eq!(current(&mut window), last);
+    // src is still open.
+    window.click("folders.row.src/tide.rs");
+    window.keys("enter");
+    window.wait(500);
+    assert!(
+        window
+            .titles()
+            .iter()
+            .any(|title| title == "tide.rs - tide.rs")
+    );
 }

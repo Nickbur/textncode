@@ -100,6 +100,19 @@ fn a_file_dropped_on_a_tab_gives_it_its_text() {
     let gone = window.path("gone.txt");
     window.update(|this, window, cx| this.insert_files(id, &[gone], window, cx));
     assert!(window.notice().contains("can't be read"));
+    // A file of 33 MB that takes no room on the disk.
+    let large = window.path("large.log");
+    let file = std::fs::File::create(&large).unwrap();
+    file.set_len(crate::files::disk::WHOLE + 1024 * 1024)
+        .unwrap();
+    window.update(|this, window, cx| this.insert_files(id, &[large], window, cx));
+    assert!(window.notice().contains("too large"));
+    assert_eq!(
+        window.text(),
+        "two
+one
+"
+    );
 }
 
 #[test]

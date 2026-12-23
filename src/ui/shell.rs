@@ -3,6 +3,7 @@
 
 use super::command::{Cmd, Run};
 use super::controls::{drawing, hint};
+use super::motion::{APPEAR, grow};
 use super::theme::{CONTROL, hsla, palette, u};
 use super::title::{Parts, title};
 use super::{Drag, MAX_SIDEBAR, MIN_SIDEBAR, Section, Workbench, config};
@@ -10,11 +11,37 @@ use crate::files::name_of;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
+/// The number on an item of the rail.
+fn badge(count: usize, cx: &App) -> Option<Div> {
+    let p = palette(cx);
+    (count > 0).then(|| {
+        div()
+            .absolute()
+            .top(u(3.))
+            .left(u(24.))
+            .px(u(4.))
+            .whitespace_nowrap()
+            .rounded_full()
+            .border_1()
+            .border_color(hsla(p.deep))
+            .bg(hsla(p.badge))
+            .text_color(hsla(p.badge_fg))
+            .text_size(u(9.))
+            .child(if count > 999 {
+                "999+".to_string()
+            } else {
+                count.to_string()
+            })
+    })
+}
+
 impl Workbench {
     pub(super) fn rail(&self, cx: &mut Context<Self>) -> Div {
         let p = palette(cx);
         let waiting = self.waiting();
         let shown = |section: Section| self.sidebar && self.section == section;
+        let notes = self.open_notes(cx);
+        let has_notes = notes > 0 || self.waiting_agents(cx).is_some() || shown(Section::Notes);
         div()
             .w(u(60.))
             .h_full()
@@ -43,27 +70,7 @@ impl Workbench {
                     shown(Section::Changes),
                     cx,
                 )
-                .when(waiting > 0, |item| {
-                    item.child(
-                        div()
-                            .absolute()
-                            .top(u(3.))
-                            .left(u(24.))
-                            .px(u(4.))
-                            .whitespace_nowrap()
-                            .rounded_full()
-                            .border_1()
-                            .border_color(hsla(p.deep))
-                            .bg(hsla(p.badge))
-                            .text_color(hsla(p.badge_fg))
-                            .text_size(u(9.))
-                            .child(if waiting > 999 {
-                                "999+".to_string()
-                            } else {
-                                waiting.to_string()
-                            }),
-                    )
-                }),
+                .children(badge(waiting, cx)),
             )
             .child(self.rail_item(
                 Cmd::ShowCompare,
@@ -81,9 +88,13 @@ impl Workbench {
                     cx,
                 ))
             })
+            .when(has_notes, |rail| {
+                let item =
+                    self.rail_item(Cmd::ShowNotes, "note", "Notes", shown(Section::Notes), cx);
+                rail.child(item.children(badge(notes, cx)))
+            })
             .child(div().flex_1())
             .child(self.rail_item(Cmd::Settings, "settings", "Settings", false, cx))
-            .child(self.rail_item(Cmd::About, "about", "About", false, cx))
     }
 
     fn rail_item(
@@ -139,6 +150,7 @@ impl Workbench {
                 Section::Search => self.search.focus(window, cx),
                 Section::Changes => self.focus_message(window, cx),
                 Section::Compare => self.focus_compare(window, cx),
+                Section::Notes => self.refresh_note_places(cx),
                 Section::Scripts => {
                     let filter = self.scripts.filter.clone();
                     filter.update(cx, |input, cx| input.focus(window, cx));
@@ -147,6 +159,55 @@ impl Workbench {
         }
         self.settle(window, cx);
         cx.notify();
+    }
+
+    /// Whether the sidebar was shown or hidden just now: it grows to its width
+    /// or shrinks away over a short time. A window that opens has it in place.
+    pub(super) fn turn_sidebar(&mut self, cx: &mut Context<Self>) -> Option<(bool, u64)> {
+        let before = self.sidebar_drawn.replace(self.sidebar);
+        if before.is_some_and(|before| before != self.sidebar) && !cx.reduce_motion() {
+            let number = self.next_motion();
+            self.sidebar_turn = Some((self.sidebar, number));
+            cx.spawn(async move |this, cx| {
+                cx.background_executor().timer(APPEAR).await;
+                let _ = this.update(cx, |this, cx| {
+                    if this
+                        .sidebar_turn
+                        .is_some_and(|(_, turned)| turned == number)
+                    {
+                        this.sidebar_turn = None;
+                        cx.notify();
+                    }
+                });
+            })
+            .detach();
+        }
+        self.sidebar_turn
+    }
+
+    /// The sidebar, growing or shrinking while it is shown or hidden.
+    pub(super) fn moving_sidebar(
+        &mut self,
+        turn: Option<(bool, u64)>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let view = self.sidebar_view(window, cx);
+        let Some((shown, number)) = turn else {
+            return view.into_any_element();
+        };
+        let width = u(self.sidebar_width).to_pixels(window.rem_size());
+        div()
+            .debug_selector(|| "sidebar-place".into())
+            .h_full()
+            .flex_none()
+            .overflow_hidden()
+            .child(view)
+            .with_animation(("sidebar", number as usize), grow(), move |place, done| {
+                let part = if shown { done } else { 1. - done };
+                place.w(width * part)
+            })
+            .into_any_element()
     }
 
     pub(super) fn sidebar_view(
@@ -162,6 +223,7 @@ impl Workbench {
             Section::Changes => self.changes_sidebar(window, cx),
             Section::Compare => self.compare_sidebar(window, cx),
             Section::Scripts => self.scripts_sidebar(window, cx),
+            Section::Notes => self.notes_sidebar(cx),
         };
         div()
             .id("sidebar")
@@ -281,7 +343,7 @@ impl Workbench {
             Drag::Details(id) => self.drag_details(id, at, cx),
             Drag::About(id) => self.drag_about(id, at, cx),
             Drag::Versions => self.drag_versions(at, config::settings(cx).scale),
-            Drag::Minimap => self.drag_minimap(at, cx),
+            Drag::Minimap => self.drag_minimap(at, false, cx),
             Drag::DiffMap(id) => self.drag_diff_map(id, at, window, cx),
         }
         cx.notify();
@@ -291,8 +353,10 @@ impl Workbench {
         match self.drag.take() {
             None => return,
             Some(Drag::Sidebar) => {
+                // This window keeps it, and a new one begins with it.
                 let width = self.sidebar_width;
                 config::update(cx, |settings| settings.sidebar_width = width);
+                self.keep_session(cx);
             }
             Some(Drag::Details(_) | Drag::About(_)) => {
                 if let Some(panel) = self.held_panel.take() {

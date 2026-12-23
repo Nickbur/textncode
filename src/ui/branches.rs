@@ -3,12 +3,15 @@
 
 use super::act::{Act, Reset};
 use super::dialogs::{Dialog, Naming, Purpose, Question};
+use super::working::Busy;
 use super::{Workbench, config};
 use crate::git::job::Job;
-use crate::git::{Git, GitError, Operation};
+use crate::git::{END_OF_OPTIONS, Git, GitError, Operation};
 use crate::settings::Settings;
 use gpui_kit::*;
 use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 impl Workbench {
@@ -17,29 +20,26 @@ impl Workbench {
     pub(super) fn refused(&mut self, error: GitError, cx: &mut Context<Self>) {
         let unmerged = error
             .command
-            .strip_prefix("git branch --delete ")
+            .strip_prefix("git branch --delete --end-of-options ")
             .filter(|_| error.said.contains("not fully merged"));
         if let Some(name) = unmerged {
             let act = Act::ForceDeleteBranch(name.to_string());
             self.in_window(cx, |this, window, cx| this.act(act, window, cx));
             return;
         }
-        let blocked = error
-            .said
-            .contains("would be overwritten by checkout")
-            .then(|| switched_to(&error.command))
-            .flatten();
-        if let Some(name) = blocked {
+        let blocked = error.said.contains("would be overwritten by checkout");
+        let asked = blocked.then(|| way_out(&error.command)).flatten();
+        if let Some((title, then, other)) = asked {
             let question = Question {
-                title: format!("Switch to {name}"),
+                title,
                 text: "Some changed files are different there. The changes can come along, or wait in the stash until you are back.".into(),
                 items: overwritten(&error.said),
                 accept: "Bring them along",
                 typed: None,
                 danger: false,
                 tick: None,
-                other: Some(("Leave them in the stash", Act::SwitchStashed(name.clone(), false))),
-                then: Act::SwitchStashed(name, true),
+                other: Some(("Leave them in the stash", other)),
+                then,
             };
             self.show_dialog(Dialog::Ask(Box::new(question)), cx);
             return;
@@ -55,9 +55,11 @@ impl Workbench {
         said: String,
         cx: &mut Context<Self>,
     ) {
+        let remote = args.first().is_some_and(|name| REMOTE.contains(name));
         let args: Vec<String> = args.iter().map(|arg| (*arg).to_string()).collect();
-        self.change(
+        self.change_as(
             label,
+            remote,
             move |git| git.change(&args.iter().map(String::as_str).collect::<Vec<_>>()),
             move |this, cx| {
                 if !said.is_empty() {
@@ -99,31 +101,35 @@ impl Workbench {
             Act::Switch(name) => self.switch(&name, cx),
             Act::DeleteBranch(name) => {
                 let said = format!("Deleted {name}");
-                self.plain(None, &["branch", "--delete", &name], said, cx);
+                let args = ["branch", "--delete", END_OF_OPTIONS, &name];
+                self.plain(None, &args, said, cx);
             }
             Act::ForceDeleteBranch(name) => {
                 let said = format!("Deleted {name}");
-                self.plain(None, &["branch", "--delete", "--force", &name], said, cx);
+                let args = ["branch", "--delete", "--force", END_OF_OPTIONS, &name];
+                self.plain(None, &args, said, cx);
             }
             Act::MergeBranch(name) => {
                 let said = format!("Merged {name}");
                 let mut args = vec!["merge", "--no-edit"];
                 args.extend(config::settings(cx).merge.flag());
-                args.push(&name);
+                args.extend([END_OF_OPTIONS, &name]);
                 self.plain(Some("Merging"), &args, said, cx);
             }
             Act::MergeCommit(name) => {
                 let said = format!("Merged {name}");
-                let args = ["merge", "--no-edit", "--no-ff", &name];
+                let args = ["merge", "--no-edit", "--no-ff", END_OF_OPTIONS, &name];
                 self.plain(Some("Merging"), &args, said, cx);
             }
             Act::RebaseOnto(name) => {
                 let said = format!("Rebased onto {}", super::act::short(&name));
-                self.plain(Some("Rebasing"), &["rebase", &name], said, cx);
+                let args = ["rebase", END_OF_OPTIONS, &name];
+                self.plain(Some("Rebasing"), &args, said, cx);
             }
             Act::DeleteTag(name) => {
                 let said = format!("Deleted {name}");
-                self.plain(None, &["tag", "--delete", &name], said, cx);
+                let args = ["tag", "--delete", END_OF_OPTIONS, &name];
+                self.plain(None, &args, said, cx);
             }
             Act::PushTag(name) => {
                 let remote = self.main_remote();
@@ -135,12 +141,19 @@ impl Workbench {
                 let remote = self.main_remote();
                 let said = format!("Pushed {name} to {remote}");
                 let mut args = push_arguments(config::settings(cx));
-                args.extend(["--set-upstream", &remote, &name]);
+                args.extend(["--set-upstream", END_OF_OPTIONS, &remote, &name]);
                 self.plain(Some("Pushing"), &args, said, cx);
             }
-            Act::ForcePush => {
-                let args = ["push", "--force-with-lease"];
+            Act::ForcePushOver(lease) => {
+                let mut args = vec!["push"];
+                args.extend(lease.as_deref());
                 self.plain(Some("Pushing"), &args, "Pushed".into(), cx);
+            }
+            Act::CreateStashed(name, from, bring) => {
+                let args = ["switch", "--create", &name, END_OF_OPTIONS, &from]
+                    .map(String::from)
+                    .to_vec();
+                self.stashed_around(args, &name, format!("On {name}"), bring, cx);
             }
             Act::StashApply(index) => self.on_stash("apply", index, "Applied the stash", cx),
             Act::StashPop(index) => self.on_stash("pop", index, "Popped the stash", cx),
@@ -156,7 +169,8 @@ impl Workbench {
             Act::Reset(hash, how) => self.reset(&hash, how, cx),
             Act::CheckOut(hash) => {
                 let said = format!("HEAD is at {} now, on no branch", super::act::short(&hash));
-                self.plain(None, &["switch", "--detach", &hash], said, cx);
+                let args = ["switch", "--detach", END_OF_OPTIONS, &hash];
+                self.plain(None, &args, said, cx);
             }
             Act::AbortOperation => self.end_operation("--abort", cx),
             // The rest runs in the window and never comes here.
@@ -179,14 +193,29 @@ impl Workbench {
         self.change(
             None,
             move |git| {
+                // "Ours" is stage 2 of the index and "theirs" stage 3.
+                let stage = if side == "--ours" { " 2" } else { " 3" };
+                let listed = git.read(&["ls-files", "--unmerged", "-z"])?;
                 for name in &names {
+                    let stages: Vec<&str> = listed
+                        .split('\0')
+                        .filter_map(|record| record.split_once('\t'))
+                        .filter(|(_, path)| path == name)
+                        .map(|(info, _)| info)
+                        .collect();
+                    // Resolved in the meantime, by another program.
+                    if stages.is_empty() {
+                        continue;
+                    }
                     let name = std::slice::from_ref(name);
-                    // Deleted on the side that was chosen: there is nothing to
-                    // take.
-                    if git.change_files(&["checkout", side], name).is_err() {
-                        git.change_files(&["rm", "--quiet"], name)?;
-                    } else {
+                    if stages.iter().any(|info| info.ends_with(stage)) {
+                        // A checkout that fails here, at a filter for one, must
+                        // not end with the file removed.
+                        git.change_files(&["checkout", side], name)?;
                         git.change_files(&["add"], name)?;
+                    } else {
+                        // Deleted on that side: there is nothing to take.
+                        git.change_files(&["rm", "--quiet"], name)?;
                     }
                 }
                 Ok(String::new())
@@ -227,16 +256,22 @@ impl Workbench {
         }
         let local = name.split_once('/').map_or(name, |(_, local)| local);
         let words = |words: &[&str]| words.iter().map(ToString::to_string).collect();
+        // A blocked "Check out" of a commit comes here with its whole hash.
+        let commit = super::act::short(name) != name;
         if let Some(own) = own {
-            (words(&["switch", &own.name]), format!("On {}", own.name))
+            let args = ["switch", END_OF_OPTIONS, &own.name];
+            (words(&args), format!("On {}", own.name))
         } else if remote {
-            let args = ["switch", "--create", local, "--track", name];
+            let args = ["switch", "--create", local, "--track", END_OF_OPTIONS, name];
             (words(&args), format!("On {local}"))
-        } else if tag {
-            let said = format!("HEAD is at {name} now, on no branch");
-            (words(&["switch", "--detach", name]), said)
+        } else if tag || commit {
+            let said = format!("HEAD is at {} now, on no branch", super::act::short(name));
+            (words(&["switch", "--detach", END_OF_OPTIONS, name]), said)
         } else {
-            (words(&["switch", name]), format!("On {name}"))
+            (
+                words(&["switch", END_OF_OPTIONS, name]),
+                format!("On {name}"),
+            )
         }
     }
 
@@ -249,24 +284,47 @@ impl Workbench {
     /// Put the changes aside, switch, and bring them along when asked to.
     fn switch_stashed(&mut self, name: &str, bring: bool, cx: &mut Context<Self>) {
         let (args, said) = self.switch_arguments(name);
+        self.stashed_around(args, name, said, bring, cx);
+    }
+
+    /// Run a switch with the changes put aside first.
+    fn stashed_around(
+        &mut self,
+        args: Vec<String>,
+        name: &str,
+        said: String,
+        bring: bool,
+        cx: &mut Context<Self>,
+    ) {
         let note = format!("Before switching to {name}");
+        let stashed = Arc::new(AtomicBool::new(false));
+        let stashing = stashed.clone();
         self.change(
             Some("Switching"),
             move |git| {
+                // git succeeds also with nothing to put aside, and popping then
+                // would take an older entry.
+                let top = || git.read(&["rev-parse", "--verify", "--quiet", "refs/stash"]);
+                let before = top().ok();
                 git.change(&["stash", "push", "--include-untracked", "--message", &note])?;
+                let put_aside = top().ok() != before;
+                stashing.store(put_aside, Ordering::Relaxed);
                 let args: Vec<&str> = args.iter().map(String::as_str).collect();
                 if let Err(error) = git.change(&args) {
-                    // Nothing happened, so nothing stays put aside.
-                    git.change(&["stash", "pop"])?;
+                    // Nothing happened, so all goes back as it was, the staged
+                    // files too.
+                    if put_aside {
+                        git.change(&["stash", "pop", "--index"])?;
+                    }
                     return Err(error);
                 }
-                if bring {
+                if bring && put_aside {
                     git.change(&["stash", "pop"])?;
                 }
                 Ok(String::new())
             },
             move |this, cx| {
-                let said = if bring {
+                let said = if bring || !stashed.load(Ordering::Relaxed) {
                     said
                 } else {
                     format!("{said}. The changes are in the stash")
@@ -336,13 +394,16 @@ impl Workbench {
         cx: &mut Context<Self>,
     ) {
         let mut args = vec!["switch", "--create", &name];
-        args.extend(from.as_deref());
+        if let Some(from) = &from {
+            args.extend([END_OF_OPTIONS, from]);
+        }
         self.plain(None, &args, format!("On {name}"), cx);
     }
 
     pub(super) fn rename_branch(&mut self, old: String, new: String, cx: &mut Context<Self>) {
         let said = format!("{old} is called {new} now");
-        self.plain(None, &["branch", "--move", &old, &new], said, cx);
+        let args = ["branch", "--move", END_OF_OPTIONS, &old, &new];
+        self.plain(None, &args, said, cx);
     }
 
     /// With a message it is a tag that knows who made it and when.
@@ -463,7 +524,7 @@ impl Workbench {
                 if bytes.last().is_some_and(|last| *last != b'\n') {
                     bytes.push(b'\n');
                 }
-                bytes.extend(format!("/{name}\n").bytes());
+                bytes.extend(format!("/{}\n", ignore_pattern(name)).bytes());
                 std::fs::write(&path, bytes)
             }
         };
@@ -532,6 +593,12 @@ impl Workbench {
                 for git in turn {
                     let root = git.root.clone();
                     let args = args.clone();
+                    let begun = this.update(cx, |this, cx| {
+                        this.begin_busy(Busy::Remote, &root, cx);
+                    });
+                    if begun.is_err() {
+                        return;
+                    }
                     let fetched = cx
                         .background_spawn(async move {
                             Job::within(FETCH_LIMIT)
@@ -540,10 +607,12 @@ impl Workbench {
                                 .is_ok()
                         })
                         .await;
-                    if !fetched {
-                        continue;
-                    }
-                    let looked = this.update(cx, |this, cx| this.look_at(vec![root], cx));
+                    let looked = this.update(cx, |this, cx| {
+                        this.end_busy(Busy::Remote, &root, cx);
+                        if fetched {
+                            this.look_at(vec![root], cx);
+                        }
+                    });
                     if looked.is_err() {
                         return;
                     }
@@ -602,18 +671,30 @@ impl Workbench {
         }
     }
 
-    /// Commits of the upstream that a force push would drop.
-    pub(super) fn commits_to_overwrite(&self) -> Vec<String> {
+    /// The branch of the remote that a push writes, and the commit it was at
+    /// when it was last heard of.
+    pub(super) fn push_target(&self) -> Option<(String, String)> {
+        let git = self.repository()?;
+        let read = |args: &[&str]| Some(git.read(args).ok()?.trim().to_string());
+        let tracking = read(&["rev-parse", "--symbolic-full-name", "@{push}"])?;
+        // The name of a remote can have slashes, the longest one that fits is it.
+        let branch = self
+            .refs()?
+            .remotes
+            .iter()
+            .filter_map(|remote| tracking.strip_prefix(&format!("refs/remotes/{remote}/")))
+            .min_by_key(|branch| branch.len())?;
+        let commit = read(&["rev-parse", "--verify", &tracking])?;
+        Some((format!("refs/heads/{branch}"), commit))
+    }
+
+    /// Commits of the remote that a force push would drop.
+    pub(super) fn commits_to_overwrite(&self, theirs: &str) -> Vec<String> {
         let Some(git) = self.repository() else {
             return Vec::new();
         };
-        let args = [
-            "log",
-            "--format=%h %s",
-            "--max-count=200",
-            "HEAD..@{upstream}",
-        ];
-        git.read(&args)
+        let range = format!("HEAD..{theirs}");
+        git.read(&["log", "--format=%h %s", "--max-count=200", &range])
             .map(|text| text.lines().map(str::to_string).collect())
             .unwrap_or_default()
     }
@@ -634,8 +715,26 @@ impl Workbench {
 /// Repositories fetched at the same time when nobody asked for it.
 const FETCHES: usize = 4;
 
+/// The commands that talk to a server.
+const REMOTE: [&str; 3] = ["fetch", "pull", "push"];
+
 /// A server that doesn't answer would keep a quiet fetch waiting for ever.
 const FETCH_LIMIT: Duration = Duration::from_secs(600);
+
+/// A name as a pattern of `.gitignore` that means this file and no other:
+/// `[id].vue` as it stands would leave out `d.vue`.
+fn ignore_pattern(name: &str) -> String {
+    let kept = name.trim_end_matches(' ');
+    let mut pattern = String::with_capacity(name.len());
+    for letter in kept.chars() {
+        if matches!(letter, '\\' | '*' | '?' | '[') {
+            pattern.push('\\');
+        }
+        pattern.push(letter);
+    }
+    pattern.push_str(&"\\ ".repeat(name.len() - kept.len()));
+    pattern
+}
 
 pub(super) fn push_arguments(settings: &Settings) -> Vec<&'static str> {
     let mut args = vec!["push"];
@@ -672,6 +771,20 @@ fn switched_to(command: &str) -> Option<String> {
     rest.rsplit(' ').next().map(str::to_string)
 }
 
+/// What a refused "git switch" leads on to: the title of the question and what
+/// its two buttons do. A new branch that was to be made is still made.
+fn way_out(command: &str) -> Option<(String, Act, Act)> {
+    let words: Vec<&str> = command.split(' ').collect();
+    if let ["git", "switch", "--create", name, END_OF_OPTIONS, from] = words[..] {
+        let create = |bring| Act::CreateStashed(name.into(), from.into(), bring);
+        return Some((format!("Create {name}"), create(true), create(false)));
+    }
+    let name = switched_to(command)?;
+    let title = format!("Switch to {}", super::act::short(&name));
+    let switch = |bring| Act::SwitchStashed(name.clone(), bring);
+    Some((title, switch(true), switch(false)))
+}
+
 /// The files git names when a switch would write over them.
 fn overwritten(said: &str) -> Vec<String> {
     said.lines()
@@ -685,6 +798,14 @@ mod tests {
     use super::*;
     // The glob of GPUI brings a `test` of its own along.
     use std::prelude::v1::test;
+
+    #[test]
+    fn a_name_on_the_ignore_list_is_no_pattern() {
+        assert_eq!(ignore_pattern("pages/[id].vue"), r"pages/\[id].vue");
+        assert_eq!(ignore_pattern(r"a*b?c\d"), r"a\*b\?c\\d");
+        assert_eq!(ignore_pattern("notes  "), r"notes\ \ ");
+        assert_eq!(ignore_pattern("src/"), "src/");
+    }
 
     #[test]
     fn a_copy_is_called_by_the_end_of_its_address() {
@@ -720,6 +841,19 @@ mod tests {
         // unslop-allow: the words are those of git
         let said = "error: Your local changes to the following files would be overwritten by checkout:\n\tsrc/a.rs\n\tb.rs\nPlease commit";
         assert_eq!(overwritten(said), ["src/a.rs", "b.rs"]);
+    }
+
+    #[test]
+    fn a_refused_new_branch_is_asked_about_as_a_new_one() {
+        let refused = "git switch --create aside --end-of-options main";
+        let (title, then, other) = way_out(refused).unwrap();
+        assert_eq!(title, "Create aside");
+        let create = |bring| Act::CreateStashed("aside".into(), "main".into(), bring);
+        assert_eq!((then, other), (create(true), create(false)));
+        let tracked = "git switch --create store --track --end-of-options origin/store";
+        let (title, ..) = way_out(tracked).unwrap();
+        assert_eq!(title, "Switch to origin/store");
+        assert_eq!(way_out("git merge x"), None);
     }
 
     #[test]

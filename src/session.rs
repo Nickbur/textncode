@@ -22,6 +22,10 @@ pub struct Session {
     pub repositories: Vec<PathBuf>,
     pub section: usize,
     pub sidebar: bool,
+    /// In the units of the interface at 100%; 0 in a session from before it
+    /// was kept here.
+    pub sidebar_width: f32,
+    pub status_hidden: bool,
     pub groups: Vec<Vec<Tab>>,
     pub active: Vec<usize>,
     pub active_group: usize,
@@ -36,10 +40,15 @@ pub struct Tab {
     pub path: Option<PathBuf>,
     /// The preview of a Markdown file and not its text.
     pub preview: bool,
+    /// A picture, or an SVG drawn as one.
+    pub picture: bool,
     /// The name of a tab that has no file yet.
     pub name: String,
     /// The file beside `session.json` with its unsaved text.
     pub unsaved: Option<String>,
+    /// The text of a comparison without a file, as it was taken: nobody has
+    /// typed into it.
+    pub copied: bool,
     /// The size and the time of the file when it was read, to tell whether it
     /// changed while the program was closed.
     pub size: u64,
@@ -51,6 +60,10 @@ pub struct Tab {
     /// The lines that are folded.
     pub folded: Vec<usize>,
     pub encoding: String,
+    /// The encoding a large file is to be saved with, chosen but not saved
+    /// yet. `encoding` is the one it was read with: the changes of its journal
+    /// count the places of that reading.
+    pub save_encoding: Option<String>,
     pub mark: bool,
     pub ending: LineEnding,
     pub language: Option<String>,
@@ -58,6 +71,21 @@ pub struct Tab {
     pub compare: Vec<PathBuf>,
     /// The two texts of a comparison of files, each kept like a tab.
     pub sides: Vec<Tab>,
+    /// A comparison of two branches.
+    pub branches: Option<Branches>,
+}
+
+/// Which branches a tab compares, as it is written down for the next start.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Branches {
+    pub root: PathBuf,
+    /// The one that is compared with, "main" for most.
+    pub from: String,
+    /// The one that is looked at.
+    pub to: String,
+    /// Only what the second one did since the two parted.
+    pub since: bool,
 }
 
 /// An unsaved text as it was kept.

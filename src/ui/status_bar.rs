@@ -7,10 +7,12 @@ use super::commit::sync_hint;
 use super::controls::{drawing, hint};
 use super::files::{ending_label, ending_name};
 use super::huge_tab::HugeTab;
+use super::motion::turning;
 use super::palette::Offer;
 use super::tabs::Content;
 use super::text_tab::TextTab;
 use super::theme::{hsla, palette, tabular_numbers, u};
+use super::working::Busy;
 use super::{Workbench, act::Act, config};
 use crate::files::{grouped, human_size};
 use crate::huge::document::Selection;
@@ -28,6 +30,8 @@ struct Said {
     /// How much of the file was looked through so far.
     reading: Option<f32>,
     read_only: bool,
+    /// Where the file lies, when a link led to it.
+    link: Option<String>,
     chosen: Option<String>,
     /// The line and the column of the caret, from 0.
     position: (usize, usize),
@@ -62,6 +66,7 @@ impl Said {
             size: text.size,
             reading: None,
             read_only: text.read_only,
+            link: text.link.as_ref().map(|link| link.display().to_string()),
             chosen: chosen(selections.len(), selected, lines),
             position: (position.line as usize, position.character as usize),
             indent: indent(text.spaces, text.width),
@@ -85,6 +90,7 @@ impl Said {
             size: huge.stamp.size,
             reading: huge.reading(cx),
             read_only: huge.read_only,
+            link: huge.link.as_ref().map(|link| link.display().to_string()),
             chosen: chosen(editor.selections.len(), selected, lines),
             position: (line as usize, column as usize),
             indent: indent(editor.habits.spaces, editor.habits.width),
@@ -121,6 +127,26 @@ fn indent(spaces: bool, width: usize) -> String {
 }
 
 impl Workbench {
+    /// Put away it comes back while something runs that can be stopped there,
+    /// and while a merge, a rebase or an agent waits.
+    pub(super) fn shows_status_bar(&self, cx: &App) -> bool {
+        let waits = self
+            .status()
+            .is_some_and(|status| status.operation.is_some());
+        !self.status_hidden || self.working.is_some() || waits || self.waiting_agents(cx).is_some()
+    }
+
+    pub(super) fn toggle_status_bar(&mut self, cx: &mut Context<Self>) {
+        self.status_hidden = !self.status_hidden;
+        if self.status_hidden {
+            let said =
+                "The status bar is hidden. Toggle status bar in the View menu brings it back";
+            self.notify(said, None, cx);
+        }
+        self.keep_session(cx);
+        cx.notify();
+    }
+
     pub(super) fn status_bar(&self, cx: &mut Context<Self>) -> Div {
         let p = palette(cx);
         let bar = div()
@@ -140,16 +166,19 @@ impl Workbench {
             .children(self.unsaved(cx))
             .children(self.branch_part(cx))
             .children(self.working_part(cx))
+            .children(self.notes_part(cx))
             .child(div().flex_1());
         match self.active_tab().map(|tab| &tab.content) {
             Some(Content::Text(text)) => self.text_parts(bar, Said::of_text(text, cx), cx),
             Some(Content::Huge(huge)) => self.text_parts(bar, Said::of_huge(huge, cx), cx),
-            Some(Content::Diff(diff)) => {
-                let changes = diff.changes.len();
-                let word = if changes == 1 { "change" } else { "changes" };
-                bar.child(part(format!("{changes} {word}")))
-            }
-            _ => bar,
+            _ => match self.active_tab().and_then(|tab| tab.diff()) {
+                Some(diff) if !diff.shows_pictures() => {
+                    let changes = diff.changes.len();
+                    let word = if changes == 1 { "change" } else { "changes" };
+                    bar.child(part(format!("{changes} {word}")))
+                }
+                _ => bar,
+            },
         }
     }
 
@@ -204,9 +233,10 @@ impl Workbench {
         let sync = (!here.refs.remotes.is_empty()).then(|| {
             let icon = if published { "sync" } else { "cloud" };
             let far = div().children(distance(status.behind, status.ahead, ink));
+            let turns = self.turns(Busy::Remote, &here.git.root);
             pressed("status.sync", far, sync_hint(status), cx)
                 .flex_row_reverse()
-                .child(drawing(icon, 13., ink))
+                .child(turning(drawing(icon, 13., ink), "status-sync-turn", turns))
                 .on_click(dispatch(Cmd::Sync))
         });
         let graph = pressed(
@@ -265,6 +295,12 @@ impl Workbench {
             bar.child(part(human_size(said.size)))
         })
         .when(said.read_only, |bar| bar.child(part("read-only")))
+        .children(said.link.map(|target| {
+            part("link")
+                .id("status.link")
+                .debug_selector(|| "status.link".into())
+                .tooltip(hint(format!("The file lies in {target}")))
+        }))
         .children(
             said.chosen
                 .map(|chosen| part(chosen).debug_selector(|| "status.chosen".into())),

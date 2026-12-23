@@ -1,15 +1,19 @@
 //! The two texts of a comparison (spec 8.3): where they are read from, and
 //! what differs. Large files are compared in parts and never held in memory.
 
-use super::diff_map::DiffMap;
+use super::diff_map::{DiffMap, Tone};
+use super::picture_tab::Shown;
 use crate::files::disk::{Stamp, WHOLE};
+use crate::files::picture::{Kind, Picture};
 use crate::git::diff::{self, Change, aligned};
-use crate::git::{Git, GitError};
+use crate::git::{Git, GitError, overlooking};
 use crate::huge::compare;
 use crate::huge::document::Text;
 use crate::huge::source::Original;
+use crate::settings::Settings;
 use crate::text::encoding::{self, Charset};
 use crate::text::language::{self, Language};
+use crate::text::sameness::Overlooked;
 use gpui_kit::component::diff::DiffFile;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -32,10 +36,12 @@ pub(crate) enum Source {
     Staged,
     /// Two commits.
     Commits { from: String, to: String },
-    /// The file on the disk with the tab.
-    Disk { tab: u64 },
+    /// The file on the disk with a text of a tab.
+    Disk { tab: u64, side: usize },
     /// Two files, each with what is typed in its tab (spec CV62).
     Files { old: PathBuf, new: PathBuf },
+    /// The file as another branch has it, with the file as it is here.
+    Branch { rev: String },
 }
 
 /// A text of a comparison before it is looked at.
@@ -47,6 +53,8 @@ pub(super) enum Side {
     Bytes(Vec<u8>),
     /// A large file. Two with the same name are the same text.
     Parts(String, Text),
+    /// The commit a submodule stands at.
+    Module(String),
 }
 
 impl Side {
@@ -66,12 +74,24 @@ impl Side {
 
     pub fn is_binary(&self) -> bool {
         match self {
-            Side::Nothing => false,
+            Side::Nothing | Side::Module(_) => false,
             Side::Bytes(bytes) => encoding::is_binary(bytes),
             Side::Parts(_, text) => {
                 let start = text.read(0..text.floor(encoding::PROBE as u64));
                 start.contains('\0')
             }
+        }
+    }
+
+    /// The side as a picture; the reason when it is one nobody can show.
+    fn picture(&self, kind: Kind) -> Result<Option<Shown>, &'static str> {
+        match self {
+            Side::Nothing | Side::Module(_) => Ok(None),
+            Side::Bytes(bytes) => {
+                let picture = Picture::read(kind, bytes.clone())?;
+                Ok(Some(Shown::new(picture)))
+            }
+            Side::Parts(..) => Err("This picture is too large to show"),
         }
     }
 
@@ -84,12 +104,14 @@ impl Side {
                 Err(e) => encoding::decode(e.as_bytes(), Charset::UTF8).text,
             }),
             Side::Parts(_, text) => Some(text.read(0..text.len())),
+            Side::Module(said) => Some(said),
         }
     }
 
     fn part(self) -> io::Result<Option<(String, Text)>> {
         Ok(match self {
-            Side::Nothing => None,
+            // No submodule stands beside a large file.
+            Side::Nothing | Side::Module(_) => None,
             Side::Bytes(bytes) => {
                 let text = unnamed(|path| std::fs::write(path, &bytes))?;
                 Some((String::new(), text))
@@ -139,7 +161,10 @@ impl Known {
     fn in_git(&self, git: &Git, (rev, name): (&str, &str), found: Option<(String, u64)>) -> Side {
         match found {
             Some((id, size)) if size > WHOLE => self.large(git, id),
-            _ => git.file_at(rev, name).map_or(Side::Nothing, Side::Bytes),
+            _ => match git.file_at(rev, name) {
+                Ok(bytes) => Side::Bytes(bytes),
+                Err(_) => git.module_at(rev, name).map_or(Side::Nothing, Side::Module),
+            },
         }
     }
 
@@ -155,7 +180,8 @@ impl Known {
 
     fn on_disk(&self, path: &Path) -> Side {
         let Some(stamp) = Stamp::of(path) else {
-            return Side::Nothing;
+            let module = path.is_dir().then(|| crate::git::module_on_disk(path));
+            return module.flatten().map_or(Side::Nothing, Side::Module);
         };
         if stamp.size <= WHOLE {
             return std::fs::read(path).map_or(Side::Nothing, Side::Bytes);
@@ -212,6 +238,7 @@ impl Sides {
             Source::Working => vec![("", old_name)],
             Source::Staged => vec![("HEAD", old_name), ("", name)],
             Source::Commits { from, to } => vec![(from.as_str(), old_name), (to, name)],
+            Source::Branch { rev } => vec![(rev.as_str(), old_name)],
             Source::Disk { .. } | Source::Files { .. } => Vec::new(),
         };
         // The size of a file that is small today says enough about its last
@@ -240,7 +267,7 @@ impl Sides {
         .into_iter();
         let mut next = || found.next().unwrap_or_default();
         match source {
-            Source::Working => Sides {
+            Source::Working | Source::Branch { .. } => Sides {
                 old: next(),
                 new: now(),
             },
@@ -292,11 +319,82 @@ impl Sides {
     pub fn name(&self) -> Option<String> {
         let name = |side: &Side| match side {
             Side::Nothing => Some("nothing".to_string()),
-            Side::Bytes(_) => None,
+            Side::Bytes(_) | Side::Module(_) => None,
             Side::Parts(name, _) => Some(name.clone()),
         };
         let (old, new) = (name(&self.old)?, name(&self.new)?);
         (old != new || old != "nothing").then(|| format!("{old} {new}"))
+    }
+}
+
+/// How two texts are compared.
+#[derive(Clone, Default)]
+pub(super) struct Ways {
+    /// The languages of files, from the settings.
+    pub types: String,
+    pub overlook: Overlooked,
+}
+
+impl Ways {
+    pub fn of(settings: &Settings) -> Ways {
+        Ways {
+            types: settings.file_types.clone(),
+            overlook: settings.overlook,
+        }
+    }
+}
+
+/// What a comparison left out, and what it shows in colors of its own.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Hidden {
+    pub overlook: Overlooked,
+    /// The lines that differ in what was left out.
+    pub lines: usize,
+    /// For each change whether it only moved.
+    pub moved: Vec<bool>,
+}
+
+impl Hidden {
+    /// What the hidden lines differ in.
+    pub fn said(&self) -> &'static str {
+        match (self.overlook.spaces, self.overlook.blank) {
+            (true, true) => "spaces and blank lines",
+            (true, false) => "spaces",
+            _ => "blank lines",
+        }
+    }
+}
+
+/// A side as its file has it, for taking single lines of it over.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(super) enum Raw {
+    /// There is no such file.
+    #[default]
+    Missing,
+    /// The bytes are those of the text that is shown.
+    Same,
+    /// Another encoding, or bytes that mean nothing in it.
+    Other(Arc<Vec<u8>>),
+}
+
+impl Raw {
+    fn of(side: &Side) -> Raw {
+        match side {
+            Side::Nothing => Raw::Missing,
+            Side::Bytes(bytes) if std::str::from_utf8(bytes).is_err() => {
+                Raw::Other(Arc::new(bytes.clone()))
+            }
+            _ => Raw::Same,
+        }
+    }
+
+    /// The bytes of a side that is shown as `text`; `None` without a file.
+    pub fn bytes<'a>(&'a self, text: &'a str) -> Option<&'a [u8]> {
+        match self {
+            Raw::Missing => None,
+            Raw::Same => Some(text.as_bytes()),
+            Raw::Other(bytes) => Some(bytes),
+        }
     }
 }
 
@@ -305,28 +403,46 @@ impl Sides {
 pub(super) struct Found {
     pub files: Vec<DiffFile>,
     pub changes: Vec<Change>,
+    /// Set when something is left out.
+    pub hidden: Option<Hidden>,
     /// Both texts, for staging parts of them; empty for large files.
     pub old: Arc<String>,
     pub new: Arc<String>,
+    pub raw: [Raw; 2],
     /// How they stand beside each other; large files have none.
     pub map: Option<Arc<DiffMap>>,
     pub is_binary: bool,
+    /// Both versions of a picture; an SVG has them besides its texts.
+    pub pictures: Option<[Option<Shown>; 2]>,
+    /// Why a picture can't be shown.
+    pub wrong: Option<&'static str>,
     /// The texts were compared in parts.
     pub is_huge: bool,
+    /// A submodule: there is one line, the commit it stands at.
+    pub is_module: bool,
     /// Only the first changes are here.
     pub is_cut: bool,
 }
 
 impl Found {
     /// Why there is nothing to show.
-    pub fn nothing(&self) -> Option<&'static str> {
-        if self.is_binary {
-            Some("Not a text file")
-        } else if self.files.is_empty() {
-            Some("No differences")
-        } else {
-            None
+    pub fn nothing(&self) -> Option<String> {
+        if let Some(wrong) = self.wrong {
+            return Some(wrong.into());
         }
+        if self.is_binary && self.pictures.is_some() {
+            return None;
+        }
+        if self.is_binary {
+            return Some("Not a text file".into());
+        }
+        if !self.files.is_empty() {
+            return None;
+        }
+        Some(match &self.hidden {
+            Some(hidden) if hidden.lines > 0 => format!("Only {} differ", hidden.said()),
+            _ => "No differences".into(),
+        })
     }
 }
 
@@ -335,28 +451,67 @@ impl Found {
 pub(super) fn compare(
     name: &str,
     sides: Sides,
-    types: &str,
+    ways: &Ways,
     mut told: impl FnMut(u64, u64) -> bool,
 ) -> Option<Found> {
-    if sides.old.is_binary() || sides.new.is_binary() {
+    let types = ways.types.as_str();
+    let is_binary = sides.old.is_binary() || sides.new.is_binary();
+    let both = |kind: Kind| Ok([sides.old.picture(kind)?, sides.new.picture(kind)?]);
+    let pictures: Option<Result<[Option<Shown>; 2], &'static str>> = Kind::of(name)
+        .filter(|kind| is_binary || *kind == Kind::Svg)
+        .map(both);
+    if is_binary {
+        let (pictures, wrong) = match pictures {
+            Some(Ok(pictures)) => (Some(pictures), None),
+            Some(Err(wrong)) => (None, Some(wrong)),
+            None => (None, None),
+        };
         return Some(Found {
             is_binary: true,
+            pictures,
+            wrong,
             ..Found::default()
         });
     }
+    let pictures = pictures.and_then(Result::ok);
+    let is_module = [&sides.old, &sides.new]
+        .iter()
+        .any(|side| matches!(side, Side::Module(_)));
+    let found = compare_texts(name, sides, ways, types, &mut told)?;
+    Some(Found {
+        pictures,
+        is_module,
+        ..found
+    })
+}
+
+fn compare_texts(
+    name: &str,
+    sides: Sides,
+    ways: &Ways,
+    types: &str,
+    told: &mut impl FnMut(u64, u64) -> bool,
+) -> Option<Found> {
     let is_huge = |side: &Side| matches!(side, Side::Parts(..));
     if is_huge(&sides.old) || is_huge(&sides.new) {
-        let found = compare_parts(name, sides, types, &mut told);
+        let found = compare_parts(name, sides, types, told);
         return found.unwrap_or_else(|e| {
             log::warn!("large files can't be compared: {e}");
             Some(Found::default())
         });
     }
+    let raw = [Raw::of(&sides.old), Raw::of(&sides.new)];
     let (old, new) = (sides.old.text(), sides.new.text());
     let new = match (&old, new) {
         (Some(old), Some(new)) => Some(aligned(old, new)),
         (_, new) => new,
     };
+    if !ways.overlook.is_nothing() {
+        return Some(Found {
+            raw,
+            ..compare_leaving_out(name, old, new, ways)
+        });
+    }
     let changes = diff::changes(
         old.as_deref().unwrap_or_default(),
         new.as_deref().unwrap_or_default(),
@@ -370,15 +525,64 @@ pub(super) fn compare(
     }
     let (old, new) = (old.unwrap_or_default(), new.unwrap_or_default());
     let (old, new) = (Arc::new(old), Arc::new(new));
-    let map = DiffMap::new(old.clone(), new.clone(), &changes);
+    let map = DiffMap::new(
+        old.clone(),
+        new.clone(),
+        marked(&changes, |_| Tone::Changed),
+    );
     Some(Found {
         files,
         changes,
         old,
         new,
+        raw,
         map: Some(Arc::new(map)),
         ..Found::default()
     })
+}
+
+/// The changes for the map, each in its color.
+fn marked(changes: &[Change], tone: impl Fn(usize) -> Tone) -> Vec<(Change, Tone)> {
+    let changes = changes.iter().cloned().enumerate();
+    changes
+        .map(|(index, change)| (change, tone(index)))
+        .collect()
+}
+
+fn compare_leaving_out(name: &str, old: Option<String>, new: Option<String>, ways: &Ways) -> Found {
+    let found = overlooking::read(name, old.as_deref(), new.as_deref(), ways.overlook);
+    let files = if found.changes.is_empty() {
+        Vec::new()
+    } else {
+        let text = new.as_deref().or(old.as_deref()).unwrap_or_default();
+        let language = language::of(Some(Path::new(name)), text, &ways.types);
+        read_patch(&found.patch, language)
+    };
+    let (old, new) = (old.unwrap_or_default(), new.unwrap_or_default());
+    let (old, new) = (Arc::new(old), Arc::new(new));
+    let mut marks = marked(&found.changes, |index| {
+        if found.moved[index] {
+            Tone::Moved
+        } else {
+            Tone::Changed
+        }
+    });
+    marks.extend(marked(&found.blanks, |_| Tone::Quiet));
+    marks.sort_by_key(|(change, _)| (change.old.start, change.new.start));
+    let map = DiffMap::new(old.clone(), new.clone(), marks);
+    Found {
+        files,
+        changes: found.changes,
+        hidden: Some(Hidden {
+            overlook: ways.overlook,
+            lines: found.hidden,
+            moved: found.moved,
+        }),
+        old,
+        new,
+        map: Some(Arc::new(map)),
+        ..Found::default()
+    }
 }
 
 fn compare_parts(
@@ -439,7 +643,7 @@ mod tests {
     }
 
     fn found(name: &str, old: Side, new: Side) -> Found {
-        compare(name, Sides { old, new }, "", |_, _| true).unwrap()
+        compare(name, Sides { old, new }, &Ways::default(), |_, _| true).unwrap()
     }
 
     #[test]
@@ -462,9 +666,13 @@ mod tests {
         assert!(deleted.files[0].modified_path().is_none());
         assert!(deleted.changes[0].new.is_empty());
         let binary = found("a", Side::Bytes(vec![0, 1, 2]), bytes("a"));
-        assert_eq!(binary.nothing(), Some("Not a text file"));
+        assert_eq!(binary.nothing().unwrap(), "Not a text file");
         let same = found("a", bytes("a\n"), bytes("a\r\n"));
-        assert_eq!(same.nothing(), Some("No differences"), "only the endings");
+        assert_eq!(
+            same.nothing().unwrap(),
+            "No differences",
+            "only the endings"
+        );
     }
 
     #[test]
@@ -485,7 +693,7 @@ mod tests {
         };
         let sides = read(&Source::Working, Side::Nothing);
         let name = sides.name().unwrap();
-        let found = compare("big.log", sides, "", |_, _| true).unwrap();
+        let found = compare("big.log", sides, &Ways::default(), |_, _| true).unwrap();
         assert!(found.is_huge && !found.is_cut && found.new.is_empty());
         assert_eq!(found.changes.len(), 1);
         assert_eq!(found.changes[0].old, 5..6);
@@ -495,13 +703,13 @@ mod tests {
         let staged = compare(
             "big.log",
             read(&Source::Staged, Side::Nothing),
-            "",
+            &Ways::default(),
             |_, _| true,
         );
-        assert_eq!(staged.unwrap().nothing(), Some("No differences"));
+        assert_eq!(staged.unwrap().nothing().unwrap(), "No differences");
         let small = read(&Source::Working, bytes("one line\n"));
         assert_eq!(small.name(), None);
-        let stopped = compare("big.log", small, "", |_, _| false);
+        let stopped = compare("big.log", small, &Ways::default(), |_, _| false);
         assert!(stopped.is_none());
         let now = Sides::against_now(
             Some(&repository),
@@ -510,6 +718,12 @@ mod tests {
             Side::Nothing,
             &known,
         );
-        assert_eq!(compare("a", now, "", |_, _| true).unwrap().changes.len(), 1);
+        assert_eq!(
+            compare("a", now, &Ways::default(), |_, _| true)
+                .unwrap()
+                .changes
+                .len(),
+            1
+        );
     }
 }

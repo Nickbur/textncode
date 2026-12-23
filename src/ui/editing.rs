@@ -6,17 +6,19 @@ use super::tabs::Content;
 use super::text_tab::Trouble;
 use super::theme::{CONTROL, hsla, mono, palette, u};
 use super::{Workbench, config};
-use crate::text::encoding::{Charset, LineEnding};
+use crate::text::encoding::{self, Charset, LineEnding};
 use crate::text::language::{self, Language};
 use crate::text::line_at;
 use crate::text::lines::{self, LineCommand};
 use crate::text::matcher::{self, Query};
 use crate::text::tags;
-use gpui_kit::component::input::{Editor, EditorState, GutterStyle, RopeExt as _, TabSize};
+use gpui_kit::component::input::{Editor, EditorState, GutterStyle, Paste, RopeExt as _, TabSize};
 use gpui_kit::component::native_menu::NativeMenu;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
+use std::collections::HashMap;
 use std::ops::Range;
+use std::time::Duration;
 
 /// Scroll so that the caret is seen, with the keys going to the editor.
 pub(super) fn show_caret(editor: &Entity<EditorState>, window: &mut Window, cx: &mut App) {
@@ -41,14 +43,101 @@ pub(super) fn center(editor: &Entity<EditorState>, line: usize, cx: &mut App) {
     /// moment ago has not been laid out yet.
     const USUAL: f32 = 28.;
     let usual = config::settings(cx).line_height as f32;
-    editor.update(cx, |editor, cx| {
+    let target = {
+        let editor = editor.read(cx);
         let height = editor.line_height().map_or(usual, f32::from);
         let shown = f32::from(editor.input_bounds().size.height) / height;
         let shown = if shown > 1. { shown } else { USUAL };
         let lines = editor.text().lines_len() as f32;
         let top = (line as f32 - shown / 3.).clamp(0., (lines - shown + 1.).max(0.));
-        editor.set_scroll_y_f64(-f64::from(top.floor() * height), cx);
-    });
+        -f64::from(top.floor() * height)
+    };
+    scroll_to(editor, target, cx);
+}
+
+/// A jump through the text glides to its place this long (passport "Motion").
+pub(super) const JUMP: Duration = Duration::from_millis(150);
+
+/// The glide of each editor, by the number of the one that runs: a new jump
+/// takes the place of the one before.
+#[derive(Default)]
+struct Glides(HashMap<EntityId, u64>);
+
+impl Global for Glides {}
+
+/// Scroll to `target`. A jump of more than a few lines glides there, fast at
+/// first; under reduced motion, without smooth scrolling and before the text
+/// is laid out it is there at once.
+pub(super) fn scroll_to(editor: &Entity<EditorState>, target: f64, cx: &mut App) {
+    const FRAME: Duration = Duration::from_millis(16);
+    let smooth = config::settings(cx).smooth && !cx.reduce_motion();
+    let (from, line) = {
+        let editor = editor.read(cx);
+        (editor.scroll_y_f64(), editor.line_height())
+    };
+    let near = line.is_none_or(|line| (target - from).abs() < 3. * f64::from(f32::from(line)));
+    let number = {
+        let glides = cx.default_global::<Glides>();
+        let number = glides.0.entry(editor.entity_id()).or_default();
+        *number += 1;
+        *number
+    };
+    if !smooth || near {
+        editor.update(cx, |editor, cx| editor.set_scroll_y_f64(target, cx));
+        return;
+    }
+    // The place it stands keeps the editor from jumping to the caret first.
+    editor.update(cx, |editor, cx| editor.set_scroll_y_f64(from, cx));
+    let (id, editor) = (editor.entity_id(), editor.downgrade());
+    let start = cx.background_executor().now();
+    cx.spawn(async move |cx| {
+        let mut last = from;
+        loop {
+            let clock = cx.background_executor();
+            clock.timer(FRAME).await;
+            let since = clock.now().duration_since(start);
+            let part = (since.as_secs_f64() / JUMP.as_secs_f64()).min(1.);
+            let at = from + (target - from) * (1. - (1. - part).powi(3));
+            let goes_on = cx.update(|cx| {
+                let current = cx
+                    .try_global::<Glides>()
+                    .and_then(|glides| glides.0.get(&id));
+                if current != Some(&number) {
+                    return false;
+                }
+                editor
+                    .update(cx, |editor, cx| {
+                        // Scrolled by somebody meanwhile: the glide gives way.
+                        if (editor.scroll_y_f64() - last).abs() > 1. {
+                            return false;
+                        }
+                        editor.set_scroll_y_f64(at, cx);
+                        true
+                    })
+                    .unwrap_or(false)
+            });
+            last = at;
+            if !goes_on || part >= 1. {
+                return;
+            }
+        }
+    })
+    .detach();
+}
+
+/// After the caret moved: a caret out of sight is brought a third of the way
+/// down, gliding there.
+pub(super) fn reveal(editor: &Entity<EditorState>, cx: &mut App) {
+    let (row, rows) = {
+        let editor = editor.read(cx);
+        (
+            editor.cursor_position().line as usize,
+            editor.visible_row_range(),
+        )
+    };
+    if rows.is_some_and(|rows| !rows.contains(&row)) {
+        center(editor, row, cx);
+    }
 }
 
 /// Change the whole text from outside: the caret stays on its line and the
@@ -73,6 +162,31 @@ pub(super) fn replace_text(
             });
         });
     });
+}
+
+/// The editor takes the clipboard as it is, and a `\r` that another program
+/// put there would be written into the file. Text without one is left to the
+/// editor.
+pub(super) fn paste_plain(editor: &Entity<EditorState>, window: &mut Window, cx: &mut App) {
+    let pasted = cx.read_from_clipboard().and_then(|item| item.text());
+    let Some(pasted) = pasted.filter(|text| text.contains('\r')) else {
+        return;
+    };
+    cx.stop_propagation();
+    editor.update(cx, |editor, cx| {
+        if editor.is_editable() {
+            editor.replace(encoding::normal(pasted), window, cx);
+        }
+    });
+}
+
+/// The line of a place, from 0, and the bytes before it in that line.
+pub(super) fn line_and_column(
+    text: &gpui_kit::component::input::Rope,
+    at: usize,
+) -> (usize, usize) {
+    let line = text.offset_to_point(at).row;
+    (line, at - text.line_start_offset(line))
 }
 
 /// The text the editing commands work on: the open file, or the result of a
@@ -170,6 +284,7 @@ impl Workbench {
         let Some(pasted) = cx.read_from_clipboard().and_then(|item| item.text()) else {
             return;
         };
+        let pasted = encoding::normal(pasted);
         let Some(code) = self.code() else {
             return;
         };
@@ -351,7 +466,10 @@ impl Workbench {
         };
         let text = code.text(cx);
         let caret = code.editor.read(cx).cursor();
-        let unit = " ".repeat(code.width);
+        let unit = match self.text() {
+            Some(text) if !text.spaces => "\t".to_string(),
+            _ => " ".repeat(code.width),
+        };
         match tags::split_attributes(&text, caret, &unit) {
             Some((range, split)) => {
                 let end = range.start + split.len();
@@ -394,7 +512,17 @@ impl Workbench {
         };
         let minimap = config::settings(cx).minimap;
         let marks = self.script_marks(tab, cx);
+        let margin = marks.as_ref().map_or(0., |_| super::scripts::MARGIN);
         let editor = self.code_editor(tab, cx);
+        let pasted_into = tab.editor.clone();
+        let notes = self.note_marks(id, 0, margin, cx);
+        let (wide, notes) = notes.unzip();
+        let margin = margin + wide.unwrap_or_default();
+        let offers = self.offers_words(id);
+        let words = self.word_menu_view(id, window, cx);
+        let Some(tab) = self.tab(id).and_then(|tab| tab.text_tab()) else {
+            return div();
+        };
         div()
             .flex_1()
             .min_h_0()
@@ -406,11 +534,11 @@ impl Workbench {
                     .map(|path| self.path_line(path, tab.symbols_here(cx), cx)),
             )
             .children(self.waiting_view(id, tab, cx))
-            .children(self.trouble_view(id, tab.trouble.as_ref(), tab.format.charset, cx))
+            .children(self.trouble_view(id, 0, tab.trouble.as_ref(), tab.format.charset, cx))
             .children(find)
             .child(
                 div()
-                    .when(super::preview::is_markdown(tab.language), |code| {
+                    .when(super::preview::is_shown(tab.language), |code| {
                         code.key_context("Markdown")
                     })
                     .flex_1()
@@ -419,15 +547,19 @@ impl Workbench {
                     .when(tab.show_blame, |row| row.child(self.blame_view(tab, cx)))
                     .child(
                         div()
-                            .key_context("Code")
+                            .key_context(if offers { "Code Words" } else { "Code" })
                             .debug_selector(|| "editor".into())
+                            .capture_action(move |_: &Paste, window, cx| {
+                                paste_plain(&pasted_into, window, cx);
+                            })
                             .flex_1()
                             .min_w_0()
                             .h_full()
                             .relative()
-                            .when(marks.is_some(), |code| code.pl(u(super::scripts::MARGIN)))
+                            .when(margin > 0., |code| code.pl(u(margin)))
                             .child(editor)
                             .children(marks)
+                            .children(notes)
                             .child(Overlay {
                                 editor: tab.editor.clone(),
                                 layer: tab.layer.clone(),
@@ -435,7 +567,8 @@ impl Workbench {
                                 width: tab.width,
                                 author: self.line_author(tab, cx),
                             })
-                            .children(self.author_place(tab, cx)),
+                            .children(self.author_place(tab, cx))
+                            .children(words),
                     )
                     .when(minimap, |row| row.child(self.minimap_view(tab, cx))),
             )
@@ -483,8 +616,13 @@ impl Workbench {
             .separator()
             .menu("Select every occurrence", run(Cmd::AddAll))
             .menu("Toggle comment", run(Cmd::Line(LineCommand::Comment)))
+            .menu("Add a note...", run(Cmd::AddNote))
             .separator()
-            .menu("Find in project", run(Cmd::FindInProject));
+            .menu("Go to definition", run(Cmd::GoToDefinition))
+            .menu("Find uses", run(Cmd::FindUses))
+            .menu("Find in project", run(Cmd::FindInProject))
+            .separator()
+            .menu("Compare with the clipboard", run(Cmd::CompareClipboard));
         let path = self.active_tab().and_then(|tab| tab.path());
         let name = path.and_then(|path| self.name_in_repository(path));
         if self.huge().is_some() && name.is_some() {
@@ -521,10 +659,12 @@ impl Workbench {
         menu
     }
 
-    /// The line above the text when something is wrong with the file.
+    /// The line above the text when something is wrong with the file. With two
+    /// texts in the tab it says which of them it is about.
     pub(super) fn trouble_view(
         &self,
         id: u64,
+        side: usize,
         trouble: Option<&Trouble>,
         charset: Charset,
         cx: &mut Context<Self>,
@@ -532,6 +672,11 @@ impl Workbench {
         let p = palette(cx);
         let trouble = trouble?;
         let charset = charset.name();
+        let texts = self.tab(id)?.texts();
+        let named = texts
+            .get(side)
+            .filter(|_| texts.len() > 1)
+            .map(|text| div().flex_none().child(text.name.clone()));
         let said = match trouble {
             Trouble::ChangedOnDisk => {
                 "Another program changed this file, and it has unsaved changes here".to_string()
@@ -545,8 +690,9 @@ impl Workbench {
             Trouble::SaveFailed(why) => format!("Couldn't save: {why}"),
             Trouble::ReadFailed(why) => format!("Couldn't read the file to its end: {why}"),
             Trouble::Overwritten => "Another program wrote over this file. What you typed is still here, the rest of the old text is gone".to_string(),
+            Trouble::TooLarge => "Another program made this file too large to edit it beside another one. Here is what it was before".to_string(),
         };
-        let mut row = div()
+        let row = div()
             .min_h(u(34.))
             .px(u(12.))
             .py(u(4.))
@@ -558,19 +704,35 @@ impl Workbench {
             .bg(hsla(p.panel))
             .border_b_1()
             .border_color(hsla(p.line))
-            .debug_selector(|| "trouble".into())
-            .child(div().flex_1().min_w(u(160.)).child(said));
+            .debug_selector(move || {
+                if side == 0 {
+                    "trouble".into()
+                } else {
+                    format!("trouble.{side}")
+                }
+            })
+            .children(named)
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(u(160.))
+                    .when(texts.len() > 1, |said| said.text_color(hsla(p.muted)))
+                    .child(said),
+            );
+        // Both sides of a comparison can have the same buttons.
+        let mut buttons = div().id(("fixes", side)).flex().flex_none().gap(u(6.));
         for (label, fix) in fixes(trouble) {
-            row = row.child(
+            buttons = buttons.child(
                 super::controls::button(*label, cx)
                     .h(u(24.))
                     .rounded(CONTROL)
-                    .on_click(
-                        cx.listener(move |this, _, window, cx| this.fix(id, *fix, window, cx)),
-                    ),
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.turn_to_side(id, side);
+                        this.fix(id, *fix, window, cx);
+                    })),
             );
         }
-        Some(row)
+        Some(row.child(buttons))
     }
 }
 
@@ -613,6 +775,7 @@ fn fixes(trouble: &Trouble) -> &'static [(&'static str, Fix)] {
             ("Open what I typed", Fix::Typed),
             ("Take the file", Fix::Reload),
         ],
+        Trouble::TooLarge => &[("Save as...", Fix::SaveAs), ("Close", Fix::Close)],
     }
 }
 
@@ -632,19 +795,22 @@ fn set_all(
 
 /// Scroll to the selection added last, with all of them kept.
 fn show_last(editor: &Entity<EditorState>, _: &mut Window, cx: &mut App) {
-    editor.update(cx, |editor, cx| {
-        let Some((last, _)) = editor.selections().last().cloned() else {
-            return;
-        };
+    let target = editor.update(cx, |editor, _| {
+        let (last, _) = editor.selections().last().cloned()?;
         let (Some(rows), Some(height)) = (editor.visible_row_range(), editor.line_height()) else {
-            return;
+            return None;
         };
         let row = editor.text().offset_to_point(last.start).row;
         if !rows.contains(&row) {
             let middle = row.saturating_sub((rows.end - rows.start) / 2);
-            editor.set_scroll_y_f64(-(middle as f64) * f64::from(f32::from(height)), cx);
+            Some(-(middle as f64) * f64::from(f32::from(height)))
+        } else {
+            None
         }
     });
+    if let Some(target) = target {
+        scroll_to(editor, target, cx);
+    }
 }
 
 fn is_word(c: char) -> bool {
@@ -775,6 +941,7 @@ mod tests {
             Trouble::ReadOnly,
             Trouble::Unencodable('x'),
             Trouble::SaveFailed(String::new()),
+            Trouble::TooLarge,
         ] {
             assert!(fixes(&trouble).len() >= 2, "{trouble:?}");
         }

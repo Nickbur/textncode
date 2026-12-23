@@ -46,7 +46,7 @@ pub fn to_bin(path: &Path) -> std::result::Result<(), Kept> {
     if cfg!(test) {
         return for_good(path).map_err(|e| Kept::Other(disk::reason(&e)));
     }
-    trash::delete(path).map_err(|error| match error {
+    bin().delete(path).map_err(|error| match error {
         trash::Error::Os { code, description } => {
             let code = code as u32;
             log::warn!("the bin doesn't take {}: {code:#010x}", logged(path));
@@ -54,6 +54,23 @@ pub fn to_bin(path: &Path) -> std::result::Result<(), Kept> {
         }
         error => Kept::Other(error.to_string()),
     })
+}
+
+/// The bin of the system. On macOS the file manager moves things there itself:
+/// the crate's default asks Finder through AppleScript, which macOS refuses a
+/// signed program that has no permission to control Finder.
+fn bin() -> trash::TrashContext {
+    #[cfg_attr(
+        not(target_os = "macos"),
+        expect(unused_mut, reason = "only macOS has a way to choose")
+    )]
+    let mut context = trash::TrashContext::default();
+    #[cfg(target_os = "macos")]
+    {
+        use trash::macos::{DeleteMethod, TrashContextExtMacos as _};
+        context.set_delete_method(DeleteMethod::NsFileManager);
+    }
+    context
 }
 
 fn judge(code: u32, said: String, path: &Path) -> Kept {
@@ -124,6 +141,13 @@ pub fn empty_folders(path: &Path, stay: &[&Path]) {
 mod tests {
     use super::*;
     use crate::testing::Folder;
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn the_trash_of_macos_is_reached_without_finder() {
+        use trash::macos::{DeleteMethod, TrashContextExtMacos as _};
+        assert!(matches!(bin().delete_method(), DeleteMethod::NsFileManager));
+    }
 
     #[test]
     fn the_reasons_of_windows_are_told_apart() {

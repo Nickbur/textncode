@@ -7,6 +7,7 @@ use super::command::{Cmd, Do};
 use super::controls::{button, field, icon_button, text_button};
 use super::diff_sides::Source;
 use super::history_filter::{Narrow, chooser};
+use super::motion::FreshRows;
 use super::palette::Offer;
 use super::tabs::Content;
 use super::theme::{hsla, mono, palette, tabular_numbers, u};
@@ -50,6 +51,10 @@ const AHEAD: usize = 100;
 pub(crate) struct HistoryTab {
     /// The repository it shows.
     pub root: PathBuf,
+    /// The list of commits has the keys: the arrows go through them.
+    pub(super) focus: FocusHandle,
+    /// The files of the chosen commit that a folder brought, which fade in.
+    pub(super) fresh: FreshRows,
     pub filter: Filter,
     pub commits: Vec<Commit>,
     /// Empty when the filter leaves gaps.
@@ -91,6 +96,11 @@ pub(crate) struct ReflogTab {
 }
 
 impl HistoryTab {
+    /// Bring a row of the list into view, for the keys.
+    pub(super) fn scroll_to(&self, index: usize) {
+        self.scroll.scroll_to_item(index, ScrollStrategy::Nearest);
+    }
+
     fn commit(&self, hash: &str) -> Option<&Commit> {
         self.commits.iter().find(|commit| commit.hash == hash)
     }
@@ -141,6 +151,8 @@ impl Workbench {
         });
         let tab = HistoryTab {
             root: self.root(),
+            focus: cx.focus_handle(),
+            fresh: FreshRows::default(),
             filter: Filter::default(),
             commits: Vec::new(),
             rows: Vec::new(),
@@ -196,6 +208,14 @@ impl Workbench {
         };
         let repository = self.repository_at(root)?;
         Some(repository.git.clone())
+    }
+
+    /// The new rows of the files of the commit a graph shows.
+    fn history_fresh(&self, id: u64) -> Option<&FreshRows> {
+        match self.tab(id).map(|tab| &tab.content) {
+            Some(Content::History(history)) => Some(&history.fresh),
+            _ => None,
+        }
     }
 
     pub(super) fn history_mut(&mut self, id: u64) -> Option<&mut HistoryTab> {
@@ -368,6 +388,14 @@ impl Workbench {
 
     /// The branches moved: the open histories and the reflog are out of date.
     pub(super) fn refresh_changes(&mut self, root: &Path, moved: bool, cx: &mut Context<Self>) {
+        let between: Vec<u64> = self
+            .tabs()
+            .filter(|tab| self.belongs(tab, root) && matches!(tab.content, Content::Between(_)))
+            .map(|tab| tab.id)
+            .collect();
+        for id in between.into_iter().filter(|_| moved) {
+            self.read_between(id, cx);
+        }
         let ids: Vec<(u64, bool)> = self
             .tabs()
             .filter(|tab| self.belongs(tab, root))
@@ -533,7 +561,7 @@ impl Workbench {
 
     /// How many files wait to be committed, when their row stands above the
     /// newest commit.
-    fn waiting_above(&self, history: &HistoryTab) -> Option<usize> {
+    pub(super) fn waiting_above(&self, history: &HistoryTab) -> Option<usize> {
         let filter = &history.filter;
         let whole = !filter.has_gaps() && filter.rev.is_none() && filter.time.is_none();
         let status = self.repository_at(&history.root)?.status.as_ref()?;
@@ -552,7 +580,15 @@ impl Workbench {
             return div();
         };
         let p = palette(cx);
-        let view = div().flex_1().min_h_0().flex().flex_col();
+        // What is done here is done to the repository of the graph, also when
+        // another one was chosen in the sidebar meanwhile.
+        let root = history.root.clone();
+        let view = div()
+            .flex_1()
+            .min_h_0()
+            .flex()
+            .flex_col()
+            .capture_any_mouse_down(cx.listener(move |this, _, _, cx| this.aim_at(&root, cx)));
         let bar = self.history_bar(id, history, window, cx);
         if let Some(wrong) = &history.wrong {
             return view.child(bar).child(empty(wrong.clone(), cx));
@@ -623,6 +659,8 @@ impl Workbench {
         let commits = div()
             .id("history-area")
             .debug_selector(|| "history.commits".into())
+            .track_focus(&history.focus)
+            .key_context("Graph")
             .flex_grow(1.)
             .flex_basis(u(if panel.aside {
                 LEAST_COLUMNS
@@ -822,8 +860,11 @@ impl Workbench {
             .cursor_pointer()
             .on_click(cx.listener({
                 let hash = hash.clone();
-                move |this, event: &ClickEvent, _, cx| {
+                move |this, event: &ClickEvent, window, cx| {
                     let second = event.modifiers().secondary(cx);
+                    if let Some(history) = this.history_mut(id) {
+                        window.focus(&history.focus.clone(), cx);
+                    }
                     this.choose_commit(id, &hash, second, cx);
                 }
             }))
@@ -1152,7 +1193,14 @@ impl Workbench {
                     this.show_diff(&name, old, source, preview, window, cx);
                 });
             };
-        let files = self.committed_files(&details.files, None, "", choose, cx);
+        let files = self.committed_files(
+            &details.files,
+            None,
+            "",
+            choose,
+            move |this| this.history_fresh(id),
+            cx,
+        );
         let part = relative(place.about());
         let about = div()
             .debug_selector(|| "details.about".into())
@@ -1255,11 +1303,13 @@ impl Workbench {
         )
         .track_scroll(&reflog.scroll)
         .size_full();
+        let root = reflog.root.clone();
         div()
             .flex_1()
             .min_h_0()
             .flex()
             .flex_col()
+            .capture_any_mouse_down(cx.listener(move |this, _, _, cx| this.aim_at(&root, cx)))
             .child(
                 div()
                     .px(u(14.))

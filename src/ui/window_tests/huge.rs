@@ -82,6 +82,19 @@ fn a_file_in_parts_is_typed_into_like_any_other() {
 }
 
 #[test]
+fn a_pause_in_typing_begins_a_step_of_undo() {
+    let mut window = Window::plain("huge-pause", &[("big.log", &lines(3000))]);
+    window.open("big.log");
+    window.type_in("one ");
+    std::thread::sleep(Duration::from_millis(450));
+    window.type_in("two ");
+    window.keys("ctrl-z");
+    assert_eq!(window.part(1..2), "one line 1 of the log\n");
+    window.keys("ctrl-z");
+    assert_eq!(window.part(1..2), "line 1 of the log\n");
+}
+
+#[test]
 fn the_keys_move_and_select() {
     let mut window = Window::plain("huge-move", &[("big.log", &lines(3000))]);
     window.open("big.log");
@@ -258,6 +271,23 @@ fn a_file_that_grows_is_followed_and_a_new_one_is_read_again() {
 }
 
 #[test]
+fn a_large_file_is_saved_as_over_another_one() {
+    let big = lines(3000);
+    let mut window = Window::plain(
+        "huge-save-as",
+        &[("big.log", &big), ("other.log", "other\n")],
+    );
+    window.open("big.log");
+    window.type_in("first ");
+    files::answer(window.path("other.log"));
+    window.keys("ctrl-shift-s");
+    window.wait(500);
+    assert_eq!(window.file("other.log"), format!("first {}", lines(3000)));
+    assert_eq!(window.file("big.log"), lines(3000));
+    assert!(!window.read(|this| this.active_tab().unwrap().is_dirty()));
+}
+
+#[test]
 fn a_file_that_was_written_over_gives_back_what_was_typed() {
     let mut window = Window::plain("huge-over", &[("big.log", &lines(3000))]);
     window.open("big.log");
@@ -285,6 +315,35 @@ fn a_file_that_was_written_over_gives_back_what_was_typed() {
     std::fs::remove_file(&path).unwrap();
     window.update(|this, _, cx| this.reread_files(cx));
     assert_eq!(trouble(&mut window), Some(Trouble::Deleted));
+}
+
+#[test]
+fn a_large_file_that_another_one_took_the_place_of_is_not_written_over() {
+    let mut window = Window::plain("huge-place", &[("big.log", &lines(3000))]);
+    window.open("big.log");
+    window.type_in("mine ");
+    let path = window.path("big.log");
+    let put = |text: &str| {
+        // Another file gets the name, as programs save; the old one is still
+        // there for the text that was read from it.
+        let beside = path.with_extension("new");
+        std::fs::write(&beside, text).unwrap();
+        std::fs::rename(&beside, &path).unwrap();
+    };
+    put("a new log\n");
+    window.run(Cmd::Save);
+    window.wait(300);
+    assert_eq!(window.file("big.log"), "a new log\n");
+    let trouble = |window: &mut Window| window.huge(|huge, _| huge.trouble.clone());
+    assert_eq!(trouble(&mut window), Some(Trouble::ChangedOnDisk));
+    window.run(Cmd::Save);
+    window.wait(300);
+    assert_eq!(window.file("big.log"), "a new log\n");
+    window.click("Keep mine");
+    window.run(Cmd::Save);
+    window.wait(300);
+    assert!(window.file("big.log").starts_with("mine line 1 of"));
+    assert_eq!(trouble(&mut window), None);
 }
 
 #[test]
@@ -445,6 +504,40 @@ fn unsaved_changes_of_a_large_file_come_back() {
     let mut window = window.again();
     assert!(!window.read(|this| this.active_tab().unwrap().is_dirty()));
     assert_eq!(window.at().0, 1999);
+}
+
+#[test]
+fn a_large_file_comes_back_read_as_it_was_and_saved_as_chosen() {
+    let mut window = Window::plain("huge-encoding", &[("big.log", &lines(3000))]);
+    window.open("big.log");
+    window.type_in("first ");
+    // windows-1252 has none of the letters of the last line: nothing is saved,
+    // and the choice waits.
+    let western = Charset::named("windows-1252").unwrap();
+    window.act(Act::SaveWith(western));
+    window.wait(500);
+    let chosen = window.huge(|huge, _| huge.format.charset);
+    let before = window.part(1..3002);
+    let mut window = window.again();
+    assert!(window.part(1..3002) == before, "read as UTF-8 again");
+    assert_eq!(window.huge(|huge, _| huge.format.charset), chosen);
+    assert!(window.read(|this| this.active_tab().unwrap().is_dirty()));
+}
+
+#[test]
+fn a_small_file_that_became_large_keeps_what_was_typed_and_is_not_read_whole() {
+    let mut window = Window::plain("huge-became", &[("a.txt", "small\n")]);
+    window.open("a.txt");
+    window.type_in("typed ");
+    window.wait(500);
+    std::fs::write(window.path("a.txt"), lines(100)).unwrap();
+    let mut window = window.again();
+    assert_eq!(window.text(), "typed small\n");
+    let trouble = window.read(|this| {
+        let tab = this.active_tab().unwrap();
+        tab.text_tab().unwrap().trouble.clone()
+    });
+    assert_eq!(trouble, Some(Trouble::ChangedOnDisk));
 }
 
 #[test]

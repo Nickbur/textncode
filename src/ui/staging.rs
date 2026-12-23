@@ -2,6 +2,7 @@
 //! row, change a file behind the window's back.
 
 use super::act::Act;
+use super::compare_view::Given;
 use super::dialogs::Dialog;
 use super::history_filter::Narrow;
 use super::huge_tab::Place;
@@ -103,6 +104,8 @@ impl Workbench {
 
     /// A push that stands still at a third of the way.
     pub(crate) fn seem_to_push(&mut self, cx: &mut Context<Self>) {
+        let root = self.root();
+        self.begin_busy(super::working::Busy::Remote, &root, cx);
         let job = self.begin_working("Pushing", cx);
         job.begin(&["push"]);
         job.hear("Writing objects:  34% (34/100)\r");
@@ -185,6 +188,26 @@ impl Workbench {
             log::warn!("cannot write {}: {e}", path.display());
         }
         self.reread_files(cx);
+        self.look(cx);
+    }
+
+    /// The branch against another one of the project.
+    pub(crate) fn compare_the_branches(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.act(Act::CompareWithBranch("rework/store".into()), window, cx);
+    }
+
+    /// The open file against an older text of it, as if that was copied. The
+    /// real clipboard belongs to the person at the computer.
+    pub(crate) fn compare_a_copy(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(path) = self.text().and_then(|tab| tab.path.clone()) else {
+            return;
+        };
+        let text = std::fs::read_to_string(&path).unwrap_or_default();
+        let copy = Given::Text {
+            name: "Clipboard".into(),
+            text: text.replace("pending", "waiting"),
+        };
+        self.act(Act::CompareGiven(vec![copy, Given::Path(path)]), window, cx);
     }
 
     pub(crate) fn lose_outside(&mut self, cx: &mut Context<Self>) {
@@ -192,6 +215,89 @@ impl Workbench {
             let _ = std::fs::remove_file(path);
         }
         self.reread_files(cx);
+    }
+
+    /// Notes in every state, and an agent that waits for the new ones.
+    pub(crate) fn write_notes(&mut self, cx: &mut Context<Self>) {
+        use crate::notes::asks::{Add, Fix, Reply, Want, text_of};
+        use crate::notes::place::Anchor;
+        use crate::notes::{Subject, now};
+        let Some(folder) = self.project.as_ref().map(|project| project.folder.clone()) else {
+            return;
+        };
+        let book = super::config::notes(cx);
+        let file = folder.join("src").join("ledger").join("store.rs");
+        let text = text_of(&file).unwrap_or_default();
+        let lines: Vec<&str> = text.lines().collect();
+        let line = |words: &str| lines.iter().position(|line| line.contains(words));
+        let write = |words: &str, count: usize, text: &str| {
+            let first = line(words).unwrap_or_default();
+            let subject = Subject {
+                file: file.clone(),
+                version: None,
+                removed: None,
+                lines: Anchor::of(&lines, first..first + count),
+            };
+            book.write(subject, text, None, now() - 1200)
+        };
+        let who = || "Claude".to_string();
+        let fixed = write(
+            "const FLUSH_EVERY",
+            1,
+            "Take this from the settings, like the port",
+        );
+        write(
+            "pub fn open",
+            1,
+            "The folder may be missing on the first start. Make it here, and say in the error which one it was.",
+        );
+        let given = write("pending: usize", 2, "Are both needed?");
+        let want = || Want {
+            folder: folder.clone(),
+            who: who(),
+        };
+        let _ = book.ask_take(&want());
+        let _ = book.ask_answer(&Reply {
+            id: given,
+            who: who(),
+            text: "last_flush alone would do. Shall pending go?".into(),
+        });
+        let _ = book.ask_fix(&Fix {
+            id: fixed,
+            who: who(),
+            text: Some("It is flush_every in the settings now".into()),
+        });
+        write(
+            "self.pending",
+            1,
+            "This is counted even when the write fails",
+        );
+        let _ = book.ask_add(&Add {
+            file: folder.join("README.md"),
+            first: 12,
+            last: 13,
+            who: who(),
+            text: "The ledger is two files since the last change".into(),
+        });
+        // It waits until the program ends.
+        let waiting = book.ask_wait(want());
+        std::thread::spawn(move || waiting.answer());
+        cx.notify();
+    }
+
+    /// A server that wants to know who it talks to.
+    pub(crate) fn ask_who_it_is(&mut self, cx: &mut Context<Self>) {
+        let error = crate::git::GitError {
+            command: "git push --progress origin main".into(),
+            code: Some(128),
+            said: "fatal: could not read Username for 'https://example.com': terminal prompts disabled".into(),
+        };
+        self.refused(error, cx);
+    }
+
+    pub(crate) fn have_an_old_git(&mut self, cx: &mut Context<Self>) {
+        self.git_unfit = Some(crate::git::Unfit::Old("2.17.1".into()));
+        cx.notify();
     }
 
     /// git refuses to switch: the changed file differs on the other branch.

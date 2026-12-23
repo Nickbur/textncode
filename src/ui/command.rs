@@ -5,6 +5,7 @@
 use super::act::Act;
 use super::moves::Paragraph;
 use super::tree_keys::TreeStep;
+use super::word_menu::WordStep;
 use crate::text::columns::Way;
 use crate::text::lines::LineCommand;
 use gpui_kit::{
@@ -74,14 +75,24 @@ pub enum Cmd {
     GoToLine,
     GoToSymbol,
     GoToProjectSymbol,
+    GoToDefinition,
+    FindUses,
+    Back,
+    Forward,
+    OfferWords,
     Palette,
     // View
     ToggleSidebar,
+    ToggleStatusBar,
     ShowFiles,
     ShowSearch,
     ShowChanges,
     ShowScripts,
     ShowCompare,
+    ShowNotes,
+    AddNote,
+    HandOverNotes,
+    CompareClipboard,
     /// In a comparison: the picked rows or the change of the caret to the
     /// other side.
     CopyRight,
@@ -124,6 +135,10 @@ pub enum Cmd {
     DiffFile,
     NextChange,
     PreviousChange,
+    ViewedAndOn,
+    Viewed,
+    CompareBranches,
+    CompareFileWithBranch,
     StageAll,
     UnstageAll,
     Commit,
@@ -136,6 +151,7 @@ pub enum Cmd {
     MergeCommit,
     RebaseBranch,
     RebaseList,
+    CherryPick,
     NewBranchFrom,
     DeleteBranch,
     Repositories,
@@ -156,6 +172,8 @@ pub enum Cmd {
     PreviousKind,
     Accept,
     Cancel,
+    /// In the words that are offered below the caret.
+    Word(WordStep),
 }
 
 /// Where a key works.
@@ -169,6 +187,12 @@ enum Where {
     CodeOrTree,
     /// In the tree.
     Tree,
+    /// In the lists that go from row to row as the tree does: the tree, the
+    /// rows of a comparison of folders, the repositories and the changes of
+    /// the Git section, and the commits of Git Graph.
+    Rows,
+    /// In the text of a file, and in the lists where rows are chosen.
+    CodeOrRows,
     /// In a comparison of files or folders.
     Compare,
     /// In a Markdown file and in its preview.
@@ -177,6 +201,8 @@ enum Where {
     List,
     /// In the query of the project search.
     Searches,
+    /// In a text while words are offered.
+    Words,
 }
 
 impl Where {
@@ -188,16 +214,21 @@ impl Where {
             Where::Code => &["Code > Input"],
             Where::CodeOrTree => &["Code > Input", "Tree"],
             Where::Tree => &["Tree"],
-            Where::Compare => &["Compare"],
+            Where::Rows => &["Tree", "Folders", "Repositories", "Changes", "Graph"],
+            Where::CodeOrRows => &["Code > Input", "Tree", "Folders", "Repositories", "Changes"],
+            Where::Compare => &["Compare", "Compare > Input"],
             Where::Markdown => &["Markdown > Code > Input", "Preview"],
             Where::List => &["List > Input"],
             Where::Searches => &["Searches > Input"],
+            Where::Words => &["Words > Input"],
         }
     }
 }
 
 use LineCommand as L;
-use Where::{Code, CodeOrTree, Compare, List, Markdown, Searches, Tree, Window};
+use Where::{
+    Code, CodeOrRows, CodeOrTree, Compare, List, Markdown, Rows, Searches, Tree, Window, Words,
+};
 
 /// Ctrl with an arrow goes by paragraphs on Windows; on macOS these keys mean
 /// other things everywhere.
@@ -207,8 +238,6 @@ const PARAGRAPHS: [&str; 4] = if cfg!(windows) {
     [""; 4]
 };
 
-/// In a file and in the project. Cmd+H hides the program on macOS, so replacing
-/// has the keys there that it has in VS Code.
 /// Deleting files: macOS has no Delete key of its own, and Finder takes
 /// these.
 const DELETING: [&str; 2] = if cfg!(target_os = "macos") {
@@ -225,6 +254,16 @@ const CARRYING: [&str; 2] = if cfg!(target_os = "macos") {
     ["alt-right", "alt-left"]
 };
 
+/// Through the places of the caret, as in VS Code. On macOS Option with an
+/// arrow goes by words.
+const WALKING: [&str; 2] = if cfg!(target_os = "macos") {
+    ["ctrl--", "ctrl-shift--"]
+} else {
+    ["alt-left", "alt-right"]
+};
+
+/// In a file and in the project. Cmd+H hides the program on macOS, so replacing
+/// has the keys there that it has in VS Code.
 const REPLACING: [&str; 2] = if cfg!(target_os = "macos") {
     ["mod-alt-f", "mod-alt-shift-f"]
 } else {
@@ -240,6 +279,11 @@ const COMMANDS: &[(Cmd, &str, &str, Where)] = &[
     (Cmd::GoToLine, "Go to line", "mod-g", Window),
     (Cmd::GoToSymbol, "Go to symbol in file", "mod-r", Window),
     (Cmd::GoToProjectSymbol, "Go to symbol in project", "mod-t", Window),
+    (Cmd::GoToDefinition, "Go to definition", "f12", Window),
+    (Cmd::FindUses, "Find uses", "shift-f12", Window),
+    (Cmd::Back, "Go back", WALKING[0], Window),
+    (Cmd::Forward, "Go forward", WALKING[1], Window),
+    (Cmd::OfferWords, "Offer words of the open files", "ctrl-space", Code),
     (Cmd::NewFile, "New file", "mod-n", Window),
     (Cmd::OpenFile, "Open file...", "mod-o", Window),
     (Cmd::OpenFolder, "Open folder...", "mod-k mod-o", Window),
@@ -263,7 +307,7 @@ const COMMANDS: &[(Cmd, &str, &str, Where)] = &[
     (Cmd::Copy, "Copy", "mod-c", CodeOrTree),
     (Cmd::Paste, "Paste", "mod-v", CodeOrTree),
     (Cmd::PasteIndented, "Paste and indent", "mod-shift-v", Code),
-    (Cmd::SelectAll, "Select all", "mod-a", CodeOrTree),
+    (Cmd::SelectAll, "Select all", "mod-a", CodeOrRows),
     (Cmd::SelectLine, "Select line", "mod-l", Code),
     (Cmd::SelectBlock, "Select block", "mod-shift-a", Code),
     (Cmd::ExpandToBracket, "Go to matching bracket", "mod-shift-m", Code),
@@ -302,16 +346,21 @@ const COMMANDS: &[(Cmd, &str, &str, Where)] = &[
     (Cmd::ReplaceInProject, "Replace in project", REPLACING[1], Window),
 
     (Cmd::ToggleSidebar, "Toggle sidebar", "mod-b", Window),
+    (Cmd::ToggleStatusBar, "Toggle status bar", "", Window),
     (Cmd::ShowFiles, "Show files", "mod-1", Window),
     (Cmd::ShowSearch, "Show search", "mod-2", Window),
     (Cmd::ShowChanges, "Show git", "mod-3", Window),
     (Cmd::ShowScripts, "Show npm scripts", "mod-4", Window),
     (Cmd::ShowCompare, "Show compare", "mod-5", Window),
+    (Cmd::ShowNotes, "Show notes", "mod-6", Window),
+    (Cmd::AddNote, "Add a note...", "mod-alt-n", Window),
+    (Cmd::HandOverNotes, "Hand over the notes", "", Window),
+    (Cmd::CompareClipboard, "Compare with the clipboard", "", Window),
     (Cmd::CopyRight, "Copy to the right", CARRYING[0], Compare),
     (Cmd::CopyLeft, "Copy to the left", CARRYING[1], Compare),
     (Cmd::RunScript, "Run an npm script...", "", Window),
-    (Cmd::Preview, "Markdown preview", "mod-shift-v", Markdown),
-    (Cmd::PreviewAside, "Markdown preview beside the text", "mod-k v", Markdown),
+    (Cmd::Preview, "Preview", "mod-shift-v", Markdown),
+    (Cmd::PreviewAside, "Preview beside the text", "mod-k v", Markdown),
     (Cmd::Split, "Split right", r"mod-\", Window),
     (Cmd::SplitDown, "Split down", r"mod-k mod-\", Window),
     (Cmd::MoveToOther, "Move tab to the other side", "mod-k right", Window),
@@ -350,6 +399,10 @@ const COMMANDS: &[(Cmd, &str, &str, Where)] = &[
     (Cmd::DiffFile, "Changes in this file", "mod-k d", Window),
     (Cmd::NextChange, "Next change", "alt-f5", Window),
     (Cmd::PreviousChange, "Previous change", "alt-shift-f5", Window),
+    (Cmd::ViewedAndOn, "Mark as viewed and go to the next file", "f8", Window),
+    (Cmd::Viewed, "Mark as viewed, or not", "shift-f8", Window),
+    (Cmd::CompareBranches, "Compare this branch with...", "", Window),
+    (Cmd::CompareFileWithBranch, "Compare this file with a branch...", "", Window),
     (Cmd::Blame, "Toggle blame", "mod-alt-b", Window),
     (Cmd::StageAll, "Stage all", "", Window),
     (Cmd::UnstageAll, "Unstage all", "", Window),
@@ -368,6 +421,7 @@ const COMMANDS: &[(Cmd, &str, &str, Where)] = &[
     (Cmd::MergeCommit, "Merge with a merge commit...", "", Window),
     (Cmd::RebaseBranch, "Rebase this branch onto...", "", Window),
     (Cmd::RebaseList, "Interactive rebase...", "", Window),
+    (Cmd::CherryPick, "Cherry-pick a commit...", "", Window),
     (Cmd::Stash, "Stash changes...", "", Window),
     (Cmd::StashPop, "Pop the last stash", "", Window),
     (Cmd::ContinueOperation, "Continue the merge or rebase", "", Window),
@@ -389,16 +443,20 @@ const FIXED: &[(Cmd, &str, Where)] = &[
     (Cmd::Up, "up", Searches),
     (Cmd::Down, "down", Searches),
     (Cmd::Accept, "enter", List),
-    (Cmd::Tree(TreeStep::Up), "up", Tree),
-    (Cmd::Tree(TreeStep::Down), "down", Tree),
-    (Cmd::Tree(TreeStep::ChooseUp), "shift-up", Tree),
-    (Cmd::Tree(TreeStep::ChooseDown), "shift-down", Tree),
-    (Cmd::Tree(TreeStep::Close), "left", Tree),
-    (Cmd::Tree(TreeStep::Open), "right", Tree),
-    (Cmd::Tree(TreeStep::First), "home", Tree),
-    (Cmd::Tree(TreeStep::Last), "end", Tree),
-    (Cmd::Tree(TreeStep::Enter), "enter", Tree),
+    (Cmd::Tree(TreeStep::Up), "up", Rows),
+    (Cmd::Tree(TreeStep::Down), "down", Rows),
+    (Cmd::Tree(TreeStep::ChooseUp), "shift-up", Rows),
+    (Cmd::Tree(TreeStep::ChooseDown), "shift-down", Rows),
+    (Cmd::Tree(TreeStep::Close), "left", Rows),
+    (Cmd::Tree(TreeStep::Open), "right", Rows),
+    (Cmd::Tree(TreeStep::First), "home", Rows),
+    (Cmd::Tree(TreeStep::Last), "end", Rows),
+    (Cmd::Tree(TreeStep::Enter), "enter", Rows),
     (Cmd::Redo, "mod-y", Code),
+    (Cmd::Word(WordStep::Up), "up", Words),
+    (Cmd::Word(WordStep::Down), "down", Words),
+    (Cmd::Word(WordStep::Take), "tab", Words),
+    (Cmd::Word(WordStep::Close), "escape", Words),
 ];
 
 impl Cmd {
@@ -429,10 +487,14 @@ impl Cmd {
 
     /// What a button says on hover.
     pub fn hint(self) -> String {
-        let label = self.label().trim_end_matches("...");
+        self.hint_as(self.label().trim_end_matches("..."))
+    }
+
+    /// Other words with the key of this command.
+    pub fn hint_as(self, said: &str) -> String {
         match self.key() {
-            Some(key) => format!("{label} ({key})"),
-            None => label.to_string(),
+            Some(key) => format!("{said} ({key})"),
+            None => said.to_string(),
         }
     }
 }
@@ -487,11 +549,20 @@ fn same(a: &str, b: &str) -> bool {
     strokes(a) == strokes(b)
 }
 
-/// The same key for both, as elsewhere: one is for Markdown files, the other
-/// one for all the rest.
-const SHARED: [Cmd; 2] = [Cmd::PasteIndented, Cmd::Preview];
+/// The same key for both, as elsewhere: it means another thing in Markdown
+/// files, and in a comparison.
+const SHARED: [[Cmd; 2]; 3] = [
+    [Cmd::PasteIndented, Cmd::Preview],
+    [Cmd::Back, Cmd::CopyLeft],
+    [Cmd::Forward, Cmd::CopyRight],
+];
 
-/// The command other than `except` that has these keys.
+fn may_share(a: Cmd, b: Cmd) -> bool {
+    SHARED
+        .iter()
+        .any(|pair| pair.contains(&a) && pair.contains(&b))
+}
+
 /// Every command with its key, for a file.
 pub fn table() -> BTreeMap<String, String> {
     all()
@@ -520,9 +591,10 @@ pub fn from_table(table: BTreeMap<String, String>) -> (BTreeMap<String, String>,
     (own, strange)
 }
 
+/// The command other than `except` that has these keys.
 pub fn taken_by(keys: &str, except: Cmd) -> Option<Cmd> {
     all()
-        .filter(|cmd| *cmd != except && !(SHARED.contains(cmd) && SHARED.contains(&except)))
+        .filter(|cmd| *cmd != except && !may_share(*cmd, except))
         .find(|cmd| cmd.keys().is_some_and(|own| same(&own, keys)))
 }
 
@@ -629,6 +701,8 @@ mod tests {
         assert_eq!(pretty("shift-pagedown"), "Shift+Page Down");
         assert_eq!(Cmd::Push.key(), None);
         assert_eq!(Cmd::OpenFile.hint(), format!("Open file ({MOD}+O)"));
+        assert_eq!(Cmd::ZoomIn.hint_as("Larger"), format!("Larger ({MOD}+=)"));
+        assert_eq!(Cmd::Push.hint_as("Send"), "Send");
     }
 
     #[test]

@@ -1,7 +1,8 @@
 //! The open tabs as a list below the tree (spec 2.3), folded until somebody
 //! wants it.
 
-use super::controls::{drawing, icon_button};
+use super::change_rows::arrow;
+use super::controls::icon_button;
 use super::tabs::Tab;
 use super::theme::{hsla, palette, u};
 use super::{Workbench, config};
@@ -41,15 +42,7 @@ impl Workbench {
                     settings.open_files_folded = !settings.open_files_folded;
                 });
             }))
-            .child(drawing(
-                if folded {
-                    "chevron-right"
-                } else {
-                    "chevron-down"
-                },
-                14.,
-                hsla(p.muted),
-            ))
+            .child(arrow(!folded, cx))
             .child(div().font_weight(FontWeight::MEDIUM).child("Open files"))
             .child(div().text_color(hsla(p.muted)).child(count.to_string()))
             .child(div().flex_1())

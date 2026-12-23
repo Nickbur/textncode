@@ -4,10 +4,10 @@
 use super::notices::Offered;
 use super::tabs::{Content, Group, Tab as OpenTab, content_of};
 use super::text_tab::{Contents, TextTab, Trouble};
-use super::{Section, Workbench, config};
+use super::{MAX_SIDEBAR, MIN_SIDEBAR, Section, Workbench, config};
 use crate::files::disk::{self, Loaded, Stamp};
 use crate::huge::{self, Opened};
-use crate::journal::{Base, Entry};
+use crate::journal::{self, Base, Entry};
 use crate::keeping::{Keeper, KeptText, Unsaved};
 use crate::session::{Found, Session, Tab};
 use crate::text::editorconfig;
@@ -98,6 +98,8 @@ impl Workbench {
                 .position(|section| *section == self.section)
                 .unwrap_or_default(),
             sidebar: self.sidebar,
+            sidebar_width: self.sidebar_width,
+            status_hidden: self.status_hidden,
             repositories: self.chosen_repositories(),
             active,
             groups,
@@ -125,6 +127,10 @@ impl Workbench {
             }
         }
         self.sidebar = session.sidebar;
+        self.status_hidden = session.status_hidden;
+        if (MIN_SIDEBAR..=MAX_SIDEBAR).contains(&session.sidebar_width) {
+            self.sidebar_width = session.sidebar_width;
+        }
         self.section = Section::ALL
             .get(session.section)
             .copied()
@@ -149,11 +155,17 @@ impl Workbench {
                             .as_ref()
                             .and_then(|name| store.read_unsaved(name).ok());
                         let opened = open_kept(side, found, window, cx).into_iter().next();
-                        if let Some(Content::Text(text)) = opened {
+                        if let Some(Content::Text(mut text)) = opened {
+                            text.is_copy = text.path.is_none();
+                            if side.copied {
+                                text.saved = text.editor.read(cx).text().clone();
+                                text.dirty = false;
+                            }
                             texts.push(text);
                         }
                     }
-                    if let (Some(right), Some(left)) = (texts.pop(), texts.pop()) {
+                    if texts.len() == 2 {
+                        let (right, left) = (texts.remove(1), texts.remove(0));
                         let pair = self.new_pair(left, right, window, cx);
                         let id = self.new_id();
                         let tab = OpenTab {
@@ -165,6 +177,37 @@ impl Workbench {
                         group.tabs.push(tab);
                         pairs.push(id);
                     }
+                    // A side that can't come back takes the comparison with it;
+                    // what was typed into the other one stays, in a tab.
+                    for text in texts.into_iter().filter(|text| text.dirty) {
+                        unsaved += 1;
+                        group.tabs.push(OpenTab {
+                            id: self.new_id(),
+                            preview: false,
+                            content: Content::Text(text),
+                        });
+                    }
+                    continue;
+                }
+                if kept.picture {
+                    let path = kept.path.as_ref().filter(|path| path.is_file());
+                    if let Some(picture) = path.map(|path| self.new_picture(path, cx)) {
+                        group.tabs.push(OpenTab {
+                            id: self.new_id(),
+                            preview: false,
+                            content: Content::Picture(Box::new(picture)),
+                        });
+                    }
+                    continue;
+                }
+                // It is read as soon as git has answered about the repository.
+                if let Some(branches) = &kept.branches {
+                    let between = super::between::BetweenTab::new(branches.clone(), cx);
+                    group.tabs.push(OpenTab {
+                        id: self.new_id(),
+                        preview: false,
+                        content: Content::Between(Box::new(between)),
+                    });
                     continue;
                 }
                 // Folders are compared again: they may have changed meanwhile.
@@ -262,8 +305,24 @@ pub(super) fn kept_tab(
             },
             None,
         )),
+        Content::Picture(picture) if picture.version.is_none() => Some((
+            Tab {
+                path: Some(picture.path.clone()),
+                picture: true,
+                ..Tab::default()
+            },
+            None,
+        )),
         Content::Text(text) if text.waiting.is_none() => kept_text(text, keep, cx),
         Content::Huge(huge) => huge.kept(keep, cx),
+        Content::Between(between) => Some((
+            Tab {
+                branches: Some(between.branches.clone()),
+                name: between.title(),
+                ..Tab::default()
+            },
+            None,
+        )),
         Content::Folders(folders) => Some((
             Tab {
                 compare: folders.sides.clone(),
@@ -284,13 +343,15 @@ fn pair_key(tab: u64, side: usize) -> u64 {
 
 fn kept_text(text: &TextTab, keep: bool, cx: &App) -> Option<(Tab, Option<Unsaved>)> {
     let editor = text.editor.read(cx);
-    let unsaved = (text.dirty && keep).then(|| Unsaved::Whole(editor.text().clone()));
+    let is_only_here = text.dirty || text.is_copy;
+    let unsaved = (is_only_here && keep).then(|| Unsaved::Whole(editor.text().clone()));
     if text.path.is_none() && unsaved.is_none() {
         return None;
     }
     let range = editor.selected_range();
     let tab = Tab {
         path: text.path.clone(),
+        copied: text.is_copy && !text.dirty,
         name: text.name.clone(),
         size: text.stamp.map_or(0, |stamp| stamp.size),
         modified: text.stamp.and_then(|stamp| stamp.modified),
@@ -332,23 +393,25 @@ pub(super) fn open_kept(
             contents.extend(opened.and_then(|opened| open_again(kept, opened, window, cx)));
             match contents.first_mut() {
                 Some(Content::Huge(huge)) if Base::of(huge.stamp) == base => {
-                    huge.wait_for(kept, entries, cx);
+                    huge.wait_for(kept, base, entries, cx);
                 }
-                _ => contents.extend(open_typed(kept, &entries, window, cx)),
+                _ => contents.extend(open_typed(kept, base, &entries, window, cx)),
             }
         }
         (opened, unsaved) => {
             let loaded = match opened {
                 Some(Opened::Whole(loaded)) => Some(loaded),
-                // It has become large since, and the text of the tab has not.
-                _ => kept
+                // It has become large since, and the text of the tab has not:
+                // it is never read whole (spec 3.2). The tab says it changed.
+                Some(Opened::Parts { .. }) => None,
+                None => kept
                     .path
                     .as_ref()
                     .and_then(|path| disk::read(path, charset, fallback, true).ok()),
             };
             let unsaved = unsaved.map(|found| match found {
                 Found::Whole(text) => text,
-                Found::Parts(_, entries) => typed_in(&entries),
+                Found::Parts(base, entries) => journal::typed(base, &entries),
             });
             let text = open_text(kept, unsaved, loaded, window, cx);
             contents.extend(text.map(|text| Content::Text(Box::new(text))));
@@ -371,11 +434,12 @@ fn open_again(
 /// What was typed into a file that is another one now, in a tab of its own.
 fn open_typed(
     kept: &Tab,
+    base: Base,
     entries: &[Entry],
     window: &mut Window,
     cx: &mut Context<Workbench>,
 ) -> Option<Content> {
-    let text = typed_in(entries);
+    let text = journal::typed(base, entries);
     if text.trim().is_empty() {
         return None;
     }
@@ -385,19 +449,6 @@ fn open_typed(
     };
     let text = open_text(&tab, Some(text), None, window, cx)?;
     Some(Content::Text(Box::new(text)))
-}
-
-/// Everything that was typed, out of a journal.
-pub(super) fn typed_in(entries: &[Entry]) -> String {
-    let typed: Vec<&str> = entries
-        .iter()
-        .filter_map(|entry| match entry {
-            Entry::Added(text) => Some(text.trim_end_matches('\n')),
-            _ => None,
-        })
-        .filter(|text| !text.is_empty())
-        .collect();
-    typed.join("\n")
 }
 
 /// `unsaved` is the text of the tab when it was not saved, `loaded` its file.
@@ -416,6 +467,8 @@ fn open_text(
         (Some(_), None) if unsaved.is_none() => return None,
         (path, _) => Contents {
             path: path.clone(),
+            // A file that is there but wasn't read changed, and is not gone.
+            stamp: path.as_deref().and_then(Stamp::of),
             ..Contents::untitled(
                 kept.name.clone(),
                 Format {
@@ -449,6 +502,8 @@ fn open_text(
         };
         if kept.path.is_some() && on_disk.is_none() {
             text.trouble = Some(Trouble::Deleted);
+            // Something else may come to stand there.
+            text.stamp = Some(known);
         } else if on_disk.is_some_and(|now| now != known) {
             text.trouble = Some(Trouble::ChangedOnDisk);
         }

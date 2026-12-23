@@ -262,14 +262,14 @@ fn taken(text: &Text, at: u64, forward: bool, reach: Reach, habits: Habits) -> R
 }
 
 /// Tab: to the next stop, or the chosen lines one step in.
-pub fn tab(text: &Text, selections: &[Selection], habits: Habits) -> Outcome {
+pub fn tab(text: &Text, selections: &[Selection], habits: Habits) -> Result<Outcome, &'static str> {
     let over_lines = |selection: &Selection| {
         text.line_of(selection.range().start) != text.line_of(selection.range().end)
     };
     if selections.iter().any(over_lines) {
         return indent(text, selections, false, habits);
     }
-    Outcome::of(selections.iter().map(|selection| {
+    Ok(Outcome::of(selections.iter().map(|selection| {
         let range = selection.range();
         let line = text.line_at(range.start);
         let column = text.size_before(range.start).chars - text.size_before(line.start).chars;
@@ -280,14 +280,20 @@ pub fn tab(text: &Text, selections: &[Selection], habits: Habits) -> Outcome {
         };
         let length = new.len() as u64;
         (Edit::new(range, new), length..length)
-    }))
+    })))
 }
 
 /// More lines at once would hold the window up.
 const MOST_LINES: u64 = 200_000;
 
-/// Move the lines of every selection one step in or out.
-pub fn indent(text: &Text, selections: &[Selection], out: bool, habits: Habits) -> Outcome {
+/// Move the lines of every selection one step in or out. More lines than
+/// [`MOST_LINES`] in one selection are refused, never moved in part.
+pub fn indent(
+    text: &Text,
+    selections: &[Selection],
+    out: bool,
+    habits: Habits,
+) -> Result<Outcome, &'static str> {
     let mut edits: Vec<Edit> = Vec::new();
     let mut next = 0;
     for selection in selections {
@@ -298,7 +304,9 @@ pub fn indent(text: &Text, selections: &[Selection], out: bool, habits: Habits) 
         if last > first && text.line_start(last) == range.end {
             last -= 1;
         }
-        let last = last.min(first + MOST_LINES);
+        if last - first > MOST_LINES {
+            return Err("More than 200 000 lines are moved in or out only in a smaller file");
+        }
         for number in first.max(next)..=last {
             let line = text.line(number);
             if !out {
@@ -324,7 +332,7 @@ pub fn indent(text: &Text, selections: &[Selection], out: bool, habits: Habits) 
         .iter()
         .map(|selection| moved(*selection, &edits))
         .collect();
-    Outcome { edits, after }
+    Ok(Outcome { edits, after })
 }
 
 /// A selection after changes that it did not make itself.
@@ -350,6 +358,23 @@ pub fn moved(selection: Selection, edits: &[Edit]) -> Selection {
 
 /// The text that is copied, and the places a cut takes: whole lines for carets
 /// that chose nothing.
+/// How many bytes [`copied`] would take, without reading them: without a
+/// selection the whole lines of the carets, which in a large file can be the
+/// whole file.
+pub fn copied_size(text: &Text, selections: &[Selection]) -> u64 {
+    let chosen = selections.iter().map(Selection::range);
+    let chosen: u64 = chosen.map(|range| range.end - range.start).sum();
+    if chosen > 0 {
+        return chosen;
+    }
+    let mut lines: Vec<Range<u64>> = selections
+        .iter()
+        .map(|selection| text.line_at(selection.head))
+        .collect();
+    lines.dedup_by_key(|line| line.start);
+    lines.iter().map(|line| line.end - line.start + 1).sum()
+}
+
 pub fn copied(text: &Text, selections: &[Selection]) -> (String, Vec<Range<u64>>) {
     let chosen: Vec<Range<u64>> = selections
         .iter()
@@ -530,8 +555,8 @@ mod tests {
 
     #[test]
     fn tab_goes_to_the_next_stop_and_moves_lines() {
-        let more = |text: &Text, at: &[Selection]| tab(text, at, HABITS);
-        let less = |text: &Text, at: &[Selection]| indent(text, at, true, HABITS);
+        let more = |text: &Text, at: &[Selection]| tab(text, at, HABITS).unwrap();
+        let less = |text: &Text, at: &[Selection]| indent(text, at, true, HABITS).unwrap();
         let mut bench = Bench::new("tab", "a|\n<b\n\nc\n>d");
         assert_eq!(bench.does(more), "    a|\n    <b\n\n    c\n>d");
         assert_eq!(bench.does(less), "a|\n<b\n\nc\n>d");
@@ -542,9 +567,25 @@ mod tests {
             spaces: false,
             ..HABITS
         };
-        assert_eq!(bench.does(|text, at| tab(text, at, tabs)), "ab  \t|");
+        assert_eq!(
+            bench.does(|text, at| tab(text, at, tabs).unwrap()),
+            "ab  \t|"
+        );
         let mut bench = Bench::new("tab-out", "\t\tab|");
         assert_eq!(bench.does(less), "\tab|");
+    }
+
+    #[test]
+    fn lines_beyond_the_limit_are_refused_and_never_moved_in_part() {
+        let lines = "a\n".repeat(MOST_LINES as usize + 2);
+        let bench = Bench::new("tab-many", &format!("<{lines}>"));
+        let text = bench.document.text();
+        let all = &bench.selections;
+        assert!(tab(text, all, HABITS).is_err());
+        assert!(indent(text, all, true, HABITS).is_err());
+        // Within the limit nothing is refused.
+        let few = [Selection { anchor: 0, head: 4 }];
+        assert_eq!(indent(text, &few, false, HABITS).unwrap().edits.len(), 2);
     }
 
     #[test]
@@ -558,6 +599,13 @@ mod tests {
         let text = bench.document.text();
         let (copy, ranges) = copied(text, &[Selection::caret(0), Selection::caret(1)]);
         assert_eq!((copy.as_str(), ranges.len(), ranges[0].end), ("1x\n", 1, 3));
+        let carets = [Selection::caret(0), Selection::caret(1)];
+        assert_eq!(copied_size(text, &carets), copy.len() as u64);
+        let chosen = [Selection { anchor: 0, head: 4 }];
+        assert_eq!(
+            copied_size(text, &chosen),
+            copied(text, &chosen).0.len() as u64
+        );
         let chosen = [
             Selection { anchor: 1, head: 0 },
             Selection::caret(2),

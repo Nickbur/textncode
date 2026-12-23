@@ -7,7 +7,6 @@ use super::files::Saving;
 use super::huge_editor::{HugeEditor, HugeEvent, Step};
 use super::huge_find::Hunt;
 use super::moves::Paragraph;
-use super::restore::typed_in;
 use super::text_tab::{Trouble, indentation};
 use super::{Workbench, config};
 use crate::files::disk::{self, Stamp};
@@ -16,7 +15,7 @@ use crate::huge::document::{Document, Selection, Text};
 use crate::huge::save::{self, Failure};
 use crate::huge::source::Original;
 use crate::huge::typing::Habits;
-use crate::journal::Entry;
+use crate::journal::{self, Base, Entry};
 use crate::keeping::Unsaved;
 use crate::session::Tab;
 use crate::text::editorconfig::Rules;
@@ -60,12 +59,15 @@ enum Wanted {
 struct Waiting {
     /// The name of their file, which stays until they are in the text.
     name: String,
+    base: Base,
     entries: Vec<Entry>,
 }
 
 pub(crate) struct HugeTab {
     /// A version out of git has none.
     pub path: Option<PathBuf>,
+    /// Where the file lies, when a link led to it.
+    pub link: Option<PathBuf>,
     pub name: String,
     pub editor: Entity<HugeEditor>,
     pub format: Format,
@@ -73,6 +75,9 @@ pub(crate) struct HugeTab {
     pub language: &'static Language,
     /// The file as it was when it was looked at last.
     pub stamp: Stamp,
+    /// The file as it is now, while it is looked at in the background; `stamp`
+    /// takes it once that is done, so a save meanwhile still sees the change.
+    looking_at: Option<Stamp>,
     pub read_only: bool,
     pub trouble: Option<Trouble>,
     pub dirty: bool,
@@ -172,12 +177,14 @@ impl HugeTab {
         let events = cx.subscribe_in(&editor, window, Workbench::huge_event);
         HugeTab {
             name: packed.name,
+            link: packed.path.as_deref().and_then(disk::leads_to),
             path: packed.path,
             editor,
             format: packed.format,
             saved_format: packed.saved_format,
             language: packed.language,
             stamp: packed.stamp,
+            looking_at: None,
             read_only: packed.read_only,
             trouble: packed.trouble,
             dirty,
@@ -267,7 +274,9 @@ impl HugeTab {
             modified: self.stamp.modified,
             selection: (selection.start as usize, selection.end as usize),
             top,
-            encoding: self.format.charset.name().to_string(),
+            encoding: self.saved_format.charset.name().to_string(),
+            save_encoding: (self.format.charset != self.saved_format.charset)
+                .then(|| self.format.charset.name().to_string()),
             mark: self.format.mark,
             ending: self.format.ending,
             language: Some(self.language.name.to_string()),
@@ -284,15 +293,19 @@ impl HugeTab {
 
     /// Put these changes in once the file is looked through. Until then nothing
     /// else can be changed.
-    pub fn wait_for(&mut self, kept: &Tab, entries: Vec<Entry>, cx: &mut App) {
+    pub fn wait_for(&mut self, kept: &Tab, base: Base, entries: Vec<Entry>, cx: &mut App) {
         let (start, end) = (kept.selection.0 as u64, kept.selection.1 as u64);
         self.wanted = Some(Wanted::Offsets(start..end, kept.top));
         self.waiting = Some(Arc::new(Waiting {
             name: kept.unsaved.clone().unwrap_or_default(),
+            base,
             entries,
         }));
         self.format.ending = kept.ending;
         self.format.mark = kept.mark;
+        if let Some(charset) = kept.save_encoding.as_deref().and_then(Charset::named) {
+            self.format.charset = charset;
+        }
         self.dirty = true;
         self.editor.update(cx, |editor, _| editor.is_locked = true);
     }
@@ -300,7 +313,7 @@ impl HugeTab {
     /// Everything that was typed, in the order of the text.
     fn typed(&self, cx: &App) -> String {
         match &self.waiting {
-            Some(waiting) => typed_in(&waiting.entries),
+            Some(waiting) => journal::typed(waiting.base, &waiting.entries),
             None => self.editor.read(cx).document.typed(),
         }
     }
@@ -524,10 +537,11 @@ impl Workbench {
             cx.notify();
         }
         // While the file is read or written it is looked at again afterwards.
-        if now == huge.stamp || huge.busy.is_some() || huge.reading(cx).is_some() {
+        let is_known = now == huge.stamp || huge.looking_at == Some(now);
+        if is_known || huge.busy.is_some() || huge.reading(cx).is_some() {
             return;
         }
-        huge.stamp = now;
+        huge.looking_at = Some(now);
         let original = huge.original(cx);
         let (charset, dirty) = (huge.saved_format.charset, huge.dirty);
         let line = huge.place(cx).line;
@@ -538,7 +552,7 @@ impl Workbench {
         cx.spawn(async move |this, cx| {
             let found = looking.await;
             let _ = this.update(cx, |this, cx| {
-                this.changed_outside(id, &original, found, cx)
+                this.changed_outside(id, &original, now, found, cx)
             });
         })
         .detach();
@@ -548,12 +562,14 @@ impl Workbench {
         &mut self,
         id: u64,
         original: &Arc<Original>,
+        now: Stamp,
         found: std::io::Result<Outside>,
         cx: &mut Context<Self>,
     ) {
         let Some(huge) = self.huge_tab_mut(id) else {
             return;
         };
+        huge.looking_at = None;
         if !Arc::ptr_eq(&huge.original(cx), original) {
             return;
         }
@@ -567,8 +583,14 @@ impl Workbench {
                 self.read_rest(id, cx);
             }
             Ok(Outside::Another(new)) if !huge.dirty => self.take_file(id, new, cx),
-            Ok(Outside::Overwritten) => huge.trouble = Some(Trouble::Overwritten),
-            Ok(_) => huge.trouble = Some(Trouble::ChangedOnDisk),
+            Ok(Outside::Overwritten) => {
+                huge.stamp = now;
+                huge.trouble = Some(Trouble::Overwritten);
+            }
+            Ok(_) => {
+                huge.stamp = now;
+                huge.trouble = Some(Trouble::ChangedOnDisk);
+            }
             Err(e) => {
                 log::warn!("cannot read a large file again: {e}");
                 // The other program may still hold it; it is tried again.
@@ -670,14 +692,19 @@ impl Workbench {
             self.save_as(id, window, cx);
             return Saving::Failed;
         };
-        let original = huge.original(cx);
+        if huge.trouble == Some(Trouble::ChangedOnDisk) {
+            let name = huge.name.clone();
+            self.tell_overtaken(&name, cx);
+            return Saving::Failed;
+        }
+        let (original, known) = (huge.original(cx), huge.stamp);
         huge.busy = Some(Busy::Saving);
         let label = format!("Saving {}", huge.name);
         let job = self.begin_working(label, cx);
         cx.spawn_in(window, async move |this, cx| {
             let looking = cx.background_spawn({
                 let path = path.clone();
-                async move { before_saving(&original, &path) }
+                async move { before_saving(&original, &path, known) }
             });
             let found = looking.await;
             let begun = this.update(cx, |this, cx| this.begin_saving(id, found, cx));
@@ -720,8 +747,9 @@ impl Workbench {
         cx: &mut Context<Self>,
     ) -> Result<(Text, Format), Trouble> {
         let grown = match found {
-            Ok(Outside::Changed) => None,
+            Ok(Outside::Nothing) => None,
             Ok(Outside::Longer(grown)) => Some(Arc::new(grown)),
+            Ok(Outside::Changed) => return Err(Trouble::ChangedOnDisk),
             Ok(_) => return Err(Trouble::Overwritten),
             Err(e) => return Err(Trouble::ReadFailed(disk::reason(&e))),
         };
@@ -743,9 +771,17 @@ impl Workbench {
 
     fn cannot_save(&mut self, id: u64, trouble: Trouble, cx: &mut Context<Self>) {
         self.closing = None;
-        if let Some(huge) = self.huge_tab_mut(id) {
-            huge.busy = None;
-            huge.trouble = Some(trouble);
+        let is_overtaken = trouble == Trouble::ChangedOnDisk;
+        let Some(huge) = self.huge_tab_mut(id) else {
+            return;
+        };
+        huge.busy = None;
+        huge.trouble = Some(trouble);
+        if is_overtaken {
+            let now = huge.path.as_deref().and_then(Stamp::of);
+            huge.stamp = now.unwrap_or(huge.stamp);
+            let name = huge.name.clone();
+            self.tell_overtaken(&name, cx);
         }
         cx.notify();
     }
@@ -881,7 +917,7 @@ impl Workbench {
                     .as_deref()
                     .map(|path| self.path_line(path, Vec::new(), cx)),
             )
-            .children(self.trouble_view(id, trouble, huge.format.charset, cx))
+            .children(self.trouble_view(id, 0, trouble, huge.format.charset, cx))
             .children(find)
             .child(
                 div()
@@ -904,6 +940,7 @@ impl Workbench {
 
 /// What another program did to a file.
 enum Outside {
+    Nothing,
     /// It wrote something behind what was there, as into a log.
     Longer(Original),
     /// The file is another one, opened and read up to the line of the caret.
@@ -940,17 +977,25 @@ fn changed_outside(
 }
 
 /// What is not read yet would be lost, and what another program has just put
-/// behind it as well.
-fn before_saving(original: &Original, path: &Path) -> std::io::Result<Outside> {
+/// behind it as well. `known` is the file the user has seen or agreed to write
+/// over.
+fn before_saving(original: &Original, path: &Path, known: Stamp) -> std::io::Result<Outside> {
     read_to_line(original, u64::MAX)?;
-    if original.is_same() {
-        return Ok(Outside::Changed);
+    let is_known = Stamp::of(path).is_none_or(|now| now == known);
+    if is_known && original.is_same() {
+        return Ok(Outside::Nothing);
     }
-    let Some(grown) = original.grown(path)? else {
-        return Ok(Outside::Overwritten);
-    };
-    read_to_line(&grown, u64::MAX)?;
-    Ok(Outside::Longer(grown))
+    if path.exists()
+        && let Some(grown) = original.grown(path)?
+    {
+        read_to_line(&grown, u64::MAX)?;
+        return Ok(Outside::Longer(grown));
+    }
+    Ok(if original.is_same() {
+        Outside::Changed
+    } else {
+        Outside::Overwritten
+    })
 }
 
 /// Look through a file until a line is known, or to its end.

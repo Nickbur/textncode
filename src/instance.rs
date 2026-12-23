@@ -7,6 +7,8 @@ use serde::{Deserialize, Serialize};
 use single_instance::SingleInstance;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::rc::Rc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const REQUEST: &str = ".open-request";
@@ -22,6 +24,9 @@ pub enum Wish {
         paths: Vec<PathBuf>,
         /// `--new-window`
         apart: bool,
+        /// As for a comparison: gone once the tabs of the files are closed.
+        #[serde(default)]
+        wait: Option<PathBuf>,
     },
     /// `--quit`: the installer and the uninstaller ask a running copy to quit
     /// before they replace or remove the program.
@@ -38,6 +43,33 @@ pub enum Wish {
         /// waits for it.
         wait: Option<PathBuf>,
     },
+}
+
+impl Wish {
+    /// The file a waiting launch watches, empty until the launch makes one.
+    pub fn wait(&mut self) -> Option<&mut PathBuf> {
+        match self {
+            Wish::Open { wait, .. } | Wish::Compare { wait, .. } => wait.as_mut(),
+            _ => None,
+        }
+    }
+}
+
+/// A launch that waits. It goes on when nothing holds this any more: the last
+/// of its tabs is closed.
+#[derive(Debug)]
+pub struct Waiter(PathBuf);
+
+impl Waiter {
+    pub fn new(token: PathBuf) -> Rc<Waiter> {
+        Rc::new(Waiter(token))
+    }
+}
+
+impl Drop for Waiter {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
 }
 
 /// What a launch wants done with the files it names.
@@ -94,7 +126,47 @@ pub fn wish_from_args(args: impl IntoIterator<Item = OsString>) -> Wish {
     }
     match how {
         Some(how) => Wish::Compare { paths, how, wait },
-        None => Wish::Open { paths, apart },
+        None => {
+            // A folder is never done with.
+            let wait = wait.filter(|_| paths.iter().any(|path| !path.is_dir()));
+            Wish::Open { paths, apart, wait }
+        }
+    }
+}
+
+/// Start the program once more, without the input and output of this launch.
+/// Whoever reads what git prints would otherwise wait for the end of a program
+/// that stays open.
+pub fn start_apart(args: Vec<OsString>) -> Result<()> {
+    #[cfg(windows)]
+    keep_output_here();
+    std::process::Command::new(std::env::current_exe()?)
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .context("cannot start the program")?;
+    Ok(())
+}
+
+/// Windows hands every handle that can be inherited to a new process, also
+/// those that are not its input and output.
+#[cfg(windows)]
+fn keep_output_here() {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Foundation::{HANDLE_FLAG_INHERIT, SetHandleInformation};
+    let own = [
+        std::io::stdin().as_raw_handle(),
+        std::io::stdout().as_raw_handle(),
+        std::io::stderr().as_raw_handle(),
+    ];
+    for handle in own {
+        // SAFETY: the handles belong to this process. A launch from Explorer
+        // has none, and the call refuses those.
+        unsafe {
+            SetHandleInformation(handle, HANDLE_FLAG_INHERIT, 0);
+        }
     }
 }
 
@@ -108,8 +180,8 @@ pub fn token(data: &Path) -> Result<PathBuf> {
     Ok(token)
 }
 
-/// Wait until the comparison is closed, or the program that shows it ends;
-/// a program that was just started has `starting` to show up.
+/// Wait until the tabs are closed, or the program that shows them ends; a
+/// program that was just started has `starting` to show up.
 pub fn wait_for(id: &str, token: &Path, starting: Duration) {
     // A probe that finds nobody holds the name for a moment: a copy starting
     // meanwhile hands its wish over and takes the name back when the probe
@@ -264,6 +336,7 @@ mod tests {
         Wish::Open {
             paths: vec![path.into()],
             apart: false,
+            wait: None,
         }
     }
 
@@ -280,7 +353,7 @@ mod tests {
         ] {
             assert_eq!(wish(&[arg]), expected);
         }
-        let Wish::Open { paths, apart } = wish(&["--new-window", ".", "--", "--quit"]) else {
+        let Wish::Open { paths, apart, .. } = wish(&["--new-window", ".", "--", "--quit"]) else {
             panic!("it opens something");
         };
         assert!(apart);
@@ -290,6 +363,28 @@ mod tests {
         );
         // A file that isn't there yet is named in full, too.
         assert!(paths[1].is_absolute() && paths[1].ends_with("--quit"));
+    }
+
+    #[test]
+    fn a_launch_waits_for_files_and_not_for_folders() {
+        let folder = Folder::new("instance-wait");
+        let file = folder.write("COMMIT_EDITMSG", "");
+        let (named, place) = (file.to_string_lossy(), folder.0.to_string_lossy());
+        let mut waits = wish(&["--wait", &named]);
+        assert_eq!(waits.wait(), Some(&mut PathBuf::new()));
+        *waits.wait().unwrap() = PathBuf::from("x.waits");
+        assert_eq!(wish(&["--done", "x.waits", &named]), waits);
+        assert_eq!(wish(&["--wait", &place]).wait(), None);
+        assert_eq!(wish(&["--wait"]).wait(), None);
+        assert_eq!(wish(&["--quit"]).wait(), None);
+        // It goes on when the last tab is closed.
+        let token = token(&folder.0).unwrap();
+        let waiter = Waiter::new(token.clone());
+        let second = waiter.clone();
+        drop(waiter);
+        assert!(token.exists());
+        drop(second);
+        assert!(!token.exists());
     }
 
     #[test]
@@ -333,10 +428,10 @@ mod tests {
         let token = token(&folder.0).unwrap();
         assert!(token.exists() && token.to_string_lossy().ends_with(".waits"));
         // Nobody holds this name, so nobody shows the comparison.
-        wait_for("textncode-test-nobody-runs", &token, Duration::ZERO);
+        wait_for(&guard(&folder, "nobody-runs"), &token, Duration::ZERO);
         assert!(!token.exists());
         // The program runs: the wait ends when the tab is closed.
-        let id = "textncode-test-a-tab-closes";
+        let id = &guard(&folder, "a-tab-closes");
         let _running = SingleInstance::new(id).unwrap();
         let token = super::token(&folder.0).unwrap();
         let closing = token.clone();

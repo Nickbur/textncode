@@ -88,7 +88,13 @@ impl Workbench {
         cx: &mut Context<Self>,
     ) {
         let folder = path.parent().unwrap_or(path);
-        let entries = tree::entries(folder, false, TreeOrder::Name);
+        let root = self
+            .project
+            .as_ref()
+            .map(|project| project.folder.as_path())
+            .filter(|root| folder.starts_with(root))
+            .unwrap_or(folder);
+        let entries = tree::entries(root, folder, false, TreeOrder::Name);
         let act = |entry: &tree::Entry| {
             if entry.folder {
                 Act::ShowInTree(entry.path.clone())
@@ -172,6 +178,7 @@ fn read_symbols(text: &str, language: &Language) -> Vec<(Symbol, usize)> {
     let lines: Vec<&str> = text.lines().collect();
     outline::of(text, language)
         .into_iter()
+        .filter(Symbol::is_open)
         .map(|symbol| {
             let deep = lines.get(symbol.line).map_or(0, |line| indent(line));
             (symbol, deep)

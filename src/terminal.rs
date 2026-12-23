@@ -116,6 +116,10 @@ fn system() -> Terminal {
 /// How the chosen terminal is started in `folder`, with `command` if there is
 /// one.
 pub fn launch(choice: Choice, folder: &Path, command: Option<&str>) -> Result<Launch> {
+    // macOS lets a folder have them, and a terminal takes them for keys.
+    if folder.to_string_lossy().contains(char::is_control) {
+        bail!("The name of the folder has characters a command line can't carry");
+    }
     if choice.name == CUSTOM {
         return custom(choice, folder, command);
     }
@@ -156,7 +160,7 @@ impl Terminal {
                 if let Some(command) = command {
                     arguments.extend(["--title".into(), semicolons(command)]);
                     arguments.extend(["cmd", "/k"].map(String::from));
-                    arguments.extend(words(command).iter().map(|word| semicolons(word)));
+                    arguments.extend(words(command).iter().map(|word| semicolons(&guarded(word))));
                 }
                 plain(arguments, false)
             }
@@ -208,6 +212,16 @@ impl Terminal {
         told.into_iter()
             .flat_map(|line| ["-e".to_string(), line])
             .collect()
+    }
+}
+
+/// Windows Terminal puts a command line together again and quotes only what has
+/// a space, so `cmd` would read the signs of another word as its own.
+fn guarded(word: &str) -> String {
+    if !word.contains(' ') && word.contains(['&', '|', '<', '>', '^', '(', ')']) {
+        format!("\"{word}\"")
+    } else {
+        word.to_string()
     }
 }
 
@@ -353,6 +367,26 @@ mod tests {
             told(Kind::PowerShell, run),
             ["-NoExit", "-Command", "npm run \"my build\""]
         );
+    }
+
+    #[test]
+    fn a_name_with_signs_of_cmd_stays_one_word_in_windows_terminal() {
+        let last = |command| told(Kind::WindowsTerminal, Some(command)).pop().unwrap();
+        assert_eq!(last("npm run \"build&test\""), "\"build&test\"");
+        assert_eq!(last("npm run \"lint>report\""), "\"lint>report\"");
+        assert_eq!(last("npm run \"a & b\""), "a & b", "it gets quotes there");
+        assert_eq!(last("npm run \"a;b\""), r"a\;b");
+    }
+
+    #[test]
+    fn a_folder_with_a_key_in_its_name_starts_nothing() {
+        let choice = Choice {
+            name: "",
+            program: "",
+            arguments: "",
+        };
+        let error = launch(choice, Path::new("/x\u{3}rm -r y\r"), None).unwrap_err();
+        assert!(error.to_string().contains("name of the folder"));
     }
 
     #[test]

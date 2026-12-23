@@ -4,9 +4,11 @@
 //! together. Each side is a whole text tab: undo, find, save and the journal of
 //! what is not saved come with it.
 
+use super::compare_view::Given;
 use super::controls::{chip, icon_button, text_button};
 use super::diff_sides::Source;
 use super::overlay::Overlay;
+use super::picture_tab::is_picture;
 use super::tabs::{Content, content_of};
 use super::text_tab::TextTab;
 use super::theme::{hsla, palette, u};
@@ -19,7 +21,7 @@ use crate::huge::{self, Opened};
 use crate::text::editorconfig;
 use crate::text::sameness::{Block, Leniency, Lenient, counterpart, lines, patterns, words};
 use gpui_kit::component::input::{
-    EditorState, RangeDecoration, RangeDecorationStyle, RopeExt as _,
+    EditorState, Paste, RangeDecoration, RangeDecorationStyle, RopeExt as _,
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -58,6 +60,18 @@ impl PairTab {
             .iter()
             .filter_map(|side| side.path.clone())
             .collect()
+    }
+
+    /// Both sides, to compare them again somewhere else.
+    pub fn given(&self, cx: &App) -> Vec<Given> {
+        let sides = self.sides.iter().map(|side| match &side.path {
+            Some(path) => Given::Path(path.clone()),
+            None => Given::Text {
+                name: side.name.clone(),
+                text: side.text(cx),
+            },
+        });
+        sides.collect()
     }
 
     pub fn is_dirty(&self) -> bool {
@@ -100,14 +114,20 @@ fn carried(
     if !text.is_empty() && !text.ends_with('\n') && end < target.len() {
         text.push('\n');
     }
+    // The same for the line the new ones are put after.
+    if !text.is_empty() && start == target.len() && !target.is_empty() && !target.ends_with('\n') {
+        text.insert(0, '\n');
+    }
     (start..end, text)
 }
 
 impl Workbench {
     /// Two files, both of them editable, or three in the merge editor.
+    /// A preview takes the place of the last one, as with single files.
     pub(super) fn compare_files(
         &mut self,
         sides: Vec<PathBuf>,
+        preview: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -124,23 +144,36 @@ impl Workbench {
             self.show_tab(id, window, cx);
             return;
         }
+        let sides = sides.into_iter().map(Given::Path).collect();
+        self.compare_two(sides, preview, window, cx);
+    }
+
+    /// Two sides, each a file or a text without one.
+    pub(super) fn compare_two(
+        &mut self,
+        sides: Vec<Given>,
+        preview: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let fallback = config::settings(cx).charset();
-        let paths = sides.clone();
+        let paths: Vec<Option<PathBuf>> = sides.iter().map(|side| side.path().cloned()).collect();
         let reading = cx.background_spawn(async move {
             paths
                 .iter()
                 .map(|path| {
-                    (
+                    let path = path.as_ref()?;
+                    Some((
                         huge::open(path, None, fallback, false),
                         editorconfig::rules_for(path),
-                    )
+                    ))
                 })
                 .collect::<Vec<_>>()
         });
         cx.spawn_in(window, async move |this, cx| {
             let read = reading.await;
             let _ = this.update_in(cx, |this, window, cx| {
-                this.add_pair(sides, read, window, cx)
+                this.add_pair(sides, read, preview, window, cx)
             });
         })
         .detach();
@@ -148,14 +181,34 @@ impl Workbench {
 
     fn add_pair(
         &mut self,
-        paths: Vec<PathBuf>,
-        read: Vec<(Result<Opened, ReadError>, editorconfig::Rules)>,
+        sides: Vec<Given>,
+        read: Vec<Option<(Result<Opened, ReadError>, editorconfig::Rules)>>,
+        preview: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let mut texts = Vec::new();
-        for (path, (opened, rules)) in paths.iter().zip(read) {
+        let paths: Vec<PathBuf> = sides.iter().filter_map(Given::path).cloned().collect();
+        let are_files = paths.len() == sides.len();
+        for (side, read) in sides.into_iter().zip(read) {
+            let (path, (opened, rules)) = match (side, read) {
+                (Given::Path(path), Some(read)) => (path, read),
+                (Given::Text { name, text }, _) => {
+                    // The language is that of the file on the other side.
+                    let like = paths.first().cloned();
+                    let text = TextTab::copied(name, text, like, window, cx);
+                    texts.push(Box::new(text));
+                    continue;
+                }
+                (Given::Path(_), None) => return,
+            };
+            let path = &path;
             match opened {
+                Ok(Opened::Parts { .. }) | Err(ReadError::NotText(_)) if !are_files => {
+                    let said = format!("{} is too large or not text", name_of(path));
+                    self.notify(said, None, cx);
+                    return;
+                }
                 Ok(opened @ Opened::Whole(_)) => {
                     if let Content::Text(mut text) =
                         content_of(path.clone(), opened, rules, window, cx)
@@ -179,6 +232,14 @@ impl Workbench {
                     self.show_diff(&name_of(&paths[RIGHT]), None, source, false, window, cx);
                     return;
                 }
+                Err(ReadError::NotText(_)) if paths.iter().all(|path| is_picture(path)) => {
+                    let source = Source::Files {
+                        old: paths[LEFT].clone(),
+                        new: paths[RIGHT].clone(),
+                    };
+                    self.show_diff(&name_of(&paths[RIGHT]), None, source, preview, window, cx);
+                    return;
+                }
                 Err(ReadError::NotText(_)) => {
                     self.let_waiting_go();
                     let alike =
@@ -198,7 +259,7 @@ impl Workbench {
         let (Some(right), Some(left)) = (texts.pop(), texts.pop()) else {
             return;
         };
-        self.open_pair(left, right, window, cx);
+        self.open_pair(left, right, preview, window, cx);
     }
 
     /// The unsaved text of a tab that has the file open.
@@ -216,11 +277,12 @@ impl Workbench {
         &mut self,
         left: Box<TextTab>,
         right: Box<TextTab>,
+        preview: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> u64 {
         let pair = self.new_pair(left, right, window, cx);
-        let id = self.add(Content::Pair(Box::new(pair)), false, window, cx);
+        let id = self.add(Content::Pair(Box::new(pair)), preview, window, cx);
         self.compare_pair(id, cx);
         id
     }
@@ -290,12 +352,24 @@ impl Workbench {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if let Some(pair) = self.pair_mut(id) {
-            pair.sides[side].look_dirty(cx);
+        if let Some(tab) = self.tab_mut(id) {
+            if let Some(text) = tab.texts_mut().get_mut(side) {
+                text.look_dirty(cx);
+            }
+            // What was typed must not go with the next preview.
+            tab.preview &= !tab.is_dirty();
         }
         self.compare_pair(id, cx);
         self.settle(window, cx);
         cx.notify();
+    }
+
+    /// The commands are about this side from now on; a tab with one text has
+    /// no other.
+    pub(super) fn turn_to_side(&mut self, id: u64, side: usize) {
+        if let Some(pair) = self.pair_mut(id) {
+            pair.focused = side;
+        }
     }
 
     /// The keys go to the side that was clicked into.
@@ -509,6 +583,7 @@ impl Workbench {
             return;
         };
         if pair.blocks.is_empty() {
+            self.go_past(forward, window, cx);
             return;
         }
         let side = pair.focused;
@@ -519,21 +594,25 @@ impl Workbench {
             .iter()
             .map(|block| PairTab::range(block, side).start)
             .collect();
-        let next = if forward {
-            starts
-                .iter()
-                .find(|start| **start > line)
-                .or(starts.first())
+        let further = if forward {
+            starts.iter().find(|start| **start > line)
         } else {
-            starts
-                .iter()
-                .rev()
-                .find(|start| **start < line)
-                .or(starts.last())
+            starts.iter().rev().find(|start| **start < line)
         };
-        let Some(next) = next.copied() else {
+        // The caret of a fresh comparison stands at the top, where the first
+        // change can be.
+        let is_past = further.is_none();
+        let around = if forward {
+            starts.first()
+        } else {
+            starts.last()
+        };
+        let Some(next) = further.or(around).copied() else {
             return;
         };
+        if is_past && self.go_past(forward, window, cx) {
+            return;
+        }
         // The caret goes to the change on its side, which takes the other
         // side along.
         self.lead(id, side, cx);
@@ -548,15 +627,21 @@ impl Workbench {
         let Some(pair) = self.pair(id) else {
             return;
         };
-        let (old, new) = (pair.sides[LEFT].text(cx), pair.sides[RIGHT].text(cx));
+        // Each side as it is written to its file: its line endings and its
+        // encoding, so that the patch fits the files.
+        let bytes = |side: &TextTab| {
+            let text = side.text(cx);
+            crate::text::encoding::encode(&text, side.format).unwrap_or_else(|_| text.into_bytes())
+        };
+        let (old, new) = (bytes(&pair.sides[LEFT]), bytes(&pair.sides[RIGHT]));
         let name = pair.sides[RIGHT].name.clone();
-        let patch = crate::git::diff::patch(&name, Some(&old), Some(&new), 3);
+        let patch = crate::git::diff::patch_bytes(&name, Some(&old), Some(&new), 3);
         let folder = pair.sides[LEFT]
             .path
             .as_ref()
             .and_then(|path| path.parent())
             .map(std::path::Path::to_path_buf);
-        self.save_patch(patch, folder, window, cx);
+        self.save_patch(patch, folder, None, window, cx);
     }
 
     /// `Save both`: what is not saved on either side.
@@ -592,7 +677,15 @@ impl Workbench {
             text.path
                 .as_deref()
                 .map_or_else(
-                    || div().flex_1(),
+                    || {
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .px(u(10.))
+                            .truncate()
+                            .debug_selector(move || format!("pair.copy.{side}"))
+                            .child(text.name.clone())
+                    },
                     |path| super::compare_view::side_heading(path, false, cx),
                 )
                 .when(text.dirty, |head| {
@@ -606,9 +699,15 @@ impl Workbench {
         });
         let sides = [LEFT, RIGHT].map(|side| {
             let text = &pair.sides[side];
+            let pasted_into = text.editor.clone();
+            let (margin, notes) = self.note_marks(id, side, 0., cx).unzip();
             div()
+                .when_some(margin, |code, margin| code.pl(u(margin)))
                 .key_context("Code")
                 .debug_selector(move || format!("pair.side.{side}"))
+                .capture_action(move |_: &Paste, window, cx| {
+                    super::editing::paste_plain(&pasted_into, window, cx);
+                })
                 .on_mouse_move(cx.listener(move |this, _, _, cx| this.lead(id, side, cx)))
                 .capture_key_down(cx.listener(move |this, _, _, cx| this.lead(id, side, cx)))
                 .flex_1()
@@ -616,6 +715,7 @@ impl Workbench {
                 .h_full()
                 .relative()
                 .child(self.code_editor(text, cx))
+                .children(notes)
                 .child(Overlay {
                     editor: text.editor.clone(),
                     layer: text.layer.clone(),
@@ -625,6 +725,10 @@ impl Workbench {
                 })
         });
         let [left, right] = sides;
+        let troubles = [LEFT, RIGHT].map(|side| {
+            let text = &pair.sides[side];
+            self.trouble_view(id, side, text.trouble.as_ref(), text.format.charset, cx)
+        });
         div()
             .size_full()
             .flex()
@@ -641,6 +745,7 @@ impl Workbench {
                     .border_color(hsla(p.line))
                     .children(heads),
             )
+            .children(troubles.into_iter().flatten())
             .child(
                 div()
                     .flex_1()
@@ -736,6 +841,7 @@ impl Workbench {
                 |pair| pair.moved = !pair.moved,
             ))
             .child(div().flex_1())
+            .children(self.review_marks(cx))
             .child(text_button("All to the right", cx).on_click(cx.listener(
                 move |this, _, window, cx| {
                     this.carry_all(id, LEFT, window, cx);
@@ -904,6 +1010,11 @@ mod tests {
             (0..2, "q\n".to_string())
         );
         assert_eq!(carried("x", &(0..1), "q", &(0..1)), (0..1, "q".to_string()));
+        // Lines after a last line without its end don't stick to it.
+        assert_eq!(
+            carried("a\nb", &(2..2), "a\nb\nc\n", &(2..3)),
+            (3..3, "\nc\n".to_string())
+        );
         assert_eq!(start_of("ab\ncd", 9), 5);
     }
 }

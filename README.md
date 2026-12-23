@@ -33,8 +33,13 @@ and it is there the next time. text\ncode is free and open source, and it has no
   tags, and colors 53 languages and file types. A color in the code shows what it looks like.
 - Keeps the encoding, the line endings and the indentation of a file, and follows `.editorconfig`.
 - Searches a file and the whole project: words, case, regular expressions, folders to look in or to leave out, unsaved text
-  included. Replacing in many files lists them first and can be undone. `Ctrl+T` finds a function or a class anywhere in
-  the project.
+  included, with the lines around a match when you want them. Replacing in many files lists them first and can be undone.
+- Goes from a name to its definition with `Ctrl` and a click, lists its uses, and goes back with `Alt+Left`. Offers the
+  words of the open files while you type.
+- Never writes over what another program changed: it asks first which text stays.
+- Changes nothing but the text when it saves: the rights of a file, its owner, the day it was created and its tags stay.
+- Compares two folders or files, edits both sides, merges three, and takes the clipboard as a side.
+- Shows pictures, and what an SVG looks like while you edit it.
 - Shows Markdown as it reads, in a tab or beside the text, with the pictures and the HTML that READMEs use. The two scroll
   together.
 - Starts npm scripts from `package.json`, the sidebar or the palette, in the terminal you choose in Settings.
@@ -48,7 +53,11 @@ and it is there the next time. text\ncode is free and open source, and it has no
 - Lists every repository of the folder with its branch and how far it is from the server. The last commit can be taken
   back, with its files staged and its message in the field. A push or a fetch tells how far it is and can be stopped.
 - Compares side by side. One change or only the selected lines are staged, unstaged or reverted, and the comparison follows
-  what you type, saved or not.
+  what you type, saved or not. Changes of spaces and blank lines can be left out.
+- Leads through the changed files with one key and remembers which of them you viewed, until they change again.
+- Compares two branches as a pull request does, before there is one.
+- Takes notes on lines, in a comparison or in the editor. They move with the line and stay out of the project and of git.
+- Keeps copies of what nobody has committed yet, two weeks long, in the history of the file.
 - Opens the list of an interactive rebase as a tab with buttons for pick, reword, edit, squash, fixup and drop, and so the
   messages git asks for.
 - Shows the history of a file, a folder or a few lines with the comparison beside it, and the author behind the current
@@ -90,14 +99,19 @@ textncode .                   # this folder, in its window
 textncode notes.md src        # a file and a folder
 textncode --new-window .      # always a new window
 textncode                     # one more empty window
+textncode --diff old new      # two files or two folders side by side
+textncode --wait notes.md     # returns when the tab is closed
 ```
+
+A button in Settings makes text\ncode the editor git opens from a terminal, and another one its difftool and mergetool.
 
 On Windows the installer makes the name known to your terminal. One that was open during the installation has to be opened
 again.
 
 ## What it doesn't do
 
-There are no plugins, no completion, no debugger and no terminal of its own. Linux is not supported.
+There are no plugins, no language servers, no debugger and no terminal of its own: it knows names and not types. Linux is
+not supported.
 
 ## Your data
 
@@ -106,8 +120,9 @@ There are no plugins, no completion, no debugger and no terminal of its own. Lin
   to ask GitHub for a newer version. Settings turns the automatic fetch and the daily question off.
 - An update installs only when you press the button, and only after the download was checked against the signing key of
   text\ncode.
-- The settings and the copies of unsaved text are in your user data folder: `%APPDATA%\burakov\textncode\data` on Windows,
-  `~/Library/Application Support/net.burakov.textncode` on macOS. About in Settings opens it.
+- The settings, the unsaved text and the copies of files that aren't committed are in your user data folder:
+  `%APPDATA%\burakov\textncode\data` on Windows, `~/Library/Application Support/net.burakov.textncode` on macOS. About in
+  Settings opens it. Files that `.gitignore` names are never copied from a repository, and Settings turns the copies off.
 - `textncode.log` in the same folder says what went wrong. It has no names of your files in it and is rotated at 1 MB.
 
 ## Install
@@ -135,7 +150,7 @@ Until the first release is published, build text\ncode yourself: the commands ar
 Windows may show "Windows protected your PC" for an installer that isn't signed: click "More info", then "Run anyway". The
 checksum tells you that the file is the one published here.
 
-Everything about repositories needs git on your computer. The rest works without it.
+Everything about repositories needs git 2.35 or newer on your computer. The rest works without it.
 
 ## Development
 
@@ -154,6 +169,20 @@ report a security issue. Before you send a change, run `npm install` once and th
 formatting, the wording, Clippy's warnings, the licenses of the dependencies and the coverage of the tests, and builds a
 release binary. A debug build (`cargo run`) is a separate app, textncode-dev, with its own data folder, so it never
 touches an installed text\ncode.
+
+## Code signing policy
+
+Free code signing provided by [SignPath.io](https://about.signpath.io), certificate by
+[SignPath Foundation](https://signpath.org).
+
+- Committers and reviewers: [Mykola Burakov](https://github.com/Nickbur)
+- Approvers: [Mykola Burakov](https://github.com/Nickbur)
+
+SignPath signs the Windows program `textncode.exe` and its installer `textncode-win-x64.exe`, built from the source code
+of this repository by [`release.yml`](.github/workflows/release.yml) on GitHub's servers. I approve each signing request
+by hand. A release signed this way says so on its release page.
+
+Privacy: text\ncode has no telemetry. What it sends over the network, and when, is listed under [Your data](#your-data).
 
 ## License
 

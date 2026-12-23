@@ -454,16 +454,20 @@ impl Document {
         self.version += 1;
     }
 
-    /// Everything that was typed, in the order of the text.
+    /// Everything that was typed, in the order of the text. Parts with text of
+    /// the file between them are on lines of their own.
     pub fn typed(&self) -> String {
-        let mut typed = String::new();
+        let (mut typed, mut apart) = (String::new(), false);
         self.text.each(0..self.text.len(), |from, range| {
-            if from == From::Added {
-                if !typed.is_empty() && !typed.ends_with('\n') {
-                    typed.push('\n');
-                }
-                self.text.added.read(range, |text| typed.push_str(text));
+            if from == From::Original {
+                apart = true;
+                return;
             }
+            if apart && !typed.is_empty() && !typed.ends_with('\n') {
+                typed.push('\n');
+            }
+            apart = false;
+            self.text.added.read(range, |text| typed.push_str(text));
         });
         typed
     }

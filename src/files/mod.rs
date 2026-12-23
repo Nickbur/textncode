@@ -2,6 +2,7 @@
 //! search. Nothing here knows a window; slow work is run off the main thread
 //! by the caller.
 
+pub mod belongings;
 pub mod choice;
 pub mod clipboard;
 pub mod compare;
@@ -10,6 +11,7 @@ pub mod disk;
 pub mod folders;
 pub mod icons;
 pub mod nesting;
+pub mod picture;
 pub mod removal;
 pub mod search;
 pub mod symbols;

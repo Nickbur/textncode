@@ -59,6 +59,11 @@ appdata-paths = ["$APPDATA/burakov/textncode"]
 # can't be opened by most people, so packaging for macOS requires it.
 [package.metadata.packager.macos]
 signing-identity = "Developer ID Application"
+# Terminal and iTerm run npm scripts when AppleScript asks them (src/terminal.rs).
+# macOS asks the user once, with the text of this Info.plist, and refuses a
+# signed program without the entitlement.
+info-plist-path = "packaging/macos/Info.plist"
+entitlements = "packaging/macos/entitlements.plist"
 
 # An exception to a lint states why, like `eslint-disable -- <reason>` in JavaScript:
 # write `#[expect(lint, reason = "...")]`.
@@ -90,15 +95,19 @@ grep-matcher = "0.1.10"
 grep-regex = "0.1.15"
 grep-searcher = "0.1.18"
 ignore = "0.4.35"
+image = { version = "0.25.10", default-features = false, features = ["bmp", "gif", "ico", "jpeg", "png", "tiff", "webp"] }
 jiff = "1.1.1"
 log = "0.4.35"
+lsp-types = "0.97.0"
 memchr = "2.8.4"
 notify = "9.0.0"
 regex = "1.13.2"
 rfd = "0.18.0"
+same-file = "1.0.6"
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.157"
-similar = "3.3.0"
+# `bytes`: patches of files as they are, whatever their encoding.
+similar = { version = "3.3.0", features = ["bytes"] }
 single-instance = "0.3.3"
 syntect = { version = "5.3.0", default-features = false, features = ["parsing", "regex-onig"] }
 trash = "5.4.2"
@@ -119,5 +128,12 @@ winresource = "0.1"
 raw-window-handle = "0.6"
 # Files on the clipboard with the mark Explorer reads for cut ones.
 clipboard-win = { version = "5.5.0", features = ["std"] }
-windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
+# The rights, the streams and the packing of a file that is saved are the rest.
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security_Authorization", "Win32_Storage_FileSystem", "Win32_System_IO", "Win32_System_Ioctl", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
 winreg = "0.56.0"
+
+# macOS-only: the marks and the rights of a file that is saved.
+[target.'cfg(target_os = "macos")'.dependencies]
+libc = "0.2.191"
+# Whether "Reduce motion" is on in the system settings.
+objc2-app-kit = { version = "0.3.2", features = ["NSAccessibility", "NSWorkspace"] }

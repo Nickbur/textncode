@@ -11,10 +11,12 @@ use crate::text::encoding::Charset;
 use crate::text::matcher::{self, Query};
 use globset::{GlobBuilder, GlobSet, GlobSetBuilder};
 use grep_regex::{RegexMatcher, RegexMatcherBuilder};
-use grep_searcher::{BinaryDetection, Searcher, SearcherBuilder, sinks};
+use grep_searcher::{
+    BinaryDetection, Searcher, SearcherBuilder, Sink, SinkContext, SinkFinish, SinkMatch,
+};
 use ignore::WalkState;
 use regex::Regex;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fs::File;
 use std::io::{Error, ErrorKind, Read, Result as IoResult};
 use std::ops::{ControlFlow, Range};
@@ -28,6 +30,9 @@ pub const PER_FILE: usize = 2_000;
 /// A row of results is no longer than this; a minified file has one line of a
 /// megabyte.
 const SHOWN: usize = 240;
+
+/// So many lines above a match and below it are kept with it.
+pub const AROUND: usize = 2;
 
 /// The library holds whole lines. A file with longer ones is read in parts.
 const LINE: usize = 32 * 1024 * 1024;
@@ -48,6 +53,42 @@ pub struct Hit {
     pub at: Vec<Range<usize>>,
     /// Bytes from the start of the line to the first match.
     pub column: usize,
+    /// How wide the indent is that `text` goes without.
+    pub indent: usize,
+}
+
+/// A line without a match, close to one that has some.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Near {
+    /// From 0.
+    pub line: usize,
+    /// The line without its indent, no more than is shown of it.
+    pub text: String,
+    pub indent: usize,
+}
+
+impl Near {
+    fn new(line: usize, text: &str) -> Near {
+        let text = text.trim_end();
+        let bare = text.trim_start();
+        Near {
+            line,
+            text: bare[..floor(bare, SHOWN.min(bare.len()))].to_string(),
+            indent: width(&text[..text.len() - bare.len()]),
+        }
+    }
+}
+
+/// How wide an indent shows. A tab takes four places in the results.
+fn width(indent: &str) -> usize {
+    indent.chars().map(|c| if c == '\t' { 4 } else { 1 }).sum()
+}
+
+/// A line of the results, by its number in `hits` or in `near`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Place {
+    Hit(usize),
+    Near(usize),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -55,9 +96,72 @@ pub struct FileHits {
     pub path: PathBuf,
     pub name: String,
     pub hits: Vec<Hit>,
+    pub near: Vec<Near>,
     pub count: usize,
     /// The text came from an open tab with unsaved changes (spec CV28).
     pub unsaved: bool,
+}
+
+impl FileHits {
+    /// The matches among some lines of the file with what is around them, in
+    /// the order of the file.
+    pub fn lines(&self, within: &Range<usize>) -> Vec<(usize, Place)> {
+        let hits = self.hits.iter().enumerate();
+        let near = self.near.iter().enumerate();
+        let mut lines: Vec<(usize, Place)> = hits
+            .map(|(index, hit)| (hit.line, Place::Hit(index)))
+            .chain(near.map(|(index, near)| (near.line, Place::Near(index))))
+            .filter(|(line, _)| within.contains(line))
+            .collect();
+        lines.sort_unstable_by_key(|(line, _)| *line);
+        lines
+    }
+}
+
+/// What was found in one file.
+#[derive(Default)]
+struct Rows {
+    hits: Vec<Hit>,
+    near: Vec<Near>,
+    count: usize,
+}
+
+/// Takes the lines the library finds in one file.
+struct Taking<'a> {
+    compiled: &'a Regex,
+    rows: Rows,
+}
+
+impl Sink for Taking<'_> {
+    type Error = Error;
+
+    fn matched(&mut self, _: &Searcher, found: &SinkMatch<'_>) -> IoResult<bool> {
+        let line = String::from_utf8_lossy(found.bytes());
+        let line = line.trim_end_matches(['\n', '\r']);
+        let matches = matcher::find_all(self.compiled, line, 0..line.len(), PER_FILE);
+        if !matches.is_empty() {
+            self.rows.count += matches.len();
+            let number = number(found.line_number());
+            self.rows.hits.push(hit(number, line, &matches));
+        }
+        Ok(self.rows.count < PER_FILE)
+    }
+
+    fn context(&mut self, _: &Searcher, found: &SinkContext<'_>) -> IoResult<bool> {
+        let line = String::from_utf8_lossy(found.bytes());
+        let number = number(found.line_number());
+        self.rows.near.push(Near::new(number, &line));
+        Ok(true)
+    }
+
+    fn finish(&mut self, _: &Searcher, _: &SinkFinish) -> IoResult<()> {
+        Ok(())
+    }
+}
+
+/// The library counts lines from 1, and always does unless it is told not to.
+fn number(from_one: Option<u64>) -> usize {
+    from_one.map_or(0, |number| number as usize - 1)
 }
 
 /// What to look for and where.
@@ -199,8 +303,12 @@ impl Plan {
         // The editor's engine judges the pattern, so both fields accept the
         // same ones.
         request.query.compile()?;
+        // `^` and `$` stand at every line, also before a `\r`, as in the
+        // search of a file.
         let matcher = RegexMatcherBuilder::new()
             .case_insensitive(!request.query.is_case_sensitive())
+            .multi_line(true)
+            .crlf(true)
             .line_terminator(Some(b'\n'))
             .build(&request.query.pattern())
             .map_err(|_| "A match in the project can't span lines".to_string())?;
@@ -225,6 +333,8 @@ impl Plan {
             let mut searcher = SearcherBuilder::new()
                 .binary_detection(BinaryDetection::quit(0))
                 .heap_limit(Some(LINE))
+                .before_context(AROUND)
+                .after_context(AROUND)
                 .build();
             Box::new(move |entry| {
                 if search.stop.load(Ordering::Relaxed) {
@@ -238,11 +348,12 @@ impl Plan {
                     search.files.fetch_add(1, Ordering::Relaxed);
                     let open = unsaved.get(entry.path());
                     let found = self.file(&mut searcher, entry.path(), open, &search.stop);
-                    if let Some((hits, count)) = found {
+                    if let Some(Rows { hits, near, count }) = found {
                         let file = FileHits {
                             path: entry.path().to_path_buf(),
                             name,
                             hits,
+                            near,
                             count,
                             unsaved: open.is_some(),
                         };
@@ -255,26 +366,20 @@ impl Plan {
         search.done.store(true, Ordering::Release);
     }
 
-    /// The rows of one file and how many matches they have.
+    /// The rows of one file.
     fn file(
         &self,
         searcher: &mut Searcher,
         path: &Path,
         open: Option<&Open>,
         stop: &AtomicBool,
-    ) -> Option<(Vec<Hit>, usize)> {
+    ) -> Option<Rows> {
         let compiled = self.request.query.compile().ok()?;
-        let mut hits = Vec::new();
-        let mut count = 0;
-        let sink = sinks::Lossy(|number, line| {
-            let line = line.trim_end_matches(['\n', '\r']);
-            let found = matcher::find_all(&compiled, line, 0..line.len(), PER_FILE);
-            if !found.is_empty() {
-                count += found.len();
-                hits.push(hit(number as usize - 1, line, &found));
-            }
-            Ok(count < PER_FILE)
-        });
+        let mut taking = Taking {
+            compiled: &compiled,
+            rows: Rows::default(),
+        };
+        let sink = &mut taking;
         let searched = match open {
             Some(Open::Parts(text)) => return rows_of(text.clone(), &compiled, stop),
             Some(Open::Whole(text)) => searcher.search_slice(&self.matcher, text.as_bytes(), sink),
@@ -291,12 +396,12 @@ impl Plan {
                 return rows_of(text, &compiled, stop);
             }
         }
-        (count > 0).then_some((hits, count))
+        Some(taking.rows).filter(|rows| rows.count > 0)
     }
 }
 
 /// The same for a text that is read in parts.
-fn rows_of(text: Text, regex: &Regex, stop: &AtomicBool) -> Option<(Vec<Hit>, usize)> {
+fn rows_of(text: Text, regex: &Regex, stop: &AtomicBool) -> Option<Rows> {
     let text = text.finished().ok()?;
     let mut rows: Vec<Hit> = Vec::new();
     let mut count = 0;
@@ -320,6 +425,12 @@ fn rows_of(text: Text, regex: &Regex, stop: &AtomicBool) -> Option<(Vec<Hit>, us
                 let length = (range.end.min(end) - range.start) as usize;
                 let at = first..first + length;
                 let mut row = super::search::hit(number, &part, std::slice::from_ref(&at));
+                if begins > line.start {
+                    // The part has no beginning of the line: that is read apart.
+                    let end = text.floor(line.start + SHOWN as u64).min(begins);
+                    let head = text.read(line.start..end);
+                    row.indent = width(&head[..head.len() - head.trim_start().len()]);
+                }
                 begins += part.find(&row.text).unwrap_or_default() as u64;
                 row.column = (range.start - line.start) as usize;
                 rows.push(row);
@@ -340,7 +451,32 @@ fn rows_of(text: Text, regex: &Regex, stop: &AtomicBool) -> Option<(Vec<Hit>, us
     if let Err(e) = searched {
         log::debug!("not searched: {e}");
     }
-    (count > 0).then_some((rows, count))
+    (count > 0).then(|| Rows {
+        near: near_rows(&text, &rows),
+        hits: rows,
+        count,
+    })
+}
+
+/// The lines around the matches of such a text, no more of each than is shown.
+fn near_rows(text: &Text, hits: &[Hit]) -> Vec<Near> {
+    let matched: Vec<usize> = hits.iter().map(|hit| hit.line).collect();
+    // What stands after the last line ending is no line when it is empty.
+    let ends = text.line(text.line_of(text.len())).is_empty();
+    let last = (text.line_of(text.len()) as usize).saturating_sub(usize::from(ends));
+    let mut near = BTreeMap::new();
+    for line in &matched {
+        for line in line.saturating_sub(AROUND)..=(line + AROUND).min(last) {
+            if matched.binary_search(&line).is_err() {
+                near.entry(line).or_insert_with(|| {
+                    let range = text.line(line as u64);
+                    let end = text.floor(range.start + SHOWN as u64 * 4).min(range.end);
+                    Near::new(line, &text.read(range.start..end))
+                });
+            }
+        }
+    }
+    near.into_values().collect()
 }
 
 /// A row of results: without the indent, and cut around the first match when
@@ -349,12 +485,14 @@ fn hit(line: usize, text: &str, found: &[Range<usize>]) -> Hit {
     let first = found[0].start;
     let indent = text.len() - text.trim_start().len();
     let mut from = indent.min(first);
+    let indent = width(&text[..from]);
     if first - from > SHOWN / 2 {
         from = floor(text, first - 24);
     }
     let to = floor(text, (from + SHOWN).min(text.len()));
     Hit {
         line,
+        indent,
         text: text[from..to].to_string(),
         at: found
             .iter()
@@ -420,6 +558,44 @@ mod tests {
         }
     }
 
+    /// The same whether a file is read whole or in parts.
+    #[test]
+    fn matches_come_with_the_lines_around_them() {
+        let text = "one\n\ttwo\nthree\n  journal\nfive\njournal\n\neight\nnine\nten\n";
+        let folder = Folder::new("search-around");
+        folder.write("a.txt", text);
+        let whole = run(&folder, request("journal"), &[]).0.remove(0);
+        let lines: Vec<(usize, usize, &str)> = whole
+            .near
+            .iter()
+            .map(|near| (near.line, near.indent, near.text.as_str()))
+            .collect();
+        assert_eq!(
+            lines,
+            [
+                (1, 4, "two"),
+                (2, 0, "three"),
+                (4, 0, "five"),
+                (6, 0, ""),
+                (7, 0, "eight")
+            ]
+        );
+        assert_eq!(
+            whole.lines(&(3..5)),
+            [(3, Place::Hit(0)), (4, Place::Near(1 + 1))]
+        );
+        let original = Original::open(&folder.0.join("a.txt"), None, Charset::UTF8).unwrap();
+        let parts = Text::new(Arc::new(original), Arc::default());
+        let compiled = request("journal").query.compile().unwrap();
+        let rows = rows_of(parts, &compiled, &AtomicBool::new(false)).unwrap();
+        assert_eq!(rows.near, whole.near);
+        assert_eq!(rows.hits, whole.hits);
+        // At both ends of a text there are fewer.
+        folder.write("a.txt", "journal\nlast\n");
+        let short = run(&folder, request("journal"), &[]).0.remove(0);
+        assert_eq!(short.near, [Near::new(1, "last\r\n")]);
+    }
+
     #[test]
     fn matches_come_by_file_without_ignored_and_binary_ones() {
         let folder = project("search");
@@ -434,6 +610,7 @@ mod tests {
                 text: "journal.flush();".into(),
                 at: std::iter::once(0..7).collect(),
                 column: 4,
+                indent: 4,
             }
         );
         assert_eq!(found[1].hits[0].at, [0..7, 8..15]);
@@ -589,5 +766,39 @@ mod tests {
             ..Request::default()
         };
         assert!(Plan::new(over).is_err_and(|why| why.contains("span lines")));
+    }
+
+    #[test]
+    fn the_start_and_the_end_of_a_pattern_are_those_of_every_line() {
+        let folder = Folder::new("search-anchors");
+        folder.write("crlf.rs", "let a = 1;\r\nlet b = 2  \r\nlet c = 3;\r\n");
+        folder.write("lf.rs", "fn a() {}  \n  1\n\t2;\n");
+        let regex = |text: &str| Request {
+            query: Query {
+                regex: true,
+                text: text.into(),
+                ..Query::default()
+            },
+            ..request("")
+        };
+        let lines = |text: &str| -> Vec<(String, Vec<usize>)> {
+            run(&folder, regex(text), &[])
+                .0
+                .into_iter()
+                .map(|file| (file.name, file.hits.iter().map(|hit| hit.line).collect()))
+                .collect()
+        };
+        assert_eq!(
+            lines(";$"),
+            [
+                ("crlf.rs".to_string(), vec![0, 2]),
+                ("lf.rs".into(), vec![2])
+            ]
+        );
+        assert_eq!(
+            lines(r"\s+$"),
+            [("crlf.rs".to_string(), vec![1]), ("lf.rs".into(), vec![0])]
+        );
+        assert_eq!(lines(r"^\s*\d"), [("lf.rs".to_string(), vec![1, 2])]);
     }
 }

@@ -9,8 +9,28 @@ use crate::ui::{restore_windows, workbenches};
 impl Window {
     fn wish(&mut self, paths: &[&Path]) {
         let paths = paths.iter().map(|path| path.to_path_buf()).collect();
-        let apart = false;
-        self.receive(Wish::Open { paths, apart });
+        self.receive(Wish::Open {
+            paths,
+            apart: false,
+            wait: None,
+        });
+    }
+
+    fn token_at(&self, name: &str) -> PathBuf {
+        let token = self.path(name);
+        std::fs::write(&token, "").unwrap();
+        token
+    }
+
+    /// `textncode --wait` with these files; the file the launch watches.
+    fn waiting(&mut self, name: &str, paths: &[&Path]) -> PathBuf {
+        let token = self.token_at(name);
+        self.receive(Wish::Open {
+            paths: paths.iter().map(|path| path.to_path_buf()).collect(),
+            apart: false,
+            wait: Some(token.clone()),
+        });
+        token
     }
 
     fn receive(&mut self, wish: Wish) -> Option<Quitting> {
@@ -49,6 +69,19 @@ fn two_folders(name: &str) -> (Window, PathBuf) {
 }
 
 #[test]
+fn a_window_that_the_system_holds_is_not_passed_over() {
+    let (mut window, _) = two_folders("receive-held");
+    assert!(window.app.update(crate::ui::receiving::all_reachable));
+    // While a window handles an event, as during the menu of its frame or a
+    // drag of it on Windows, it can't be reached.
+    let held = window.update(|_, _, cx| crate::ui::receiving::all_reachable(cx));
+    assert!(!held);
+    assert_eq!(window.app.update(|cx| workbenches(cx).len()), 1);
+    let found = window.update(|_, _, cx| workbenches(cx).len());
+    assert_eq!(found, 0, "workbenches passes the held window over");
+}
+
+#[test]
 fn every_folder_has_its_window() {
     let (mut window, other) = two_folders("receive");
     window.set(|settings| settings.start_empty = false);
@@ -80,11 +113,63 @@ fn every_folder_has_its_window() {
     assert_eq!(folders(&mut window), ["", "other", "project"]);
     window.wish(&[&own.join("inner")]);
     assert_eq!(folders(&mut window), ["inner", "other", "project"]);
-    let apart = true;
-    let paths = vec![own];
-    window.receive(Wish::Open { paths, apart });
+    window.receive(Wish::Open {
+        paths: vec![own],
+        apart: true,
+        wait: None,
+    });
     assert_eq!(folders(&mut window).len(), 4);
     assert_eq!(window.receive(Wish::RegisterTypes), None);
+}
+
+#[test]
+fn a_launch_waits_until_its_tabs_are_closed() {
+    let (mut window, other) = two_folders("receive-wait");
+    let (own, far) = (window.path("a.txt"), other.join("c.txt"));
+    let one = window.waiting("one.waits", &[&own]);
+    assert_eq!(window.titles(), ["a.txt"]);
+    assert_eq!(
+        window.notice(),
+        "Another program waits until this tab is closed"
+    );
+    // The tab is there already for the second launch, and it has another one.
+    let two = window.waiting("two.waits", &[&own, &far]);
+    assert_eq!(window.titles().len(), 2);
+    assert!(one.exists() && two.exists());
+    window.run(Cmd::CloseTab);
+    assert!(two.exists(), "one of its tabs is open");
+    window.run(Cmd::CloseTab);
+    assert!(!one.exists() && !two.exists());
+    // It waits on when the tab goes to a window of its own.
+    let moved = window.waiting("moved.waits", &[&own]);
+    let id = window.read(|this| this.active_tab().unwrap().id);
+    window.act(Act::TabToWindow(id));
+    window.wait(500);
+    assert!(window.titles().is_empty() && moved.exists());
+    let close = |cx: &mut gpui_kit::App| {
+        for workbench in workbenches(cx) {
+            let handle = workbench.read(cx).window;
+            let _ = handle.update(cx, |_, window, cx| {
+                workbench.update(cx, |this, cx| this.run(Cmd::CloseTab, window, cx));
+            });
+        }
+    };
+    window.app.update(close);
+    window.app.run_until_parked();
+    assert!(!moved.exists());
+    // A window that is closed too early never gets the tab.
+    let late = window.token_at("late.waits");
+    let paths = vec![window.path("never.txt")];
+    window.update(|_, _, cx| crate::ui::receiving::expect(&paths, Some(late.clone()), cx));
+    window.wait(30_000);
+    assert!(late.exists());
+    window.wait(31_000);
+    assert!(!late.exists());
+    // What can't be shown has a tab as well.
+    let gone = window.waiting("gone.waits", &[Path::new("C:/no/such.txt")]);
+    assert!(gone.exists());
+    window.run(Cmd::CloseTab);
+    assert!(!gone.exists());
 }
 
 #[test]
