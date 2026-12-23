@@ -171,6 +171,19 @@ fn files_in_no_repository_have_a_history_as_well() {
 }
 
 #[test]
+fn what_gitignore_names_is_not_copied_without_a_repository() {
+    let files = [(".gitignore", "*.env\n"), ("sub/b.env", "x\n")];
+    let mut window = Window::plain("keep-ignored", &files);
+    window.open("sub/b.env");
+    window.type_in("secret ");
+    window.keys("ctrl-s");
+    window.wait(200);
+    assert_eq!(window.file("sub/b.env"), "secret x\n");
+    let kept = window.update(|_, _, cx| crate::ui::config::shelf(cx).open().size());
+    assert_eq!(kept, 0);
+}
+
+#[test]
 fn nothing_is_copied_from_a_repository_nobody_opened() {
     let mut window = Window::plain("keep-unopened", &[("a.txt", "one\n")]);
     let elsewhere = Folder::new("keep-unopened-other");

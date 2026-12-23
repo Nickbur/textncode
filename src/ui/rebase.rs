@@ -111,7 +111,10 @@ impl Workbench {
     /// The same for what the branch has and `onto` hasn't.
     pub(super) fn rebase_asking(&mut self, onto: String, cx: &mut Context<Self>) {
         self.run_asking(Way::Begin, cx, move |_| {
-            Some(vec!["rebase".into(), "--interactive".into(), onto])
+            let args = ["rebase", "--interactive", git::END_OF_OPTIONS];
+            let mut args: Vec<String> = args.map(String::from).to_vec();
+            args.push(onto);
+            Some(args)
         });
     }
 

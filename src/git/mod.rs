@@ -27,6 +27,22 @@ use std::time::{Duration, Instant, SystemTime};
 /// The tree of an empty repository, which the first commit is compared with.
 pub const EMPTY_TREE: &str = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
 
+/// What follows it is a name, also when it begins with `-`: a tag of a cloned
+/// repository can be called `--exec=...`.
+pub const END_OF_OPTIONS: &str = "--end-of-options";
+
+/// What a hook, or a git that started this program as its editor, leaves
+/// behind. With these every command would go to that one repository.
+const INHERITED: [&str; 7] = [
+    "GIT_DIR",
+    "GIT_WORK_TREE",
+    "GIT_INDEX_FILE",
+    "GIT_COMMON_DIR",
+    "GIT_OBJECT_DIRECTORY",
+    "GIT_NAMESPACE",
+    "GIT_PREFIX",
+];
+
 /// A command that failed, whole: what was run, how it ended, what git said.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct GitError {
@@ -178,6 +194,9 @@ fn command(folder: &Path, args: &[&str]) -> Command {
         // also for the hooks.
         .env("LANGUAGE", "en")
         .stdin(Stdio::null());
+    for name in INHERITED {
+        command.env_remove(name);
+    }
     without_window(&mut command);
     job::in_a_group(&mut command);
     command
@@ -270,6 +289,16 @@ impl Git {
         finish(command, args, None, true)
     }
 
+    /// The same for a command on a path, which is taken as it is: `[id].vue`
+    /// is no pattern.
+    pub fn read_literal(&self, args: &[&str]) -> Result<String> {
+        let mut command = command(&self.root, args);
+        command
+            .env("GIT_OPTIONAL_LOCKS", "0")
+            .env("GIT_LITERAL_PATHSPECS", "1");
+        finish(command, args, None, true).map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
+    }
+
     /// The same with something to read: `git blame --contents -`.
     pub fn read_with(&self, args: &[&str], input: &[u8]) -> Result<String> {
         let mut command = command(&self.root, args);
@@ -352,16 +381,16 @@ impl Git {
 
     /// A file as it is in a commit, or in the index with an empty `rev`.
     pub fn file_at(&self, rev: &str, name: &str) -> Result<Vec<u8>> {
-        self.read_bytes(&["show", &format!("{rev}:{name}")])
+        self.read_bytes(&["show", END_OF_OPTIONS, &format!("{rev}:{name}")])
     }
 
     /// The commit a submodule stands at in a revision, or in the index without
     /// one, in the words of git; `None` for everything that is no submodule.
     pub fn module_at(&self, rev: &str, name: &str) -> Option<String> {
         let listed = if rev.is_empty() {
-            self.read(&["ls-files", "--stage", "-z", "--", name])
+            self.read_literal(&["ls-files", "--stage", "-z", "--", name])
         } else {
-            self.read(&["ls-tree", "-z", rev, "--", name])
+            self.read(&["ls-tree", "-z", END_OF_OPTIONS, rev, "--", name])
         };
         // "160000 <commit> 0" from the index, "160000 commit <commit>" from a
         // tree.
@@ -647,6 +676,17 @@ mod tests {
             assert_eq!(of(fit), None, "{fit}");
         }
         assert_eq!(unfit(), None, "the tests need a git that fits");
+    }
+
+    #[test]
+    fn what_another_git_left_behind_is_not_passed_on() {
+        let command = command(Path::new("."), &["status"]);
+        for left in ["GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE"] {
+            let removed = |(name, value): (&std::ffi::OsStr, Option<&std::ffi::OsStr>)| {
+                name == left && value.is_none()
+            };
+            assert!(command.get_envs().any(removed), "{left}");
+        }
     }
 
     #[test]

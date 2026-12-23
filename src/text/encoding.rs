@@ -221,7 +221,10 @@ pub fn guess(bytes: &[u8], fallback: Charset) -> Charset {
 
 /// The same for an encoding the user picked.
 pub fn decode_as(bytes: &[u8], charset: Charset, mark: bool) -> Decoded {
-    let body = if bytes.starts_with(charset.mark()) {
+    // A mark that is in the file is written again, or a reopened file would
+    // lose it on the next save.
+    let marked = !charset.mark().is_empty() && bytes.starts_with(charset.mark());
+    let body = if marked {
         &bytes[charset.mark().len()..]
     } else {
         bytes
@@ -232,7 +235,7 @@ pub fn decode_as(bytes: &[u8], charset: Charset, mark: bool) -> Decoded {
         text: normal(text),
         format: Format {
             charset,
-            mark,
+            mark: mark || marked,
             ending,
             mixed,
         },
@@ -525,6 +528,23 @@ mod tests {
             ..Format::default()
         };
         assert_eq!(encode("ціна 5 €, 漢", format), Err('漢'));
+    }
+
+    #[test]
+    fn a_mark_stays_when_the_user_picks_the_encoding() {
+        for charset in [Charset::UTF8, Charset::Web(UTF_16LE), Charset::Utf32Be] {
+            let mut bytes = charset.mark().to_vec();
+            let format = Format {
+                charset,
+                ..Format::default()
+            };
+            bytes.extend(encode("a\n", format).unwrap());
+            let found = decode_as(&bytes, charset, false);
+            assert_eq!((found.text.as_str(), found.format.mark), ("a\n", true));
+            assert_eq!(encode(&found.text, found.format).unwrap(), bytes);
+        }
+        let latin = Charset::Web(encoding_rs::WINDOWS_1252);
+        assert!(!decode_as(b"a", latin, false).format.mark);
     }
 
     #[test]

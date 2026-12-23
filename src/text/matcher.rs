@@ -30,7 +30,9 @@ impl Query {
             regex::escape(&self.text)
         };
         if self.word {
-            format!(r"\b(?:{body})\b")
+            // Half boundaries, as `grep -w` has them: "->" or ".env" are words
+            // too when no letter stands beside them.
+            format!(r"\b{{start-half}}(?:{body})\b{{end-half}}")
         } else {
             body
         }
@@ -185,6 +187,17 @@ mod tests {
         };
         assert_eq!(hits(&word, "port export port_a port"), [(0, 4), (19, 23)]);
         assert_eq!(hits(&query("a.b"), "a.b axb"), [(0, 3)]);
+    }
+
+    #[test]
+    fn a_whole_word_may_begin_or_end_with_a_sign() {
+        let word = |text: &str| Query {
+            word: true,
+            ..query(text)
+        };
+        assert_eq!(hits(&word(".env"), "cp .env x.env"), [(3, 7)]);
+        assert_eq!(hits(&word("run("), "run( rerun("), [(0, 4)]);
+        assert_eq!(hits(&word("->"), "a -> b"), [(2, 4)]);
     }
 
     #[test]

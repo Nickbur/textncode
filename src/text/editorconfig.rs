@@ -48,7 +48,9 @@ fn is_root(text: &str) -> bool {
 }
 
 fn meaningful(text: &str) -> impl Iterator<Item = &str> {
-    text.lines()
+    // unslop-allow: Visual Studio writes the file with a byte order mark.
+    text.trim_start_matches('\u{feff}')
+        .lines()
         .map(str::trim)
         .filter(|line| !line.is_empty() && !line.starts_with(['#', ';']))
 }
@@ -193,6 +195,17 @@ indent_style = tab
         write(&web, "root=true\n[*]\ntab_width=3\n");
         let rules = rules_for(&inner.join("app.ts"));
         assert_eq!((rules.width, rules.ending), (Some(3), None));
+    }
+
+    #[test]
+    fn a_byte_order_mark_is_no_part_of_the_first_line() {
+        // unslop-allow: the byte order mark of Visual Studio, as it stands in the file.
+        let text = "\u{feff}root = true\n[*]\nindent_size = 2\n";
+        assert!(is_root(text));
+        let mut rules = Rules::default();
+        // unslop-allow: the same mark before a section.
+        apply("\u{feff}[*]\nindent_size = 2\n", Path::new("a"), &mut rules);
+        assert_eq!(rules.width, Some(2));
     }
 
     #[test]

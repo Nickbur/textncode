@@ -353,6 +353,71 @@ fn only_what_is_staged_goes_into_the_stash() {
 }
 
 #[test]
+fn a_repository_with_changes_counts_its_files_after_its_name() {
+    use crate::git::status::Tally;
+    let mut window = Window::scenario("several");
+    let tally = |window: &mut Window, name: &str| {
+        window.read(|this| {
+            let repositories = this.repositories();
+            let repository = repositories.iter().find(|known| known.name == name);
+            repository.unwrap().status.as_ref().unwrap().tally()
+        })
+    };
+    let one_new = Tally {
+        added: 1,
+        ..Tally::default()
+    };
+    assert_eq!(tally(&mut window, "tides"), one_new);
+    let name = window.place("repository.tides");
+    let mark = window.place("repository.tally.tides");
+    let branch = window.place("branch.list.tides");
+    assert!(mark.left() > name.left() + px(40.), "after the name");
+    assert!(mark.right() <= branch.left(), "before the branch");
+    // A clean repository has nothing in brackets until a file changes.
+    assert!(!window.is_drawn("repository.tally.mail"));
+    std::fs::write(window.path("mail/README.md"), "# Mail and parcels\n").unwrap();
+    window.update(|this, _, cx| this.look_all(cx));
+    assert!(window.is_drawn("repository.tally.mail"));
+    let one_changed = Tally {
+        changed: 1,
+        ..Tally::default()
+    };
+    assert_eq!(tally(&mut window, "mail"), one_changed);
+}
+
+#[test]
+fn the_sync_button_turns_while_git_talks_to_the_server() {
+    use crate::ui::working::Busy;
+    let mut window = Window::scenario("several");
+    window.app.update(|cx| cx.set_reduce_motion(false));
+    window.open("mail/README.md");
+    let mail = window.path("mail");
+    window.update(|this, _, cx| this.begin_busy(Busy::Remote, &mail, cx));
+    assert!(
+        !window.is_drawn("status-sync-turn"),
+        "a short wait would flicker"
+    );
+    window.wait(400);
+    assert!(window.is_drawn("status-sync-turn") && window.is_drawn("sync-turn"));
+    window.update(|this, _, cx| this.end_busy(Busy::Remote, &mail, cx));
+    assert!(!window.is_drawn("status-sync-turn") && !window.is_drawn("sync-turn"));
+    // The refresh button of the section turns while a status is read long.
+    window.update(|this, _, cx| this.begin_busy(Busy::Reading, &mail, cx));
+    window.wait(400);
+    assert!(window.is_drawn("git-refresh-turn"));
+    window.update(|this, _, cx| this.end_busy(Busy::Reading, &mail, cx));
+    assert!(!window.is_drawn("git-refresh-turn"));
+    // A real sync and the look after it leave nothing turning.
+    window.choose("repository.mail");
+    window.click("git.button.mail");
+    window.wait(400);
+    assert_eq!(window.notice(), "Synced");
+    for turn in ["sync-turn", "status-sync-turn", "git-refresh-turn"] {
+        assert!(!window.is_drawn(turn), "{turn}");
+    }
+}
+
+#[test]
 fn chosen_repositories_are_remembered() {
     let mut window = Window::scenario("several");
     window.choose("repository.tides");
@@ -374,4 +439,59 @@ fn a_tag_that_was_never_sent_outlives_a_fetch() {
     window.set(|settings| settings.prune_tags = true);
     window.run(Cmd::Fetch);
     assert!(!window.git(&["tag"]).contains("mine"));
+}
+
+/// Two repositories with a file of the same name, the second one with a branch
+/// that clashes with its main one.
+fn two_repositories(name: &str) -> Window {
+    let mut window = Window::plain(name, &[("one/a.txt", "one\n"), ("two/a.txt", "base\n")]);
+    for repository in ["one", "two"] {
+        make_repository(&window.path(repository));
+        window.git_in(repository, &["add", "--all"]);
+        window.git_in(repository, &["commit", "--quiet", "--message", "First"]);
+    }
+    for (branch, text) in [("side", "side\n"), ("main", "main\n")] {
+        if branch == "side" {
+            window.git_in("two", &["switch", "--quiet", "--create", branch]);
+        } else {
+            window.git_in("two", &["switch", "--quiet", branch]);
+        }
+        std::fs::write(window.path("two/a.txt"), text).unwrap();
+        window.git_in("two", &["commit", "--quiet", "--all", "--message", branch]);
+    }
+    std::fs::write(window.path("one/a.txt"), "not staged\n").unwrap();
+    window.update(|this, _, cx| this.find_repositories(cx));
+    window.run(Cmd::ShowChanges);
+    window
+}
+
+#[test]
+fn a_resolved_merge_is_staged_in_its_own_repository() {
+    let mut window = two_repositories("merge-elsewhere");
+    window.open("one/a.txt");
+    window.choose("repository.two");
+    window.act(Act::MergeBranch("side".into()));
+    window.act(Act::Merge("a.txt".into()));
+    window.click("Take theirs");
+    window.click("Mark as resolved");
+    assert_eq!(
+        window.git_in("one", &["diff", "--cached", "--name-only"]),
+        ""
+    );
+    assert_eq!(
+        window.git_in("two", &["diff", "--cached", "--name-only"]),
+        "a.txt"
+    );
+}
+
+#[test]
+fn what_is_done_in_the_graph_is_done_to_its_repository() {
+    let mut window = two_repositories("graph-elsewhere");
+    window.choose("repository.two");
+    window.run(Cmd::History);
+    window.wait(100);
+    window.choose("repository.one");
+    assert_eq!(window.current(), "one");
+    window.click("commit.main");
+    assert_eq!(window.current(), "two");
 }

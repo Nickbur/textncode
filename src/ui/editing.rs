@@ -6,17 +6,19 @@ use super::tabs::Content;
 use super::text_tab::Trouble;
 use super::theme::{CONTROL, hsla, mono, palette, u};
 use super::{Workbench, config};
-use crate::text::encoding::{Charset, LineEnding};
+use crate::text::encoding::{self, Charset, LineEnding};
 use crate::text::language::{self, Language};
 use crate::text::line_at;
 use crate::text::lines::{self, LineCommand};
 use crate::text::matcher::{self, Query};
 use crate::text::tags;
-use gpui_kit::component::input::{Editor, EditorState, GutterStyle, RopeExt as _, TabSize};
+use gpui_kit::component::input::{Editor, EditorState, GutterStyle, Paste, RopeExt as _, TabSize};
 use gpui_kit::component::native_menu::NativeMenu;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
+use std::collections::HashMap;
 use std::ops::Range;
+use std::time::Duration;
 
 /// Scroll so that the caret is seen, with the keys going to the editor.
 pub(super) fn show_caret(editor: &Entity<EditorState>, window: &mut Window, cx: &mut App) {
@@ -41,14 +43,101 @@ pub(super) fn center(editor: &Entity<EditorState>, line: usize, cx: &mut App) {
     /// moment ago has not been laid out yet.
     const USUAL: f32 = 28.;
     let usual = config::settings(cx).line_height as f32;
-    editor.update(cx, |editor, cx| {
+    let target = {
+        let editor = editor.read(cx);
         let height = editor.line_height().map_or(usual, f32::from);
         let shown = f32::from(editor.input_bounds().size.height) / height;
         let shown = if shown > 1. { shown } else { USUAL };
         let lines = editor.text().lines_len() as f32;
         let top = (line as f32 - shown / 3.).clamp(0., (lines - shown + 1.).max(0.));
-        editor.set_scroll_y_f64(-f64::from(top.floor() * height), cx);
-    });
+        -f64::from(top.floor() * height)
+    };
+    scroll_to(editor, target, cx);
+}
+
+/// A jump through the text glides to its place this long (passport "Motion").
+pub(super) const JUMP: Duration = Duration::from_millis(150);
+
+/// The glide of each editor, by the number of the one that runs: a new jump
+/// takes the place of the one before.
+#[derive(Default)]
+struct Glides(HashMap<EntityId, u64>);
+
+impl Global for Glides {}
+
+/// Scroll to `target`. A jump of more than a few lines glides there, fast at
+/// first; under reduced motion, without smooth scrolling and before the text
+/// is laid out it is there at once.
+pub(super) fn scroll_to(editor: &Entity<EditorState>, target: f64, cx: &mut App) {
+    const FRAME: Duration = Duration::from_millis(16);
+    let smooth = config::settings(cx).smooth && !cx.reduce_motion();
+    let (from, line) = {
+        let editor = editor.read(cx);
+        (editor.scroll_y_f64(), editor.line_height())
+    };
+    let near = line.is_none_or(|line| (target - from).abs() < 3. * f64::from(f32::from(line)));
+    let number = {
+        let glides = cx.default_global::<Glides>();
+        let number = glides.0.entry(editor.entity_id()).or_default();
+        *number += 1;
+        *number
+    };
+    if !smooth || near {
+        editor.update(cx, |editor, cx| editor.set_scroll_y_f64(target, cx));
+        return;
+    }
+    // The place it stands keeps the editor from jumping to the caret first.
+    editor.update(cx, |editor, cx| editor.set_scroll_y_f64(from, cx));
+    let (id, editor) = (editor.entity_id(), editor.downgrade());
+    let start = cx.background_executor().now();
+    cx.spawn(async move |cx| {
+        let mut last = from;
+        loop {
+            let clock = cx.background_executor();
+            clock.timer(FRAME).await;
+            let since = clock.now().duration_since(start);
+            let part = (since.as_secs_f64() / JUMP.as_secs_f64()).min(1.);
+            let at = from + (target - from) * (1. - (1. - part).powi(3));
+            let goes_on = cx.update(|cx| {
+                let current = cx
+                    .try_global::<Glides>()
+                    .and_then(|glides| glides.0.get(&id));
+                if current != Some(&number) {
+                    return false;
+                }
+                editor
+                    .update(cx, |editor, cx| {
+                        // Scrolled by somebody meanwhile: the glide gives way.
+                        if (editor.scroll_y_f64() - last).abs() > 1. {
+                            return false;
+                        }
+                        editor.set_scroll_y_f64(at, cx);
+                        true
+                    })
+                    .unwrap_or(false)
+            });
+            last = at;
+            if !goes_on || part >= 1. {
+                return;
+            }
+        }
+    })
+    .detach();
+}
+
+/// After the caret moved: a caret out of sight is brought a third of the way
+/// down, gliding there.
+pub(super) fn reveal(editor: &Entity<EditorState>, cx: &mut App) {
+    let (row, rows) = {
+        let editor = editor.read(cx);
+        (
+            editor.cursor_position().line as usize,
+            editor.visible_row_range(),
+        )
+    };
+    if rows.is_some_and(|rows| !rows.contains(&row)) {
+        center(editor, row, cx);
+    }
 }
 
 /// Change the whole text from outside: the caret stays on its line and the
@@ -72,6 +161,22 @@ pub(super) fn replace_text(
                 editor.set_scroll_y_f64(scroll, cx);
             });
         });
+    });
+}
+
+/// The editor takes the clipboard as it is, and a `\r` that another program
+/// put there would be written into the file. Text without one is left to the
+/// editor.
+pub(super) fn paste_plain(editor: &Entity<EditorState>, window: &mut Window, cx: &mut App) {
+    let pasted = cx.read_from_clipboard().and_then(|item| item.text());
+    let Some(pasted) = pasted.filter(|text| text.contains('\r')) else {
+        return;
+    };
+    cx.stop_propagation();
+    editor.update(cx, |editor, cx| {
+        if editor.is_editable() {
+            editor.replace(encoding::normal(pasted), window, cx);
+        }
     });
 }
 
@@ -179,6 +284,7 @@ impl Workbench {
         let Some(pasted) = cx.read_from_clipboard().and_then(|item| item.text()) else {
             return;
         };
+        let pasted = encoding::normal(pasted);
         let Some(code) = self.code() else {
             return;
         };
@@ -360,7 +466,10 @@ impl Workbench {
         };
         let text = code.text(cx);
         let caret = code.editor.read(cx).cursor();
-        let unit = " ".repeat(code.width);
+        let unit = match self.text() {
+            Some(text) if !text.spaces => "\t".to_string(),
+            _ => " ".repeat(code.width),
+        };
         match tags::split_attributes(&text, caret, &unit) {
             Some((range, split)) => {
                 let end = range.start + split.len();
@@ -405,6 +514,7 @@ impl Workbench {
         let marks = self.script_marks(tab, cx);
         let margin = marks.as_ref().map_or(0., |_| super::scripts::MARGIN);
         let editor = self.code_editor(tab, cx);
+        let pasted_into = tab.editor.clone();
         let notes = self.note_marks(id, 0, margin, cx);
         let (wide, notes) = notes.unzip();
         let margin = margin + wide.unwrap_or_default();
@@ -439,6 +549,9 @@ impl Workbench {
                         div()
                             .key_context(if offers { "Code Words" } else { "Code" })
                             .debug_selector(|| "editor".into())
+                            .capture_action(move |_: &Paste, window, cx| {
+                                paste_plain(&pasted_into, window, cx);
+                            })
                             .flex_1()
                             .min_w_0()
                             .h_full()
@@ -682,19 +795,22 @@ fn set_all(
 
 /// Scroll to the selection added last, with all of them kept.
 fn show_last(editor: &Entity<EditorState>, _: &mut Window, cx: &mut App) {
-    editor.update(cx, |editor, cx| {
-        let Some((last, _)) = editor.selections().last().cloned() else {
-            return;
-        };
+    let target = editor.update(cx, |editor, _| {
+        let (last, _) = editor.selections().last().cloned()?;
         let (Some(rows), Some(height)) = (editor.visible_row_range(), editor.line_height()) else {
-            return;
+            return None;
         };
         let row = editor.text().offset_to_point(last.start).row;
         if !rows.contains(&row) {
             let middle = row.saturating_sub((rows.end - rows.start) / 2);
-            editor.set_scroll_y_f64(-(middle as f64) * f64::from(f32::from(height)), cx);
+            Some(-(middle as f64) * f64::from(f32::from(height)))
+        } else {
+            None
         }
     });
+    if let Some(target) = target {
+        scroll_to(editor, target, cx);
+    }
 }
 
 fn is_word(c: char) -> bool {

@@ -2,6 +2,7 @@
 
 use super::Workbench;
 use super::controls::{icon_button, text_button};
+use super::motion::{From, appear};
 use super::theme::{POPOVER, hsla, palette, u};
 use gpui_kit::*;
 use std::time::Duration;
@@ -92,7 +93,7 @@ impl Workbench {
         let p = palette(cx);
         let rows = self.notices.iter().map(|notice| {
             let id = notice.id;
-            div()
+            let row = div()
                 .debug_selector(|| "notice".into())
                 .occlude()
                 .max_w(u(460.))
@@ -119,7 +120,8 @@ impl Workbench {
                 .child(
                     icon_button(format!("notice.{id}"), "close", "Dismiss", cx)
                         .on_click(cx.listener(move |this, _, _, cx| this.dismiss(id, cx))),
-                )
+                );
+            appear(row, ("notice", id), From::Below)
         });
         deferred(
             div()

@@ -303,8 +303,12 @@ impl Plan {
         // The editor's engine judges the pattern, so both fields accept the
         // same ones.
         request.query.compile()?;
+        // `^` and `$` stand at every line, also before a `\r`, as in the
+        // search of a file.
         let matcher = RegexMatcherBuilder::new()
             .case_insensitive(!request.query.is_case_sensitive())
+            .multi_line(true)
+            .crlf(true)
             .line_terminator(Some(b'\n'))
             .build(&request.query.pattern())
             .map_err(|_| "A match in the project can't span lines".to_string())?;
@@ -762,5 +766,39 @@ mod tests {
             ..Request::default()
         };
         assert!(Plan::new(over).is_err_and(|why| why.contains("span lines")));
+    }
+
+    #[test]
+    fn the_start_and_the_end_of_a_pattern_are_those_of_every_line() {
+        let folder = Folder::new("search-anchors");
+        folder.write("crlf.rs", "let a = 1;\r\nlet b = 2  \r\nlet c = 3;\r\n");
+        folder.write("lf.rs", "fn a() {}  \n  1\n\t2;\n");
+        let regex = |text: &str| Request {
+            query: Query {
+                regex: true,
+                text: text.into(),
+                ..Query::default()
+            },
+            ..request("")
+        };
+        let lines = |text: &str| -> Vec<(String, Vec<usize>)> {
+            run(&folder, regex(text), &[])
+                .0
+                .into_iter()
+                .map(|file| (file.name, file.hits.iter().map(|hit| hit.line).collect()))
+                .collect()
+        };
+        assert_eq!(
+            lines(";$"),
+            [
+                ("crlf.rs".to_string(), vec![0, 2]),
+                ("lf.rs".into(), vec![2])
+            ]
+        );
+        assert_eq!(
+            lines(r"\s+$"),
+            [("crlf.rs".to_string(), vec![1]), ("lf.rs".into(), vec![0])]
+        );
+        assert_eq!(lines(r"^\s*\d"), [("lf.rs".to_string(), vec![1, 2])]);
     }
 }

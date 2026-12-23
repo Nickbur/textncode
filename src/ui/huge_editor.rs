@@ -27,6 +27,10 @@ pub(super) const MOST_CARETS: usize = 10_000;
 /// The clipboard of the system takes no more than this in one piece.
 const COPIED: u64 = 256 * 1024 * 1024;
 
+/// Typing after a pause this long is a step of undo of its own (spec 4.4), as
+/// in the editor of the library.
+const PAUSE: std::time::Duration = std::time::Duration::from_millis(400);
+
 /// The space above the first line.
 const PAD: f32 = 8.;
 
@@ -128,6 +132,8 @@ pub(crate) struct HugeEditor {
     pub language: &'static Language,
     /// Nothing can be changed while unsaved work is brought back.
     pub is_locked: bool,
+    /// When the last letter was typed: a pause begins a new step of undo.
+    typed_at: Option<Instant>,
     pub(super) focus: FocusHandle,
     pub(super) rows: Rows,
     /// The first row on the screen, how much of it is above, and how far the
@@ -183,6 +189,7 @@ impl HugeEditor {
             habits,
             language,
             is_locked: false,
+            typed_at: None,
             focus,
             rows: Rows::default(),
             top: 0,
@@ -544,15 +551,17 @@ impl HugeEditor {
 
     // Changing
 
-    /// Do what a key asked for. Typing goes on in the same step of undo, other
-    /// changes are one each.
+    /// Do what a key asked for. Typing goes on in the same step of undo until
+    /// it pauses, other changes are one each.
     pub(super) fn apply(&mut self, outcome: Outcome, goes_on: bool, cx: &mut Context<Self>) {
         if self.is_locked {
             return;
         }
-        if !goes_on {
+        let paused = self.typed_at.is_none_or(|at| at.elapsed() >= PAUSE);
+        if !goes_on || paused {
             self.document.close_step();
         }
+        self.typed_at = goes_on.then(Instant::now);
         let before = self.selections.clone();
         self.document.edit(&outcome.edits, &before, &outcome.after);
         if !goes_on {
@@ -632,12 +641,19 @@ impl HugeEditor {
         } else {
             typing::tab(self.text(), &self.selections, self.habits)
         };
-        self.apply(outcome, false, cx);
+        self.apply_or_refuse(outcome, cx);
     }
 
     pub(super) fn indent(&mut self, out: bool, cx: &mut Context<Self>) {
         let outcome = typing::indent(self.text(), &self.selections, out, self.habits);
-        self.apply(outcome, false, cx);
+        self.apply_or_refuse(outcome, cx);
+    }
+
+    fn apply_or_refuse(&mut self, outcome: Result<Outcome, &'static str>, cx: &mut Context<Self>) {
+        match outcome {
+            Ok(outcome) => self.apply(outcome, false, cx),
+            Err(why) => cx.emit(HugeEvent::Refused(why.into())),
+        }
     }
 
     pub fn undo(&mut self, cx: &mut Context<Self>) {
@@ -676,12 +692,9 @@ impl HugeEditor {
     // The clipboard
 
     pub fn copy(&mut self, cut: bool, cx: &mut Context<Self>) {
-        let length: u64 = self
-            .selections
-            .iter()
-            .map(|selection| selection.range().end - selection.range().start)
-            .sum();
-        if length > COPIED {
+        // Without a selection the line of the caret goes, which in a file of
+        // one long line is all of it.
+        if typing::copied_size(self.text(), &self.selections) > COPIED {
             let why = "The selection is too large for the clipboard; up to 256 MB fit".into();
             cx.emit(HugeEvent::Refused(why));
             return;

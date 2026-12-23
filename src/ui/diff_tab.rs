@@ -5,7 +5,7 @@
 use super::act::short;
 use super::controls::{button, chip, hint, icon_button, text_button};
 use super::diff_map::{MapView, Shape};
-use super::diff_sides::{CONTEXT, Found, Hidden, Known, Side, Sides, Source, Ways, compare};
+use super::diff_sides::{CONTEXT, Found, Hidden, Known, Raw, Side, Sides, Source, Ways, compare};
 use super::note_places::{Compared, Noted, Spots, line_count, spans};
 use super::paint::diff_painter;
 use super::picture_tab::{Shown, View};
@@ -18,8 +18,9 @@ use crate::git::EMPTY_TREE;
 use crate::git::diff::{self, Change};
 use crate::git::job::Job;
 use crate::notes::Note;
-use crate::text::encoding::{self, Format};
+use crate::text::encoding::{self, Charset, Format};
 use crate::text::sameness::Overlooked;
+use gpui_kit::base::ElementExt as _;
 use gpui_kit::component::diff::{
     Diff, DiffChangeIndicator, DiffDecoration, DiffEvent, DiffFile, DiffHunkSeparator,
     DiffLinePosition, DiffLineRange, DiffMode, DiffSide, DiffState,
@@ -43,6 +44,7 @@ pub(crate) struct DiffTab {
     pub state: Entity<DiffState>,
     old: Arc<String>,
     new: Arc<String>,
+    raw: [Raw; 2],
     map: MapView,
     pub changes: Vec<Change>,
     /// What the comparison leaves out.
@@ -102,6 +104,7 @@ impl DiffTab {
             state,
             old: Arc::default(),
             new: Arc::default(),
+            raw: Default::default(),
             map: MapView::default(),
             changes: Vec::new(),
             hidden: None,
@@ -140,6 +143,7 @@ impl DiffTab {
             && !found.is_huge
             && found.old == self.old
             && found.new == self.new
+            && found.raw == self.raw
             && found.hidden == self.hidden
         {
             return;
@@ -153,6 +157,7 @@ impl DiffTab {
         self.is_cut = found.is_cut;
         self.old = found.old;
         self.new = found.new;
+        self.raw = found.raw;
         self.map.map = found.map;
         self.current = self.current.min(found.changes.len().saturating_sub(1));
         self.changes = found.changes;
@@ -618,6 +623,7 @@ impl Workbench {
                         editor.set_cursor_position(position, window, cx);
                     });
                     editing::show_caret(&editor, window, cx);
+                    editing::reveal(&editor, cx);
                 }
             }
             _ => {}
@@ -674,14 +680,11 @@ impl Workbench {
     /// change.
     fn picked(diff: &DiffTab, cx: &App) -> impl Fn(diff::Side, usize) -> bool + use<> {
         let change = diff.changes.get(diff.current).cloned();
+        let changes = diff.changes.clone();
         let selected = diff.state.read(cx).selected_lines();
         move |side, line| {
             if let Some(range) = &selected {
-                let on = match side {
-                    diff::Side::Old => DiffSide::Original,
-                    diff::Side::New => DiffSide::Modified,
-                };
-                return range.side() == on && (range.start()..=range.end()).contains(&(line + 1));
+                return is_selected(range, &changes, side, line);
             }
             change.as_ref().is_some_and(|change| match side {
                 diff::Side::Old => change.old.contains(&line),
@@ -695,32 +698,52 @@ impl Workbench {
         let Some(diff) = self.diff(id) else {
             return;
         };
-        let name = diff.name.clone();
         let picked = Self::picked(diff, cx);
-        let (from, to) = match diff.source {
+        let old = diff.raw[0].bytes(&diff.old);
+        let new = diff.raw[1].bytes(&diff.new);
+        let (old_bytes, new_bytes) = (old.unwrap_or_default(), new.unwrap_or_default());
+        // What the index has, what the lines come from, and the index after it.
+        let (index, other, made) = match diff.source {
             Source::Working => {
-                let (old, new) = (&diff.old, &diff.new);
-                let next = diff::take(old, new, &diff.changes, diff::Side::Old, &picked);
-                (diff.old.clone(), next)
+                // A file written with CRLF is in the index without it.
+                let plain = old.filter(|old| !has_returns(old));
+                let new_bytes = in_the_ends_of(new_bytes, plain);
+                let made = taken(diff, old_bytes, &new_bytes, diff::Side::Old, &picked);
+                (old, new, made)
             }
-            Source::Staged => (diff.new.clone(), without(diff, picked)),
+            Source::Staged => {
+                let made = taken(diff, old_bytes, new_bytes, diff::Side::New, |side, line| {
+                    !picked(side, line)
+                });
+                (new, old, made)
+            }
             _ => return,
         };
-        let is_new = self
-            .status()
-            .is_some_and(|status| status.untracked.iter().any(|entry| entry.name == name));
-        let patch = diff::patch(
-            &name,
-            (!is_new).then_some(from.as_str()),
-            Some(&to),
-            CONTEXT,
-        );
+        let made = match made {
+            Ok(made) => made,
+            Err(why) => {
+                self.notify(why, None, cx);
+                return;
+            }
+        };
+        // A file that the other side does not have is added or removed as a
+        // whole once nothing of it is left.
+        let after = (!made.is_empty() || other.is_some()).then_some(made.as_slice());
+        if after.is_some() && made == index.unwrap_or_default() {
+            self.notify("No changed line is selected", None, cx);
+            return;
+        }
+        let patch = diff::patch_bytes(&diff.name, index, after, CONTEXT);
+        let root = diff.root.clone();
+        // A folder can hold several repositories, and another one may have been
+        // chosen since this comparison was opened.
+        self.aim_at(&root, cx);
         self.change(
             None,
             move |git| {
                 git.change_with(
                     &["apply", "--cached", "--whitespace=nowarn", "-"],
-                    Some(patch.as_bytes()),
+                    Some(&patch),
                 )
             },
             |_, _| {},
@@ -734,9 +757,52 @@ impl Workbench {
         let Some(diff) = self.diff(id) else {
             return;
         };
-        let text = without(diff, Self::picked(diff, cx));
+        let picked = Self::picked(diff, cx);
         let path = super::project::under(&diff.root, &diff.name);
-        self.put_text(&path, text, said, window, cx);
+        let open = self
+            .text_tabs()
+            .find(|tab| tab.path.as_deref() == Some(path.as_path()));
+        let format = open.map(|tab| tab.format);
+        let now = match open {
+            Some(tab) => match encoding::encode(&tab.text(cx), tab.format) {
+                Ok(bytes) => bytes,
+                Err(_) => {
+                    let name = tab.format.charset.name();
+                    self.notify(format!("{name} can't hold this text"), None, cx);
+                    return;
+                }
+            },
+            // A file that was deleted comes back with the lines alone.
+            None => std::fs::read(&path).unwrap_or_default(),
+        };
+        let old = diff.raw[0].bytes(&diff.old).unwrap_or_default();
+        // A file without a line end has none to give.
+        let like = Some(now.as_slice()).filter(|now| now.contains(&b'\n'));
+        let old = in_the_ends_of(old, like);
+        let made = taken(diff, &old, &now, diff::Side::New, |side, line| {
+            !picked(side, line)
+        });
+        let made = match made {
+            Ok(made) if made == now => {
+                self.notify("No changed line is selected", None, cx);
+                return;
+            }
+            Ok(made) => made,
+            Err(why) => {
+                self.notify(why, None, cx);
+                return;
+            }
+        };
+        match format {
+            Some(format) => {
+                let text = encoding::decode_as(&made, format.charset, format.mark).text;
+                self.put_text(&path, text, said, window, cx);
+            }
+            None => {
+                self.put_bytes(&path, &made, said, cx);
+                self.look(cx);
+            }
+        }
     }
 
     /// Give a file another text: in its tab, where undo brings the old one back,
@@ -919,6 +985,9 @@ impl Workbench {
         };
         let is_unsaved = live.iter().any(|path| self.is_unsaved(path));
         let bar = div()
+            // A press outside the texts drops the selected lines, and with them
+            // the button that was to act on them.
+            .keep_text_selection("diff.bar")
             .min_h(u(38.))
             .px(u(12.))
             .py(u(5.))
@@ -1109,12 +1178,96 @@ impl Workbench {
     }
 }
 
-/// The newer text with the picked lines put back as they were.
-fn without(diff: &DiffTab, picked: impl Fn(diff::Side, usize) -> bool) -> String {
-    let (old, new) = (&diff.old, &diff.new);
-    diff::take(old, new, &diff.changes, diff::Side::New, |side, line| {
-        !picked(side, line)
-    })
+/// Where a line stands, from 0, in the one column of the inline view.
+fn inline_row(changes: &[Change], side: diff::Side, line: usize) -> usize {
+    let above = changes.iter().map(|change| match side {
+        diff::Side::Old if change.old.end <= line => change.new.len(),
+        diff::Side::New if change.new.start <= line => change.old.len(),
+        _ => 0,
+    });
+    line + above.sum::<usize>()
+}
+
+/// Whether a line is in the selection. One that begins on a side and ends on
+/// the other, as the inline view makes them, holds all that stands between.
+fn is_selected(range: &DiffLineRange, changes: &[Change], side: diff::Side, line: usize) -> bool {
+    let of = |side| match side {
+        DiffSide::Original => diff::Side::Old,
+        _ => diff::Side::New,
+    };
+    if range.side() == range.end_side() {
+        return of(range.side()) == side && (range.start()..=range.end()).contains(&(line + 1));
+    }
+    let start = inline_row(changes, of(range.side()), range.start() - 1);
+    let end = inline_row(changes, of(range.end_side()), range.end() - 1);
+    (start.min(end)..=start.max(end)).contains(&inline_row(changes, side, line))
+}
+
+fn has_returns(bytes: &[u8]) -> bool {
+    bytes.windows(2).any(|pair| pair == b"\r\n")
+}
+
+/// `bytes` with CRLF where `like` ends its lines so and they don't, and the
+/// other way round: git keeps the ends of its own in the index.
+fn in_the_ends_of<'a>(bytes: &'a [u8], like: Option<&[u8]>) -> std::borrow::Cow<'a, [u8]> {
+    match like.map(has_returns) {
+        Some(true) if !has_returns(bytes) => bytes
+            .split(|byte| *byte == b'\n')
+            .collect::<Vec<_>>()
+            .join(&b"\r\n"[..])
+            .into(),
+        Some(false) if has_returns(bytes) => {
+            let lines = bytes.split_inclusive(|byte| *byte == b'\n');
+            lines
+                .flat_map(|line| match line.strip_suffix(b"\r\n") {
+                    Some(bare) => [bare, b"\n"].concat(),
+                    None => line.to_vec(),
+                })
+                .collect::<Vec<_>>()
+                .into()
+        }
+        _ => bytes.into(),
+    }
+}
+
+/// `old` with the picked lines of `new`, or the other way round (`rest`), byte
+/// for byte: every line keeps the encoding and the end it has in its file.
+fn taken(
+    diff: &DiffTab,
+    old: &[u8],
+    new: &[u8],
+    rest: diff::Side,
+    picked: impl Fn(diff::Side, usize) -> bool,
+) -> Result<Vec<u8>, &'static str> {
+    let is_wide = |bytes| encoding::detect(bytes, true, Charset::UTF8).0.unit() > 1;
+    if is_wide(old) || is_wide(new) {
+        return Err("Lines of a UTF-16 or UTF-32 file can't be taken one by one");
+    }
+    let has_letters = |bytes: &[u8]| !bytes.is_ascii();
+    let is_utf8 = |bytes| std::str::from_utf8(bytes).is_ok();
+    if has_letters(old) && has_letters(new) && is_utf8(old) != is_utf8(new) {
+        return Err("The two versions differ in encoding, so take the whole file");
+    }
+    // The comparison counts a lone CR as the end of a line, and git does not.
+    let has_lone = |text: &str| text.replace("\r\n", "").contains('\r');
+    // Every byte as one letter, so that nothing is decoded on the way.
+    let letters = |bytes: &[u8]| {
+        bytes
+            .iter()
+            .map(|byte| char::from(*byte))
+            .collect::<String>()
+    };
+    let (old, new) = (letters(old), letters(new));
+    let count = |text: &str| text.split_inclusive('\n').count();
+    if has_lone(&diff.old)
+        || has_lone(&diff.new)
+        || count(&old) != count(&diff.old)
+        || count(&new) != count(&diff.new)
+    {
+        return Err("These lines can't be told apart, so take the whole file");
+    }
+    let made = diff::take(&old, &new, &diff.changes, rest, picked);
+    Ok(made.chars().map(|letter| letter as u8).collect())
 }
 
 /// Says that a side of a comparison is not on the disk yet.
@@ -1239,5 +1392,56 @@ fn position_of(name: &str, change: &Change) -> DiffLinePosition {
         DiffLinePosition::new(name.to_string(), DiffSide::Original, change.old.start + 1)
     } else {
         DiffLinePosition::new(name.to_string(), DiffSide::Modified, change.new.start + 1)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    // The glob of GPUI brings a `test` of its own along.
+    use std::prelude::v1::test;
+
+    /// Lines 1 and 2 became other ones; one more was added before line 4.
+    fn changes() -> [Change; 2] {
+        [
+            Change {
+                old: 1..3,
+                new: 1..3,
+            },
+            Change {
+                old: 4..4,
+                new: 4..5,
+            },
+        ]
+    }
+
+    fn selected(range: &DiffLineRange) -> [Vec<usize>; 2] {
+        [diff::Side::Old, diff::Side::New].map(|side| {
+            (0..6)
+                .filter(|line| is_selected(range, &changes(), side, *line))
+                .collect()
+        })
+    }
+
+    #[test]
+    fn a_selection_over_both_sides_holds_what_stands_between() {
+        let range = |side, start, end| DiffLineRange::new("a", side, start, end);
+        // From the first removed line to the first added one.
+        let down = range(DiffSide::Original, 2, 2).with_end_side(DiffSide::Modified);
+        assert_eq!(selected(&down), [vec![1, 2], vec![1]]);
+        // The same from the bottom up.
+        let up = range(DiffSide::Modified, 2, 2).with_end_side(DiffSide::Original);
+        assert_eq!(selected(&up), [vec![1, 2], vec![1]]);
+        let one = range(DiffSide::Modified, 2, 5);
+        assert_eq!(selected(&one), [vec![], vec![1, 2, 3, 4]]);
+    }
+
+    #[test]
+    fn lines_get_the_ends_of_the_file_they_go_to() {
+        let like = |bytes: &[u8], like: &[u8]| in_the_ends_of(bytes, Some(like)).into_owned();
+        assert_eq!(like(b"a\nb\n", b"x\r\n"), b"a\r\nb\r\n");
+        assert_eq!(like(b"a\r\nb\rc", b"x\n"), b"a\nb\rc");
+        assert_eq!(like(b"a\r\n", b"x\r\n"), b"a\r\n");
+        assert_eq!(in_the_ends_of(b"a\r\n", None).as_ref(), b"a\r\n");
     }
 }

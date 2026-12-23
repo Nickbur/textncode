@@ -59,6 +59,15 @@ pub struct Entry {
     pub change: Change,
 }
 
+/// How many files are new, gone, and changed otherwise. A file counts once,
+/// in whatever lists it stands.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Tally {
+    pub added: usize,
+    pub deleted: usize,
+    pub changed: usize,
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Status {
     /// `None` when HEAD stands on a commit and not on a branch.
@@ -116,6 +125,39 @@ impl Status {
     /// How many files wait for a commit.
     pub fn count(&self) -> usize {
         self.staged.len() + self.changed.len() + self.untracked.len() + self.conflicts.len()
+    }
+
+    /// The files that differ from the last commit, by what happened to them.
+    /// A new file stays new when it is changed again, and a changed one that
+    /// is deleted then is gone.
+    pub fn tally(&self) -> Tally {
+        let rank = |change: Change| match change {
+            Change::Added | Change::Untracked => 2,
+            Change::Deleted => 1,
+            Change::Modified | Change::Renamed | Change::Conflict => 0,
+        };
+        let mut files: HashMap<&str, u8> = HashMap::new();
+        for entry in [
+            &self.staged,
+            &self.changed,
+            &self.untracked,
+            &self.conflicts,
+        ]
+        .into_iter()
+        .flatten()
+        {
+            let known = files.entry(&entry.name).or_default();
+            *known = (*known).max(rank(entry.change));
+        }
+        let mut tally = Tally::default();
+        for rank in files.into_values() {
+            match rank {
+                2 => tally.added += 1,
+                1 => tally.deleted += 1,
+                _ => tally.changed += 1,
+            }
+        }
+        tally
     }
 
     /// How the branch is called in the interface.
@@ -301,6 +343,13 @@ mod tests {
         let marks = status.marks();
         assert_eq!(marks["docs"], Change::Untracked);
         assert_eq!(marks["a.txt"], Change::Modified);
+        // a.txt is staged and changed again, and counts once.
+        let tally = Tally {
+            added: 1,
+            deleted: 1,
+            changed: 3,
+        };
+        assert_eq!(status.tally(), tally);
     }
 
     #[test]
@@ -325,6 +374,19 @@ mod tests {
     }
 
     #[test]
+    fn a_file_counts_by_what_became_of_it() {
+        let text = "1 MD N... 100644 100644 000000 a b gone.rs\0\
+            1 AM N... 000000 100644 100644 a b fresh.rs\0\
+            1 .M N... 100644 100644 100644 a b kept.rs\0? notes.txt\0";
+        let tally = Tally {
+            added: 2,
+            deleted: 1,
+            changed: 1,
+        };
+        assert_eq!(parse(text).tally(), tally);
+    }
+
+    #[test]
     fn conflicts_and_a_head_without_a_branch_have_their_place() {
         let text = "# branch.oid 9c1a44e0aa\0# branch.head (detached)\0\
             u UU N... 100644 100644 100644 100644 a b c src/both sides.rs\0\
@@ -334,7 +396,9 @@ mod tests {
         assert_eq!(names(&status.conflicts), ["C src/both sides.rs"]);
         assert_eq!(names(&status.staged), ["M link"]);
         assert_eq!(status.marks()["src"], Change::Conflict);
+        assert_eq!(status.tally().changed, 2);
         assert_eq!(parse("# branch.oid (initial)\0").head(), "no commits");
+        assert_eq!(parse("").tally(), Tally::default());
     }
 
     #[test]

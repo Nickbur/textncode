@@ -1,10 +1,11 @@
 //! Search in the project, in the sidebar (spec 6.2): the query, where to look,
 //! the results by file, and replacing in all of them.
 
+use super::change_rows::arrow;
 use super::command::{Cmd, Run};
 use super::controls::{
-    button, change_letter, chip, drawing, field, file_icon, icon_button, lit, main_button,
-    match_style, text_button,
+    button, change_letter, chip, field, file_icon, icon_button, lit, main_button, match_style,
+    text_button,
 };
 use super::dialogs::Dialog;
 use super::tabs::{Content, Target};
@@ -835,15 +836,7 @@ impl Workbench {
                 }
                 cx.notify();
             }))
-            .child(drawing(
-                if folded {
-                    "chevron-right"
-                } else {
-                    "chevron-down"
-                },
-                14.,
-                hsla(p.muted),
-            ))
+            .child(arrow(!folded, cx))
             .child(file_icon(name, cx))
             .child(div().flex_none().child(name.to_string()))
             .child(

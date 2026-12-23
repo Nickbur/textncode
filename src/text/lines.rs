@@ -297,8 +297,10 @@ pub fn indent_of(line: &str) -> &str {
 fn toggle_comment(body: &str, mark: &str) -> String {
     let word = mark.trim_end();
     let filled = || body.split('\n').filter(|row| !row.trim().is_empty());
-    let commented =
-        filled().next().is_some() && filled().all(|row| row.trim_start().starts_with(word));
+    // Only spaces and tabs are indent: other blanks, such as the wide space of
+    // CJK text, are a part of the line.
+    let commented = filled().next().is_some()
+        && filled().all(|row| row[indent_of(row).len()..].starts_with(word));
     let column = filled()
         .map(|row| indent_of(row).len())
         .min()
@@ -545,6 +547,17 @@ mod tests {
         assert_eq!(after(Comment, "//a[]"), "[a]");
         assert_eq!(after_in("HTML", Comment, "  <b>[]"), "  [<!-- <b> -->]");
         assert_eq!(after_in("Plain text", Comment, "a[]"), "a[]");
+    }
+
+    #[test]
+    fn a_wide_space_before_a_comment_is_not_cut_in_half() {
+        use LineCommand::Comment;
+        assert_eq!(
+            after(Comment, "\u{3000}// a[]"),
+            "[// \u{3000}// a]",
+            "the line is no comment yet"
+        );
+        assert_eq!(after(Comment, "  // \u{3000}a[]"), "[  \u{3000}a]");
     }
 
     #[test]

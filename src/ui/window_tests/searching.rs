@@ -46,3 +46,20 @@ fn a_match_shows_what_is_around_it_under_the_pointer() {
     window.wait(1500);
     assert!(!window.is_drawn("search.card"), "they are there already");
 }
+
+#[test]
+fn a_file_that_is_no_text_any_more_is_not_replaced_in() {
+    let mut window = Window::plain("replace-binary", &[("small.txt", "key and key\n")]);
+    window.update(|this, window, cx| this.type_search("key", window, cx));
+    window.wait(1000);
+    // Since the search another program made it a file that isn't text.
+    let binary: &[u8] = b"key\0\x01\x02";
+    std::fs::write(window.path("small.txt"), binary).unwrap();
+    window.update(|this, window, cx| {
+        let with = this.search.with.clone();
+        with.update(cx, |input, cx| input.set_value("lock", window, cx));
+        this.replace_in_files(window, cx);
+    });
+    window.wait(1000);
+    assert_eq!(std::fs::read(window.path("small.txt")).unwrap(), binary);
+}

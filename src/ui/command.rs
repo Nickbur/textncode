@@ -187,6 +187,12 @@ enum Where {
     CodeOrTree,
     /// In the tree.
     Tree,
+    /// In the lists that go from row to row as the tree does: the tree, the
+    /// rows of a comparison of folders, the repositories and the changes of
+    /// the Git section, and the commits of Git Graph.
+    Rows,
+    /// In the text of a file, and in the lists where rows are chosen.
+    CodeOrRows,
     /// In a comparison of files or folders.
     Compare,
     /// In a Markdown file and in its preview.
@@ -208,6 +214,8 @@ impl Where {
             Where::Code => &["Code > Input"],
             Where::CodeOrTree => &["Code > Input", "Tree"],
             Where::Tree => &["Tree"],
+            Where::Rows => &["Tree", "Folders", "Repositories", "Changes", "Graph"],
+            Where::CodeOrRows => &["Code > Input", "Tree", "Folders", "Repositories", "Changes"],
             Where::Compare => &["Compare", "Compare > Input"],
             Where::Markdown => &["Markdown > Code > Input", "Preview"],
             Where::List => &["List > Input"],
@@ -218,7 +226,9 @@ impl Where {
 }
 
 use LineCommand as L;
-use Where::{Code, CodeOrTree, Compare, List, Markdown, Searches, Tree, Window, Words};
+use Where::{
+    Code, CodeOrRows, CodeOrTree, Compare, List, Markdown, Rows, Searches, Tree, Window, Words,
+};
 
 /// Ctrl with an arrow goes by paragraphs on Windows; on macOS these keys mean
 /// other things everywhere.
@@ -297,7 +307,7 @@ const COMMANDS: &[(Cmd, &str, &str, Where)] = &[
     (Cmd::Copy, "Copy", "mod-c", CodeOrTree),
     (Cmd::Paste, "Paste", "mod-v", CodeOrTree),
     (Cmd::PasteIndented, "Paste and indent", "mod-shift-v", Code),
-    (Cmd::SelectAll, "Select all", "mod-a", CodeOrTree),
+    (Cmd::SelectAll, "Select all", "mod-a", CodeOrRows),
     (Cmd::SelectLine, "Select line", "mod-l", Code),
     (Cmd::SelectBlock, "Select block", "mod-shift-a", Code),
     (Cmd::ExpandToBracket, "Go to matching bracket", "mod-shift-m", Code),
@@ -433,15 +443,15 @@ const FIXED: &[(Cmd, &str, Where)] = &[
     (Cmd::Up, "up", Searches),
     (Cmd::Down, "down", Searches),
     (Cmd::Accept, "enter", List),
-    (Cmd::Tree(TreeStep::Up), "up", Tree),
-    (Cmd::Tree(TreeStep::Down), "down", Tree),
-    (Cmd::Tree(TreeStep::ChooseUp), "shift-up", Tree),
-    (Cmd::Tree(TreeStep::ChooseDown), "shift-down", Tree),
-    (Cmd::Tree(TreeStep::Close), "left", Tree),
-    (Cmd::Tree(TreeStep::Open), "right", Tree),
-    (Cmd::Tree(TreeStep::First), "home", Tree),
-    (Cmd::Tree(TreeStep::Last), "end", Tree),
-    (Cmd::Tree(TreeStep::Enter), "enter", Tree),
+    (Cmd::Tree(TreeStep::Up), "up", Rows),
+    (Cmd::Tree(TreeStep::Down), "down", Rows),
+    (Cmd::Tree(TreeStep::ChooseUp), "shift-up", Rows),
+    (Cmd::Tree(TreeStep::ChooseDown), "shift-down", Rows),
+    (Cmd::Tree(TreeStep::Close), "left", Rows),
+    (Cmd::Tree(TreeStep::Open), "right", Rows),
+    (Cmd::Tree(TreeStep::First), "home", Rows),
+    (Cmd::Tree(TreeStep::Last), "end", Rows),
+    (Cmd::Tree(TreeStep::Enter), "enter", Rows),
     (Cmd::Redo, "mod-y", Code),
     (Cmd::Word(WordStep::Up), "up", Words),
     (Cmd::Word(WordStep::Down), "down", Words),

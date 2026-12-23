@@ -21,7 +21,7 @@ use crate::huge::{self, Opened};
 use crate::text::editorconfig;
 use crate::text::sameness::{Block, Leniency, Lenient, counterpart, lines, patterns, words};
 use gpui_kit::component::input::{
-    EditorState, RangeDecoration, RangeDecorationStyle, RopeExt as _,
+    EditorState, Paste, RangeDecoration, RangeDecorationStyle, RopeExt as _,
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -113,6 +113,10 @@ fn carried(
     // A last line without its end needs one in the middle of a text.
     if !text.is_empty() && !text.ends_with('\n') && end < target.len() {
         text.push('\n');
+    }
+    // The same for the line the new ones are put after.
+    if !text.is_empty() && start == target.len() && !target.is_empty() && !target.ends_with('\n') {
+        text.insert(0, '\n');
     }
     (start..end, text)
 }
@@ -623,15 +627,21 @@ impl Workbench {
         let Some(pair) = self.pair(id) else {
             return;
         };
-        let (old, new) = (pair.sides[LEFT].text(cx), pair.sides[RIGHT].text(cx));
+        // Each side as it is written to its file: its line endings and its
+        // encoding, so that the patch fits the files.
+        let bytes = |side: &TextTab| {
+            let text = side.text(cx);
+            crate::text::encoding::encode(&text, side.format).unwrap_or_else(|_| text.into_bytes())
+        };
+        let (old, new) = (bytes(&pair.sides[LEFT]), bytes(&pair.sides[RIGHT]));
         let name = pair.sides[RIGHT].name.clone();
-        let patch = crate::git::diff::patch(&name, Some(&old), Some(&new), 3);
+        let patch = crate::git::diff::patch_bytes(&name, Some(&old), Some(&new), 3);
         let folder = pair.sides[LEFT]
             .path
             .as_ref()
             .and_then(|path| path.parent())
             .map(std::path::Path::to_path_buf);
-        self.save_patch(patch, folder, window, cx);
+        self.save_patch(patch, folder, None, window, cx);
     }
 
     /// `Save both`: what is not saved on either side.
@@ -689,11 +699,15 @@ impl Workbench {
         });
         let sides = [LEFT, RIGHT].map(|side| {
             let text = &pair.sides[side];
+            let pasted_into = text.editor.clone();
             let (margin, notes) = self.note_marks(id, side, 0., cx).unzip();
             div()
                 .when_some(margin, |code, margin| code.pl(u(margin)))
                 .key_context("Code")
                 .debug_selector(move || format!("pair.side.{side}"))
+                .capture_action(move |_: &Paste, window, cx| {
+                    super::editing::paste_plain(&pasted_into, window, cx);
+                })
                 .on_mouse_move(cx.listener(move |this, _, _, cx| this.lead(id, side, cx)))
                 .capture_key_down(cx.listener(move |this, _, _, cx| this.lead(id, side, cx)))
                 .flex_1()
@@ -996,6 +1010,11 @@ mod tests {
             (0..2, "q\n".to_string())
         );
         assert_eq!(carried("x", &(0..1), "q", &(0..1)), (0..1, "q".to_string()));
+        // Lines after a last line without its end don't stick to it.
+        assert_eq!(
+            carried("a\nb", &(2..2), "a\nb\nc\n", &(2..3)),
+            (3..3, "\nc\n".to_string())
+        );
         assert_eq!(start_of("ab\ncd", 9), 5);
     }
 }

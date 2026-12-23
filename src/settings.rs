@@ -564,12 +564,10 @@ impl Settings {
         repaired
     }
 
-    /// Written under a temporary name and renamed, so a crash never leaves
-    /// half a file.
+    /// Written under a temporary name, on the disk before it is renamed, so a
+    /// crash or a power loss never leaves half a file or an empty one.
     pub fn save(&self, path: &Path) -> anyhow::Result<()> {
-        let temp = path.with_extension("json.tmp");
-        std::fs::write(&temp, serde_json::to_string_pretty(self)?)?;
-        std::fs::rename(&temp, path)?;
+        crate::session::put(path, serde_json::to_string_pretty(self)?.as_bytes())?;
         Ok(())
     }
 

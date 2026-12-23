@@ -7,7 +7,7 @@ use super::text_tab::{Contents, TextTab, Trouble};
 use super::{MAX_SIDEBAR, MIN_SIDEBAR, Section, Workbench, config};
 use crate::files::disk::{self, Loaded, Stamp};
 use crate::huge::{self, Opened};
-use crate::journal::{Base, Entry};
+use crate::journal::{self, Base, Entry};
 use crate::keeping::{Keeper, KeptText, Unsaved};
 use crate::session::{Found, Session, Tab};
 use crate::text::editorconfig;
@@ -164,7 +164,8 @@ impl Workbench {
                             texts.push(text);
                         }
                     }
-                    if let (Some(right), Some(left)) = (texts.pop(), texts.pop()) {
+                    if texts.len() == 2 {
+                        let (right, left) = (texts.remove(1), texts.remove(0));
                         let pair = self.new_pair(left, right, window, cx);
                         let id = self.new_id();
                         let tab = OpenTab {
@@ -175,6 +176,16 @@ impl Workbench {
                         unsaved += usize::from(tab.is_dirty());
                         group.tabs.push(tab);
                         pairs.push(id);
+                    }
+                    // A side that can't come back takes the comparison with it;
+                    // what was typed into the other one stays, in a tab.
+                    for text in texts.into_iter().filter(|text| text.dirty) {
+                        unsaved += 1;
+                        group.tabs.push(OpenTab {
+                            id: self.new_id(),
+                            preview: false,
+                            content: Content::Text(text),
+                        });
                     }
                     continue;
                 }
@@ -382,23 +393,25 @@ pub(super) fn open_kept(
             contents.extend(opened.and_then(|opened| open_again(kept, opened, window, cx)));
             match contents.first_mut() {
                 Some(Content::Huge(huge)) if Base::of(huge.stamp) == base => {
-                    huge.wait_for(kept, entries, cx);
+                    huge.wait_for(kept, base, entries, cx);
                 }
-                _ => contents.extend(open_typed(kept, &entries, window, cx)),
+                _ => contents.extend(open_typed(kept, base, &entries, window, cx)),
             }
         }
         (opened, unsaved) => {
             let loaded = match opened {
                 Some(Opened::Whole(loaded)) => Some(loaded),
-                // It has become large since, and the text of the tab has not.
-                _ => kept
+                // It has become large since, and the text of the tab has not:
+                // it is never read whole (spec 3.2). The tab says it changed.
+                Some(Opened::Parts { .. }) => None,
+                None => kept
                     .path
                     .as_ref()
                     .and_then(|path| disk::read(path, charset, fallback, true).ok()),
             };
             let unsaved = unsaved.map(|found| match found {
                 Found::Whole(text) => text,
-                Found::Parts(_, entries) => typed_in(&entries),
+                Found::Parts(base, entries) => journal::typed(base, &entries),
             });
             let text = open_text(kept, unsaved, loaded, window, cx);
             contents.extend(text.map(|text| Content::Text(Box::new(text))));
@@ -421,11 +434,12 @@ fn open_again(
 /// What was typed into a file that is another one now, in a tab of its own.
 fn open_typed(
     kept: &Tab,
+    base: Base,
     entries: &[Entry],
     window: &mut Window,
     cx: &mut Context<Workbench>,
 ) -> Option<Content> {
-    let text = typed_in(entries);
+    let text = journal::typed(base, entries);
     if text.trim().is_empty() {
         return None;
     }
@@ -435,19 +449,6 @@ fn open_typed(
     };
     let text = open_text(&tab, Some(text), None, window, cx)?;
     Some(Content::Text(Box::new(text)))
-}
-
-/// Everything that was typed, out of a journal.
-pub(super) fn typed_in(entries: &[Entry]) -> String {
-    let typed: Vec<&str> = entries
-        .iter()
-        .filter_map(|entry| match entry {
-            Entry::Added(text) => Some(text.trim_end_matches('\n')),
-            _ => None,
-        })
-        .filter(|text| !text.is_empty())
-        .collect();
-    typed.join("\n")
 }
 
 /// `unsaved` is the text of the tab when it was not saved, `loaded` its file.
@@ -466,6 +467,8 @@ fn open_text(
         (Some(_), None) if unsaved.is_none() => return None,
         (path, _) => Contents {
             path: path.clone(),
+            // A file that is there but wasn't read changed, and is not gone.
+            stamp: path.as_deref().and_then(Stamp::of),
             ..Contents::untitled(
                 kept.name.clone(),
                 Format {

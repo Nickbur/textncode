@@ -242,6 +242,13 @@ const fn row(page: Page, label: &'static str, about: &'static str, control: Cont
     }
 }
 
+/// The wheel zooms with the key that stands for Ctrl on each system.
+const WHEEL_ZOOM: &str = if cfg!(target_os = "macos") {
+    "Cmd and the wheel change the text size"
+} else {
+    "Ctrl and the wheel change the text size"
+};
+
 #[rustfmt::skip]
 const SETTINGS: &[Setting] = &[
     row(Page::Appearance, "Theme", "System follows the operating system", Control::Theme),
@@ -252,7 +259,7 @@ const SETTINGS: &[Setting] = &[
     row(Page::Editor, "Font", "The first one that this computer has", Control::Text(|s| &mut s.font)),
     row(Page::Editor, "Text size", "The text of files and diffs", Control::Choice(Choice::FontSize)),
     row(Page::Editor, "Line height", "From one line to the next", Control::Choice(Choice::LineHeight)),
-    row(Page::Editor, "Zoom with the wheel", "Ctrl and the wheel change the text size", Control::Switch(|s| &mut s.wheel_zoom)),
+    row(Page::Editor, "Zoom with the wheel", WHEEL_ZOOM, Control::Switch(|s| &mut s.wheel_zoom)),
     row(Page::Editor, "Word wrap", "Long lines go on below instead of past the edge", Control::Switch(|s| &mut s.word_wrap)),
     row(Page::Editor, "Minimap", "The whole file small at the right", Control::Switch(|s| &mut s.minimap)),
     row(Page::Editor, "Indent guides", "Thin lines between the levels", Control::Switch(|s| &mut s.indent_guides)),

@@ -2,7 +2,7 @@
 
 use super::review::Contents;
 use super::status::Change;
-use super::{EMPTY_TREE, Git, Result};
+use super::{EMPTY_TREE, END_OF_OPTIONS, Git, Result};
 use jiff::civil::Date;
 use jiff::tz::TimeZone;
 use jiff::{Timestamp, ToSpan as _};
@@ -295,15 +295,16 @@ fn read_part(git: &Git, filter: &Filter, skip: usize, count: usize) -> Result<Ve
     ];
     args.extend(time.iter().flatten().map(String::as_str));
     args.extend(author.as_deref());
-    match &filter.rev {
-        Some(rev) => args.push(rev),
+    let revs = match &filter.rev {
+        Some(rev) => vec![END_OF_OPTIONS, rev],
         // The other entries of the stash are reachable from its first one only
         // through the reflog, so `--all` shows one line and not a tangle.
-        None => args.extend(["--branches", "--tags", "--remotes", "HEAD"]),
-    }
+        None => vec!["--branches", "--tags", "--remotes", "HEAD"],
+    };
     let asked = |extra: Option<&str>| {
         let mut args = args.clone();
         args.extend(extra);
+        args.extend(&revs);
         // Without this a name that is both a branch and a file is refused.
         args.push("--");
         args.extend(filter.path.as_deref());
@@ -498,6 +499,24 @@ pub fn between(git: &Git, from: &str, to: &str, since: bool) -> Result<Between> 
 mod tests {
     use super::*;
     use crate::testing::{Folder, git};
+
+    #[test]
+    fn a_name_that_looks_like_an_option_is_only_a_name() {
+        let folder = Folder::repository("log-option");
+        folder.commit("First", &[("a.txt", "a")]);
+        git(
+            &folder.0,
+            &["update-ref", "refs/tags/--output=planted", "HEAD"],
+        );
+        let repository = Git::discover(&folder.0).unwrap();
+        let filter = Filter {
+            rev: Some("--output=planted".into()),
+            text: "first".into(),
+            ..Filter::default()
+        };
+        assert_eq!(read(&repository, &filter, 0).unwrap().len(), 1);
+        assert!(!folder.0.join("planted").exists());
+    }
 
     #[test]
     fn the_age_is_told_in_words() {

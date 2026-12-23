@@ -7,10 +7,12 @@ use super::commit::sync_hint;
 use super::controls::{drawing, hint};
 use super::files::{ending_label, ending_name};
 use super::huge_tab::HugeTab;
+use super::motion::turning;
 use super::palette::Offer;
 use super::tabs::Content;
 use super::text_tab::TextTab;
 use super::theme::{hsla, palette, tabular_numbers, u};
+use super::working::Busy;
 use super::{Workbench, act::Act, config};
 use crate::files::{grouped, human_size};
 use crate::huge::document::Selection;
@@ -231,9 +233,10 @@ impl Workbench {
         let sync = (!here.refs.remotes.is_empty()).then(|| {
             let icon = if published { "sync" } else { "cloud" };
             let far = div().children(distance(status.behind, status.ahead, ink));
+            let turns = self.turns(Busy::Remote, &here.git.root);
             pressed("status.sync", far, sync_hint(status), cx)
                 .flex_row_reverse()
-                .child(drawing(icon, 13., ink))
+                .child(turning(drawing(icon, 13., ink), "status-sync-turn", turns))
                 .on_click(dispatch(Cmd::Sync))
         });
         let graph = pressed(

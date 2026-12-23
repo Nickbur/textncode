@@ -59,6 +59,11 @@ appdata-paths = ["$APPDATA/burakov/textncode"]
 # can't be opened by most people, so packaging for macOS requires it.
 [package.metadata.packager.macos]
 signing-identity = "Developer ID Application"
+# Terminal and iTerm run npm scripts when AppleScript asks them (src/terminal.rs).
+# macOS asks the user once, with the text of this Info.plist, and refuses a
+# signed program without the entitlement.
+info-plist-path = "packaging/macos/Info.plist"
+entitlements = "packaging/macos/entitlements.plist"
 
 # An exception to a lint states why, like `eslint-disable -- <reason>` in JavaScript:
 # write `#[expect(lint, reason = "...")]`.
@@ -98,9 +103,11 @@ memchr = "2.8.4"
 notify = "9.0.0"
 regex = "1.13.2"
 rfd = "0.18.0"
+same-file = "1.0.6"
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.157"
-similar = "3.3.0"
+# `bytes`: patches of files as they are, whatever their encoding.
+similar = { version = "3.3.0", features = ["bytes"] }
 single-instance = "0.3.3"
 syntect = { version = "5.3.0", default-features = false, features = ["parsing", "regex-onig"] }
 trash = "5.4.2"
@@ -128,3 +135,5 @@ winreg = "0.56.0"
 # macOS-only: the marks and the rights of a file that is saved.
 [target.'cfg(target_os = "macos")'.dependencies]
 libc = "0.2.191"
+# Whether "Reduce motion" is on in the system settings.
+objc2-app-kit = { version = "0.3.2", features = ["NSAccessibility", "NSWorkspace"] }

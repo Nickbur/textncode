@@ -118,6 +118,8 @@ The packages land in `target/packages`.
 - **macOS:** `textncode.app` and a `.dmg`, signed with a Developer ID certificate and notarized. It needs
   `APPLE_CERTIFICATE`, `APPLE_CERTIFICATE_PASSWORD`, `APPLE_API_KEY`, `APPLE_API_ISSUER` and `APPLE_API_KEY_PATH`.
   cargo-packager notarizes the app and only signs the `.dmg`; the release workflow notarizes that as well.
+  `packaging/macos/Info.plist` and `entitlements.plist` let the signed program ask Terminal or iTerm to run an npm
+  script: macOS asks the user once.
 
 Debug builds have names of their own everywhere, so trying `cargo run -- --register-file-types` never touches an
 installed copy. `cargo run -- --remove-file-types` takes it away again.

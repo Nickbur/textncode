@@ -3,6 +3,7 @@
 
 use super::command::{Cmd, Run};
 use super::controls::{drawing, hint};
+use super::motion::{APPEAR, grow};
 use super::theme::{CONTROL, hsla, palette, u};
 use super::title::{Parts, title};
 use super::{Drag, MAX_SIDEBAR, MIN_SIDEBAR, Section, Workbench, config};
@@ -94,7 +95,6 @@ impl Workbench {
             })
             .child(div().flex_1())
             .child(self.rail_item(Cmd::Settings, "settings", "Settings", false, cx))
-            .child(self.rail_item(Cmd::About, "about", "About", false, cx))
     }
 
     fn rail_item(
@@ -159,6 +159,55 @@ impl Workbench {
         }
         self.settle(window, cx);
         cx.notify();
+    }
+
+    /// Whether the sidebar was shown or hidden just now: it grows to its width
+    /// or shrinks away over a short time. A window that opens has it in place.
+    pub(super) fn turn_sidebar(&mut self, cx: &mut Context<Self>) -> Option<(bool, u64)> {
+        let before = self.sidebar_drawn.replace(self.sidebar);
+        if before.is_some_and(|before| before != self.sidebar) && !cx.reduce_motion() {
+            let number = self.next_motion();
+            self.sidebar_turn = Some((self.sidebar, number));
+            cx.spawn(async move |this, cx| {
+                cx.background_executor().timer(APPEAR).await;
+                let _ = this.update(cx, |this, cx| {
+                    if this
+                        .sidebar_turn
+                        .is_some_and(|(_, turned)| turned == number)
+                    {
+                        this.sidebar_turn = None;
+                        cx.notify();
+                    }
+                });
+            })
+            .detach();
+        }
+        self.sidebar_turn
+    }
+
+    /// The sidebar, growing or shrinking while it is shown or hidden.
+    pub(super) fn moving_sidebar(
+        &mut self,
+        turn: Option<(bool, u64)>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let view = self.sidebar_view(window, cx);
+        let Some((shown, number)) = turn else {
+            return view.into_any_element();
+        };
+        let width = u(self.sidebar_width).to_pixels(window.rem_size());
+        div()
+            .debug_selector(|| "sidebar-place".into())
+            .h_full()
+            .flex_none()
+            .overflow_hidden()
+            .child(view)
+            .with_animation(("sidebar", number as usize), grow(), move |place, done| {
+                let part = if shown { done } else { 1. - done };
+                place.w(width * part)
+            })
+            .into_any_element()
     }
 
     pub(super) fn sidebar_view(
@@ -294,7 +343,7 @@ impl Workbench {
             Drag::Details(id) => self.drag_details(id, at, cx),
             Drag::About(id) => self.drag_about(id, at, cx),
             Drag::Versions => self.drag_versions(at, config::settings(cx).scale),
-            Drag::Minimap => self.drag_minimap(at, cx),
+            Drag::Minimap => self.drag_minimap(at, false, cx),
             Drag::DiffMap(id) => self.drag_diff_map(id, at, window, cx),
         }
         cx.notify();

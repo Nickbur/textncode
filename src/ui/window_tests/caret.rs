@@ -135,3 +135,23 @@ fn code_is_copied_with_its_colours() {
     assert_eq!(copied(&mut window).1, "fn a() -> &'static str {}\nlet b;\n");
     assert_eq!(window.notice(), "Copied with its colors");
 }
+
+#[test]
+fn a_pasted_text_gets_the_line_ends_of_the_buffer() {
+    let mut window = Window::plain("paste-returns", &[("a.txt", "")]);
+    window.open("a.txt");
+    let pasted = gpui_kit::ClipboardItem::new_string("one\r\ntwo\rthree".into());
+    window.update(|_, _, cx| cx.write_to_clipboard(pasted));
+    window.keys("ctrl-v");
+    assert_eq!(window.text(), "one\ntwo\nthree");
+}
+
+#[test]
+fn attributes_of_a_file_indented_with_tabs_get_tabs() {
+    let page = "<div>\n\t<a href=\"x\">y</a>\n\t<b>z</b>\n</div>\n";
+    let mut window = Window::plain("split-tabs", &[("a.html", page)]);
+    window.open("a.html");
+    window.caret(2, 2);
+    window.run(Cmd::SplitTag);
+    assert!(window.text().contains("\n\t<a\n\t\thref=\"x\"\n\t>y</a>"));
+}

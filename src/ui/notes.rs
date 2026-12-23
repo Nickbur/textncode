@@ -339,6 +339,10 @@ impl Workbench {
         };
         let whole = rope.to_string();
         let lines: Vec<&str> = whole.lines().collect();
+        // The editor shows an empty line behind the last line break; the file
+        // on the disk has none there, and a note on it would be lost at once.
+        let end_of_file = lines.len().saturating_sub(1);
+        let (first, last) = (first.min(end_of_file), last.min(end_of_file));
         let subject = Subject {
             lines: Anchor::of(&lines, first..last + 1),
             version: None,

@@ -60,6 +60,10 @@ pub struct Tab {
     /// The lines that are folded.
     pub folded: Vec<usize>,
     pub encoding: String,
+    /// The encoding a large file is to be saved with, chosen but not saved
+    /// yet. `encoding` is the one it was read with: the changes of its journal
+    /// count the places of that reading.
+    pub save_encoding: Option<String>,
     pub mark: bool,
     pub ending: LineEnding,
     pub language: Option<String>,

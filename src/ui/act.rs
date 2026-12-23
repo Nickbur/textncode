@@ -138,6 +138,8 @@ pub enum Act {
     /// With the changes put aside first; `true` brings them along.
     SwitchStashed(String, bool),
     BranchFrom(String),
+    /// The same for a new branch and where it begins.
+    CreateStashed(String, String, bool),
     RenameBranch(String),
     DeleteBranch(String),
     ForceDeleteBranch(String),
@@ -160,6 +162,9 @@ pub enum Act {
     AddRemote,
     RemoveRemote(String),
     ForcePush,
+    /// The same as it was asked about: the lease names the remote branch and
+    /// the commit it was at then. `None` without a branch to write over.
+    ForcePushOver(Option<String>),
     StashStaged,
     StashApply(usize),
     StashPop(usize),
@@ -325,15 +330,29 @@ impl Workbench {
                 )
             }),
             Act::ForcePush => {
-                let lost = self.commits_to_overwrite();
-                let text = if lost.is_empty() {
-                    "The branch on the remote is replaced with yours, unless somebody pushed to it since the last fetch.".to_string()
-                } else {
-                    "These commits disappear from the remote, unless somebody pushed since the last fetch; then nothing happens.".to_string()
+                // A fetch in the meantime must not widen what is written over.
+                let seen = self.push_target();
+                let lost = seen
+                    .as_ref()
+                    .map(|(_, commit)| self.commits_to_overwrite(commit))
+                    .unwrap_or_default();
+                let text = match &seen {
+                    None => {
+                        "git knows no branch on the remote to write over, so this pushes only what takes nothing away."
+                    }
+                    Some(_) if lost.is_empty() => {
+                        "The branch on the remote is replaced with yours, unless somebody pushed to it since the last fetch."
+                    }
+                    Some(_) => {
+                        "These commits disappear from the remote, unless somebody pushed since the last fetch; then nothing happens."
+                    }
                 };
+                let lease =
+                    seen.map(|(branch, commit)| format!("--force-with-lease={branch}:{commit}"));
                 Some(Question {
                     items: lost,
-                    ..ask("Force push", text, "Force push")
+                    then: Act::ForcePushOver(lease),
+                    ..ask("Force push", text.to_string(), "Force push")
                 })
             }
             Act::DeleteBranch(name) => Some(Question {

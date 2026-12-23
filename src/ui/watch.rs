@@ -156,6 +156,13 @@ impl Watch {
     }
 }
 
+/// Why a folder is not watched, for the log. The error itself names the paths
+/// of the user (spec 13).
+fn unseen(folder: &Path, error: &notify::Error) -> String {
+    let folder = logged(folder);
+    format!("changes in {folder} go unseen: {:?}", error.kind)
+}
+
 /// Whether a file inside `.git` tells something new. Locks come and go with
 /// every command; objects say nothing that the index and the refs don't say
 /// too.
@@ -170,7 +177,7 @@ fn matters(name: &str) -> bool {
 impl Workbench {
     pub(super) fn watch_folder(&mut self, folder: &Path) {
         self.watch = Watch::new(folder)
-            .inspect_err(|e| log::warn!("changes in the folder go unseen: {e}"))
+            .inspect_err(|e| log::warn!("{}", unseen(folder, e)))
             .ok();
     }
 
@@ -411,6 +418,15 @@ mod tests {
         assert_eq!(here(".git/objects/ab/cdef"), (false, None));
         assert!(judged("other/.git/HEAD", &roots).others);
         assert!(judged("src/main.rs", &[]).repositories.is_empty());
+    }
+
+    #[test]
+    fn the_log_does_not_name_the_folder() {
+        let folder = Path::new("/home/olena/diary");
+        let error = notify::Error::path_not_found().add_path(folder.to_path_buf());
+        let said = unseen(folder, &error);
+        assert!(said.ends_with("go unseen: PathNotFound"), "{said}");
+        assert!(!said.contains("olena"), "{said}");
     }
 
     #[test]

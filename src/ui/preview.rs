@@ -12,6 +12,7 @@ use super::theme::{self, CONTROL, hsla, is_light, mono, palette, u};
 use super::{Workbench, config};
 use crate::files::disk::{self, Stamp};
 use crate::files::name_of;
+use crate::text::encoding::{self, Charset, Format};
 use crate::text::language::{self, Language};
 use crate::text::{line_at, markdown};
 use gpui_kit::base::text::{CaretAffinity, CodeBlock, TextView, TextViewState, TextViewStyle};
@@ -367,7 +368,7 @@ impl Workbench {
         let Some(Content::Preview(preview)) = self.tab(id).map(|tab| &tab.content) else {
             return;
         };
-        let (mut text, path) = (preview.text.clone(), preview.path.clone());
+        let (text, path) = (preview.text.clone(), preview.path.clone());
         let Some(marker) = markdown::box_at(&text, &preview.shown, at) else {
             return;
         };
@@ -384,8 +385,17 @@ impl Workbench {
                 editor.set_selected_range(caret, cx);
             }),
             None => {
-                text.replace_range(marker, with);
-                self.put_text(&path, text, "Changed", window, cx);
+                let fallback = config::settings(cx).charset();
+                let ticked = std::fs::read(&path)
+                    .ok()
+                    .and_then(|bytes| ticked(&bytes, &text, marker, on, fallback));
+                match ticked {
+                    Some(bytes) => {
+                        self.put_bytes(&path, &bytes, "Changed", cx);
+                        self.look(cx);
+                    }
+                    None => self.notify("Open the file to tick this box", None, cx),
+                }
             }
         }
         self.refresh_previews(cx);
@@ -565,6 +575,37 @@ impl Link {
     }
 }
 
+/// The bytes of a file with the box at `marker` of its text ticked or not. Only
+/// that one character is written, so the encoding and the ends of the other
+/// lines stay as they are. `None` when the box is not there any more.
+fn ticked(
+    bytes: &[u8],
+    text: &str,
+    marker: Range<usize>,
+    on: bool,
+    fallback: Charset,
+) -> Option<Vec<u8>> {
+    let found = encoding::decode(bytes, fallback);
+    if found.text != text {
+        return None;
+    }
+    let charset = found.format.charset;
+    let body = if found.format.mark {
+        charset.mark().len()
+    } else {
+        0
+    };
+    let at = body + encoding::raw_offset(&bytes[body..], charset, marker.start + 1);
+    let one = Format {
+        charset,
+        ..Format::default()
+    };
+    let with = encoding::encode(if on { "x" } else { " " }, one).ok()?;
+    let mut out = bytes.to_vec();
+    out.get_mut(at..at + with.len())?.copy_from_slice(&with);
+    Some(out)
+}
+
 /// "%20" and its like as the characters they stand for.
 pub(super) fn decoded(text: &str) -> String {
     let mut bytes = Vec::with_capacity(text.len());
@@ -692,6 +733,33 @@ mod tests {
         );
         assert_eq!(decoded("100%"), "100%");
         assert_eq!(decoded("%D0%B0%zz"), "а%zz");
+    }
+
+    #[test]
+    fn a_ticked_box_changes_one_character_of_the_file() {
+        let tick = |bytes: &[u8]| {
+            let found = encoding::decode(bytes, Charset::UTF8);
+            let at = found.text.find("[ ]").unwrap();
+            ticked(bytes, &found.text, at..at + 3, true, Charset::UTF8)
+        };
+        // Mixed line endings and a byte that means nothing stay.
+        assert_eq!(
+            tick(b"one \xff two three\r\n- [ ] four\n").unwrap(),
+            b"one \xff two three\r\n- [x] four\n"
+        );
+        let wide = Format {
+            charset: Charset::Web(encoding_rs::UTF_16LE),
+            mark: true,
+            ..Format::default()
+        };
+        assert_eq!(
+            tick(&encoding::encode("a\n- [ ] b\n", wide).unwrap()),
+            encoding::encode("a\n- [x] b\n", wide).ok()
+        );
+        assert_eq!(
+            ticked(b"- [ ] new", "- [ ] old", 2..5, true, Charset::UTF8),
+            None
+        );
     }
 
     #[test]

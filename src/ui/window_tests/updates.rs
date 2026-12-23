@@ -81,3 +81,22 @@ fn unsaved_text_that_nothing_keeps_is_settled_before_an_update() {
     };
     assert!(why.contains("isn't signed with our key"), "{why}");
 }
+
+#[test]
+fn a_quit_that_is_refused_brings_the_update_button_back() {
+    let mut window = Window::project("src/main.rs");
+    ask(&mut window.app, serve("99.0.0", Some(SAMPLE)), false);
+    let Updates::Found(found, _) = state(&mut window.app) else {
+        panic!("99.0.0 is newer")
+    };
+    // Typed while the download ran, with nothing to keep it.
+    window.set(|settings| settings.restore_unsaved = false);
+    window.type_in("// typed ");
+    window.app.update(|cx| updates::leave(found, cx));
+    window.settle();
+    assert!(window.is_drawn("dialog"));
+    let Updates::Found(_, Some(why)) = state(&mut window.app) else {
+        panic!("the button is there again")
+    };
+    assert_eq!(why, "Save your files first");
+}

@@ -3,7 +3,7 @@
 
 use super::act::{Act, short};
 use super::command::Do;
-use super::controls::{button, drawing, hint, icon_button, text_button};
+use super::controls::{button, hint, icon_button, text_button};
 use super::diff_map::{MapView, Shape};
 use super::diff_sides::{
     Found, Hidden, Known, Side, Sides, Source, Ways, compare, read_patch, version as version_of,
@@ -11,6 +11,7 @@ use super::diff_sides::{
 use super::diff_tab::{follow, overlook_chips, tints, told, unsaved};
 use super::earlier;
 use super::history::counts;
+use super::motion::{FreshRows, fresh_row, key};
 use super::note_places::{Compared, Noted, Spots, line_count, spans};
 use super::paint::diff_painter;
 use super::picture_tab::{Shown, View};
@@ -104,6 +105,8 @@ struct State {
 pub(crate) struct VersionsTab {
     /// The repository, or the folder of a file that is in none.
     pub root: PathBuf,
+    /// The files of the chosen commit that a folder brought, which fade in.
+    pub(super) fresh: FreshRows,
     is_outside: bool,
     pub subject: Subject,
     pub versions: Vec<Version>,
@@ -308,6 +311,7 @@ impl Workbench {
         });
         let changed = follow(&state, cx);
         let tab = VersionsTab {
+            fresh: FreshRows::default(),
             is_outside: self.repository_at(&root).is_none(),
             root,
             subject,
@@ -420,6 +424,14 @@ impl Workbench {
         }
     }
 
+    /// The new rows of the files of the version a tab shows.
+    fn versions_fresh(&self, id: u64) -> Option<&FreshRows> {
+        match self.tab(id).map(|tab| &tab.content) {
+            Some(Content::Versions(versions)) => Some(&versions.fresh),
+            _ => None,
+        }
+    }
+
     fn versions_mut(&mut self, id: u64) -> Option<&mut VersionsTab> {
         match self.tab_mut(id).map(|tab| &mut tab.content) {
             Some(Content::Versions(versions)) => Some(versions),
@@ -454,7 +466,7 @@ impl Workbench {
             tab.reading = true;
         }
         let reading = cx.background_spawn(async move {
-            let copies = file.map(|file| shelf.open().of(&file));
+            let copies = file.map(|file| shelf.open().of(&file, earlier::now()));
             let Some(git) = git else {
                 return (copies, Ok(Vec::new()));
             };
@@ -922,8 +934,15 @@ impl Workbench {
                 this.compare_version(id, cx);
             }
         };
-        let rows =
-            self.committed_files(&tab.files, Some(version.name.as_str()), &shown, choose, cx);
+        let first = Some(version.name.as_str());
+        let rows = self.committed_files(
+            &tab.files,
+            first,
+            &shown,
+            choose,
+            move |this| this.versions_fresh(id),
+            cx,
+        );
         div()
             .h(relative(0.38))
             .flex()
@@ -1147,6 +1166,7 @@ impl Workbench {
         first: Option<&str>,
         shown: &str,
         choose: impl Fn(&mut Self, &Touched, bool, &mut Context<Self>) + Clone + 'static,
+        fresh: impl Fn(&Workbench) -> Option<&FreshRows> + Clone + 'static,
         cx: &mut Context<Self>,
     ) -> Vec<AnyElement> {
         use crate::files::folders::{Node, Place, tree};
@@ -1174,23 +1194,28 @@ impl Workbench {
             Place::File(name) => turned.contains(name),
         };
         let nesting = super::project::nesting(config::settings(cx));
-        for node in tree(&names, &nesting, is_open) {
-            rows.push(match node {
+        let nodes = tree(&names, &nesting, is_open);
+        let key_of = |node: &Node| match node {
+            Node::File { index, .. } => key(&(true, &files[*index].name)),
+            Node::Folder { path, .. } => key(&(false, path)),
+        };
+        let keys: Vec<u64> = nodes.iter().map(key_of).collect();
+        self.take_rows(fresh.clone(), keys.iter().copied(), cx);
+        for (node, key) in nodes.into_iter().zip(keys) {
+            let row = match node {
                 Node::File { index, depth, open } => {
                     let file = &files[index];
                     let on = shown == file.name;
                     self.committed_file(file, (depth, open), on, (None, None), choose.clone(), cx)
-                        .into_any_element()
                 }
                 Node::Folder {
                     path,
                     label,
                     depth,
                     open,
-                } => self
-                    .committed_folder(path, label, depth, open, cx)
-                    .into_any_element(),
-            });
+                } => self.committed_folder(path, label, depth, open, cx),
+            };
+            rows.push(fresh_row(row, key, fresh(self)));
         }
         rows
     }
@@ -1215,7 +1240,7 @@ impl Workbench {
             .hover(move |style| style.bg(p.hover()))
             .cursor_pointer()
             .on_click(cx.listener(move |this, _, _, cx| this.turn_committed(&path, cx)))
-            .child(drawing(super::change_rows::arrow(open), 14., hsla(p.muted)))
+            .child(super::change_rows::arrow(open, cx))
             .child(super::controls::folder_icon(&name, open, cx))
             .child(div().min_w_0().truncate().child(label))
     }

@@ -126,6 +126,15 @@ struct Versions {
     file: encoding::Decoded,
 }
 
+/// The text of a file, if it can be written back as it was. git puts no
+/// markers into a picture, and saving one as a text would break it.
+fn whole_text(bytes: &[u8]) -> Option<encoding::Decoded> {
+    if encoding::is_binary(bytes) {
+        return None;
+    }
+    Some(encoding::decode(bytes, Charset::UTF8)).filter(|file| !file.lossy)
+}
+
 impl Workbench {
     pub(super) fn open_merge(&mut self, name: &str, window: &mut Window, cx: &mut Context<Self>) {
         let root = self.root();
@@ -145,14 +154,19 @@ impl Workbench {
         let reading = cx.background_spawn({
             let name = name.clone();
             async move {
-                let bytes = std::fs::read(&path).ok()?;
-                let file = encoding::decode(&bytes, Charset::UTF8);
+                let Ok(bytes) = std::fs::read(&path) else {
+                    // Deleted on one side: there is no file to merge into.
+                    return Err("One side deleted this file: choose Ours or Theirs in the list");
+                };
+                let Some(file) = whole_text(&bytes) else {
+                    return Err("Not a text file: choose Ours or Theirs in the list");
+                };
                 let version = |stage: &str| {
                     git.file_at(stage, &name)
                         .map(|bytes| encoding::decode_as(&bytes, file.format.charset, false).text)
                         .unwrap_or_default()
                 };
-                Some(Versions {
+                Ok(Versions {
                     base: version(":1"),
                     ours: version(":2"),
                     theirs: version(":3"),
@@ -163,13 +177,8 @@ impl Workbench {
         cx.spawn_in(window, async move |this, cx| {
             let versions = reading.await;
             let _ = this.update_in(cx, |this, window, cx| match versions {
-                Some(versions) => this.add_merge(name, versions, None, window, cx),
-                // Deleted on one side: there is no file to merge into.
-                None => this.notify(
-                    "One side deleted this file: choose Ours or Theirs in the list",
-                    None,
-                    cx,
-                ),
+                Ok(versions) => this.add_merge(name, versions, None, window, cx),
+                Err(why) => this.notify(why, None, cx),
             });
         })
         .detach();
@@ -190,8 +199,10 @@ impl Workbench {
         let reading = cx.background_spawn({
             let names = names.clone();
             async move {
-                let read = |path: &Path| -> Option<encoding::Decoded> {
-                    Some(encoding::decode(&std::fs::read(path).ok()?, Charset::UTF8))
+                let read = |path: &Path| -> Result<encoding::Decoded, &'static str> {
+                    let bytes =
+                        std::fs::read(path).map_err(|_| "One of the three files can't be read")?;
+                    whole_text(&bytes).ok_or("One of the three files is not a text file")
                 };
                 let (left, right, base) = (read(&left)?, read(&right)?, read(&base)?);
                 let (text, _) = crate::text::three::merged(
@@ -205,7 +216,7 @@ impl Workbench {
                     },
                 );
                 let format = left.format;
-                Some(Versions {
+                Ok::<_, &'static str>(Versions {
                     base: base.text,
                     ours: left.text,
                     theirs: right.text,
@@ -220,13 +231,13 @@ impl Workbench {
         cx.spawn_in(window, async move |this, cx| {
             let versions = reading.await;
             let _ = this.update_in(cx, |this, window, cx| match versions {
-                Some(versions) => {
+                Ok(versions) => {
                     let name = crate::files::name_of(&target);
                     this.add_merge(name, versions, Some((target, names)), window, cx);
                 }
-                None => {
+                Err(why) => {
                     this.let_waiting_go();
-                    this.notify("One of the three files can't be read", None, cx);
+                    this.notify(why, None, cx);
                 }
             });
         })
@@ -406,6 +417,9 @@ impl Workbench {
             editor.set_selected_range(start..end, cx);
             editor.replace(new, window, cx);
         });
+        // The editor tells of its change only later, and what follows must not
+        // look for conflicts in lines that are gone.
+        self.merge_changed(&result, cx);
         if super::config::settings(cx).next_conflict {
             self.show_conflict(window, cx);
         }
@@ -467,7 +481,7 @@ impl Workbench {
         let Some(Content::Merge(merge)) = self.tab(id).map(|tab| &tab.content) else {
             return;
         };
-        let name = merge.name.clone();
+        let (root, name) = (merge.root.clone(), merge.name.clone());
         if !merge.conflicts.is_empty() {
             self.notify("Some conflicts are left in the result", None, cx);
             return;
@@ -481,6 +495,8 @@ impl Workbench {
         }
         if self.save_merge(id, cx) {
             self.close_now(&[id], window, cx);
+            // Closing turned the window to the repository of the next tab.
+            self.aim_at(&root, cx);
             self.show_changes(cx);
             self.stage_files(vec![name], true, cx);
         }

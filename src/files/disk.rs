@@ -94,8 +94,11 @@ pub fn read(
     anyway: bool,
 ) -> Result<Loaded, ReadError> {
     let failed = |e: std::io::Error| ReadError::Failed(reason(&e));
-    let bytes = std::fs::read(path).map_err(failed)?;
+    // The time is taken before the text: a program that writes in between
+    // makes the file look changed, never the other way round, and a save
+    // then asks before it writes over that change.
     let meta = std::fs::metadata(path).map_err(failed)?;
+    let bytes = std::fs::read(path).map_err(failed)?;
     if !anyway && charset.is_none() && encoding::is_binary(&bytes) {
         return Err(ReadError::NotText(meta.len()));
     }
@@ -151,7 +154,7 @@ pub fn replace(
 ) -> Result<Stamp, SaveError> {
     let failed = |e: std::io::Error| SaveError::Failed(reason(&e));
     // A link stays a link: its target is written.
-    let target = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let target = std::fs::canonicalize(path).unwrap_or_else(|_| link_target(path));
     let permissions = std::fs::metadata(&target)
         .ok()
         .map(|meta| meta.permissions());
@@ -160,7 +163,7 @@ pub fn replace(
     }
     let temp = temporary(&target, "tmp");
     let put = || -> std::io::Result<()> {
-        drop(File::create(&temp)?);
+        drop(new_file(&temp, permissions.as_ref())?);
         super::belongings::carry(&target, &temp)?;
         let mut file = File::options().write(true).open(&temp)?;
         write(&mut file)?;
@@ -176,6 +179,33 @@ pub fn replace(
         failed(e)
     })?;
     Stamp::of(&target).ok_or_else(|| SaveError::Failed("The file is gone".into()))
+}
+
+/// Where a link whose target is gone points: writing there makes the target
+/// again, or fails when its folder is gone too. Anything else is itself.
+fn link_target(path: &Path) -> PathBuf {
+    match std::fs::read_link(path) {
+        Ok(target) => path
+            .parent()
+            .map_or_else(|| target.clone(), |folder| folder.join(&target)),
+        Err(_) => path.to_path_buf(),
+    }
+}
+
+/// The new file a text is written into. On Unix it is made with the rights of
+/// the file it replaces, so a private file is never readable by others while
+/// it is written, nor when a crash leaves it behind.
+fn new_file(path: &Path, rights: Option<&std::fs::Permissions>) -> std::io::Result<File> {
+    let mut options = File::options();
+    options.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    if let Some(rights) = rights {
+        use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
+        options.mode(rights.mode() & 0o777);
+    }
+    #[cfg(not(unix))]
+    let _ = rights;
+    options.open(path)
 }
 
 /// Put a file in the place of another one, which may still be read from: a
@@ -213,17 +243,24 @@ pub enum Kept {
     Nothing,
     Bytes(Vec<u8>),
     File(File),
+    /// There was a file, and it couldn't be read: nothing is put back, and it
+    /// is never deleted for it.
+    Unreadable(String),
 }
 
 impl Kept {
     pub fn of(path: &Path) -> Kept {
-        let size = std::fs::metadata(path).map_or(0, |meta| meta.len());
+        let size = match std::fs::metadata(path) {
+            Ok(meta) => meta.len(),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Kept::Nothing,
+            Err(e) => return Kept::Unreadable(reason(&e)),
+        };
         let kept = if size > WHOLE {
             File::open(path).map(Kept::File)
         } else {
             std::fs::read(path).map(Kept::Bytes)
         };
-        kept.unwrap_or(Kept::Nothing)
+        kept.unwrap_or_else(|e| Kept::Unreadable(reason(&e)))
     }
 
     /// The folders of the file may be gone as well.
@@ -235,6 +272,7 @@ impl Kept {
             Kept::Nothing => {
                 return std::fs::remove_file(path).map_err(|e| SaveError::Failed(reason(&e)));
             }
+            Kept::Unreadable(why) => return Err(SaveError::Failed(why)),
             Kept::Bytes(bytes) => write(path, &bytes),
             Kept::File(mut old) => replace(path, |new| {
                 old.seek(SeekFrom::Start(0))?;
@@ -355,6 +393,62 @@ mod tests {
         assert!(folder.read("b.log") == text);
         assert!(!new.exists());
         assert!(Kept::Nothing.put_back(&new).is_err(), "it is gone already");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_private_file_is_never_open_to_others_while_it_is_saved() {
+        use std::io::Write as _;
+        use std::os::unix::fs::PermissionsExt as _;
+        let folder = Folder::new("private");
+        let path = folder.write(".env", "KEY=old\n");
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let rights = |meta: std::fs::Metadata| meta.permissions().mode() & 0o777;
+        replace(&path, |file| {
+            assert_eq!(
+                rights(file.metadata()?),
+                0o600,
+                "the new file, before the text"
+            );
+            file.write_all(b"KEY=new\n")
+        })
+        .unwrap();
+        assert_eq!(rights(std::fs::metadata(&path).unwrap()), 0o600);
+        assert_eq!(folder.read(".env"), "KEY=new\n");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_link_whose_target_is_gone_stays_a_link() {
+        let folder = Folder::new("dangling");
+        let link = folder.0.join("link.txt");
+        std::os::unix::fs::symlink("target.txt", &link).unwrap();
+        save(&link, "made again", Format::default()).unwrap();
+        assert!(link.symlink_metadata().unwrap().file_type().is_symlink());
+        assert_eq!(folder.read("target.txt"), "made again");
+        let far = folder.0.join("far.txt");
+        std::os::unix::fs::symlink("no-such-folder/target.txt", &far).unwrap();
+        assert!(matches!(
+            save(&far, "a", Format::default()),
+            Err(SaveError::Failed(_))
+        ));
+        assert!(far.symlink_metadata().unwrap().file_type().is_symlink());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_file_that_could_not_be_read_is_never_deleted_to_bring_it_back() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let folder = Folder::new("unreadable");
+        let path = folder.write("locked.txt", "mine");
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o200)).unwrap();
+        // Somebody who may read everything reads it anyway.
+        if std::fs::read(&path).is_err() {
+            let kept = Kept::of(&path);
+            assert!(matches!(kept, Kept::Unreadable(_)), "{kept:?}");
+            assert!(kept.put_back(&path).is_err());
+            assert!(path.exists());
+        }
     }
 
     #[test]

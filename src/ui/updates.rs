@@ -3,7 +3,7 @@
 
 use super::controls::button;
 use super::notices::Offered;
-use super::receiving;
+use super::receiving::{self, Quitting};
 use super::theme::{hsla, palette, u};
 use super::{Workbench, config, workbenches};
 use crate::settings::Settings;
@@ -190,7 +190,7 @@ pub(super) fn install(cx: &mut App) {
     tell(Updates::Loading(version.clone(), 0), cx);
     let share = Arc::new(AtomicU64::new(0));
     let work = cx.background_spawn({
-        let share = share.clone();
+        let (share, found) = (share.clone(), found.clone());
         async move {
             let bytes = update::download(&found, |done, of| {
                 share.store(done * 100 / of.max(1), Ordering::Relaxed);
@@ -220,7 +220,7 @@ pub(super) fn install(cx: &mut App) {
         cx.update(|cx| match outcome {
             Ok(()) => {
                 log::info!("the new version is being put in place");
-                receiving::quit(cx);
+                leave(found, cx);
             }
             Err(e) => {
                 log::warn!("the update was not installed: {e}");
@@ -229,6 +229,17 @@ pub(super) fn install(cx: &mut App) {
         });
     })
     .detach();
+}
+
+/// Quit so that the new version comes. Something may have turned up during the
+/// download that keeps a window open, and then the button has to come back.
+pub(super) fn leave(found: Box<Available>, cx: &mut App) {
+    let why = match receiving::quit(cx) {
+        Quitting::Done => return,
+        Quitting::Waits => "Wait until the large file is saved",
+        Quitting::Asks => "Save your files first",
+    };
+    tell(Updates::Found(found, Some(why)), cx);
 }
 
 /// What is known about a newer version, with the button that goes on.

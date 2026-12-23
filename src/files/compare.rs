@@ -2,6 +2,7 @@
 //! side has under a name, and whether the files there are alike. Nothing here
 //! knows a window; the reading runs beside it.
 
+use super::disk::WHOLE;
 use super::relative;
 use super::search::globs;
 use crate::text::encoding::{self, Charset};
@@ -38,6 +39,9 @@ pub struct Present {
     pub modified: Option<SystemTime>,
     /// `.gitignore` or the list of the settings leaves it out.
     pub left_out: bool,
+    /// It couldn't be read: what a folder holds is not known, so nothing in it
+    /// is copied or deleted for the other side.
+    pub unreadable: bool,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -95,10 +99,24 @@ impl Item {
         self.sides.iter().flatten().any(|side| side.left_out)
     }
 
+    pub fn is_unreadable(&self) -> bool {
+        self.sides.iter().flatten().any(|side| side.unreadable)
+    }
+
     /// Files on some side whose state is not known yet.
     fn waits(&self) -> bool {
         self.state == State::Pending && !self.is_left_out() && !self.path.is_empty()
     }
+}
+
+/// A patch of two folders, with what it doesn't hold.
+#[derive(Debug, Default)]
+pub struct Patch {
+    pub bytes: Vec<u8>,
+    /// Files too large to be read whole.
+    pub large: Vec<String>,
+    /// Files that couldn't be read: such a patch is not written.
+    pub unread: Vec<String>,
 }
 
 /// How files of the same name are told apart.
@@ -165,14 +183,15 @@ impl Compared {
                 found.entry(path).or_insert_with(|| vec![None; sides.len()])[side] = Some(present);
             }
         }
-        let roots = sides
+        let roots: Vec<Option<Present>> = sides
             .iter()
             .map(|root| {
-                root.is_dir().then_some(Present {
+                root.is_dir().then(|| Present {
                     kind: Kind::Folder,
                     size: 0,
                     modified: None,
                     left_out: false,
+                    unreadable: std::fs::read_dir(root).is_err(),
                 })
             })
             .collect();
@@ -182,8 +201,8 @@ impl Compared {
                 path: String::new(),
                 name: String::new(),
                 depth: 0,
+                state: unreadable_state(&roots),
                 sides: roots,
-                state: State::Pending,
             }],
             index: HashMap::from([(String::new(), 0)]),
             ..Compared::default()
@@ -194,6 +213,12 @@ impl Compared {
         for path in paths {
             let sides = found.remove(&path).unwrap_or_default();
             compared.add(path, sides);
+        }
+        // What stands in a folder that a side couldn't read is not known.
+        for item in 1..compared.items.len() {
+            if compared.items[item].state == State::Pending && compared.in_unreadable(item) {
+                compared.items[item].state = State::Unreadable("its folder can't be read".into());
+            }
         }
         compared.children = vec![Vec::new(); compared.items.len()];
         for (index, item) in compared.items.iter().enumerate().skip(1) {
@@ -216,12 +241,13 @@ impl Compared {
         let name = path.rsplit('/').next().unwrap_or_default().to_string();
         let depth = path.split('/').count();
         self.index.insert(path.clone(), self.items.len());
+        let state = unreadable_state(&sides);
         self.items.push(Item {
             path,
             name,
             depth,
             sides,
-            state: State::Pending,
+            state,
         });
     }
 
@@ -332,7 +358,7 @@ impl Compared {
                 inside.push(state);
             }
         }
-        let state = if own.is_folder() && is_whole {
+        let state = if own.is_folder() && is_whole && !own.is_unreadable() {
             gathered(&inside, own.sides.len() > BASE)
         } else {
             own.state.clone()
@@ -464,7 +490,7 @@ impl Compared {
         plan: &mut Vec<usize>,
     ) {
         let own = &self.items[item];
-        if own.is_left_out() && !own.path.is_empty() {
+        if (own.is_left_out() && !own.path.is_empty()) || self.in_unreadable(item) {
             return;
         }
         match (&own.sides[from], &own.sides[to]) {
@@ -500,7 +526,7 @@ impl Compared {
 
     fn extra(&self, item: usize, from: usize, to: usize, delete: &mut Vec<usize>) {
         let own = &self.items[item];
-        if own.is_left_out() && !own.path.is_empty() {
+        if (own.is_left_out() && !own.path.is_empty()) || self.in_unreadable(item) {
             return;
         }
         match (&own.sides[from], &own.sides[to]) {
@@ -533,39 +559,47 @@ impl Compared {
     }
 
     /// Every file that differs, as one patch from the left to the right
-    /// (spec 18.6); a file that is not text is only named.
-    pub fn patch(&self, states: &[State]) -> String {
-        let mut out = String::new();
+    /// (spec 18.6), byte for byte as the files are. A file that is not text is
+    /// only named; one above [`WHOLE`] is not read and is left out.
+    pub fn patch(&self, states: &[State]) -> Patch {
+        let mut patch = Patch::default();
         for item in self.differences(states) {
             let path = &self.items[item].path;
-            let read = |side: usize| {
-                let present = self.items[item].sides[side].as_ref()?;
-                (present.kind == Kind::File)
-                    .then(|| std::fs::read(self.path_of(item, side)).ok())
-                    .flatten()
+            let file = |side: usize| {
+                let present = self.items[item].sides[side].as_ref();
+                present.filter(|present| present.kind == Kind::File)
             };
-            let (old, new) = (read(LEFT), read(RIGHT));
+            if [LEFT, RIGHT]
+                .into_iter()
+                .filter_map(file)
+                .any(|present| present.size > WHOLE)
+            {
+                patch.large.push(path.clone());
+                continue;
+            }
+            let read = |side: usize| {
+                file(side)
+                    .map(|_| std::fs::read(self.path_of(item, side)))
+                    .transpose()
+            };
+            let (Ok(old), Ok(new)) = (read(LEFT), read(RIGHT)) else {
+                patch.unread.push(path.clone());
+                continue;
+            };
             let is_text = |bytes: &Option<Vec<u8>>| {
                 bytes
                     .as_ref()
                     .is_none_or(|bytes| !encoding::is_binary(bytes))
             };
-            if !is_text(&old) || !is_text(&new) {
-                out.push_str(&format!("Binary files a/{path} and b/{path} differ\n"));
-                continue;
+            if is_text(&old) && is_text(&new) {
+                let diff = crate::git::diff::patch_bytes(path, old.as_deref(), new.as_deref(), 3);
+                patch.bytes.extend(diff);
+            } else {
+                let named = format!("Binary files a/{path} and b/{path} differ\n");
+                patch.bytes.extend(named.as_bytes());
             }
-            let text = |bytes: Option<Vec<u8>>| {
-                bytes.map(|bytes| encoding::decode(&bytes, Charset::UTF8).text)
-            };
-            let (old, new) = (text(old), text(new));
-            out.push_str(&crate::git::diff::patch(
-                path,
-                old.as_deref(),
-                new.as_deref(),
-                3,
-            ));
         }
-        out
+        patch
     }
 
     /// What happened to an item of three against the base, in a few words
@@ -611,6 +645,17 @@ impl Compared {
             right: "right",
         };
         crate::text::three::merged(&base, &left, &right, &names).1 == 0
+    }
+
+    /// Whether an item, or a folder above it, couldn't be read on some side:
+    /// what is there is not known.
+    fn in_unreadable(&self, item: usize) -> bool {
+        self.items[item].is_unreadable()
+            || self
+                .above(item)
+                .iter()
+                .filter_map(|folder| self.find(folder))
+                .any(|folder| self.items[folder].is_unreadable())
     }
 
     /// The folders above an item, the outermost first.
@@ -720,25 +765,79 @@ fn walk_with(root: &Path, rules: bool, list: Option<&GlobSet>) -> Vec<(String, P
                 .is_some_and(|list| list.is_match(relative(&top, entry.path())));
             entry.file_name() != ".git" && !is_listed
         });
-    walker
-        .build()
-        .flatten()
-        .filter(|entry| entry.depth() > 0)
-        .filter_map(|entry| {
-            let meta = entry.metadata().ok()?;
-            let present = Present {
-                kind: if meta.is_dir() {
-                    Kind::Folder
-                } else {
-                    Kind::File
+    let (mut found, mut failed) = (Vec::new(), HashSet::new());
+    for entry in walker.build() {
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(e) => {
+                if let Some(path) = e.io_error().and(failed_at(&e)) {
+                    failed.insert(relative(root, path));
+                }
+                continue;
+            }
+        };
+        let path = relative(root, entry.path());
+        match entry.metadata() {
+            _ if entry.depth() == 0 => {}
+            Ok(meta) => found.push((
+                path,
+                Present {
+                    kind: if meta.is_dir() {
+                        Kind::Folder
+                    } else {
+                        Kind::File
+                    },
+                    size: if meta.is_dir() { 0 } else { meta.len() },
+                    modified: meta.modified().ok(),
+                    left_out: false,
+                    unreadable: false,
                 },
-                size: if meta.is_dir() { 0 } else { meta.len() },
-                modified: meta.modified().ok(),
-                left_out: false,
-            };
-            Some((relative(root, entry.path()), present))
-        })
-        .collect()
+            )),
+            Err(_) => {
+                failed.insert(path);
+            }
+        }
+    }
+    for (path, present) in &mut found {
+        present.unreadable = failed.remove(path.as_str());
+    }
+    // The root is the comparison's own; what was not listed at all is now.
+    failed.remove("");
+    found.extend(failed.into_iter().map(|path| {
+        let is_dir = root
+            .join(&path)
+            .symlink_metadata()
+            .is_ok_and(|meta| meta.is_dir());
+        let present = Present {
+            kind: if is_dir { Kind::Folder } else { Kind::File },
+            size: 0,
+            modified: None,
+            left_out: false,
+            unreadable: true,
+        };
+        (path, present)
+    }));
+    found
+}
+
+/// Unreadable on some side, or not decided yet.
+fn unreadable_state(sides: &[Option<Present>]) -> State {
+    if sides.iter().flatten().any(|side| side.unreadable) {
+        State::Unreadable("it can't be read".into())
+    } else {
+        State::Pending
+    }
+}
+
+/// The place a walk couldn't read.
+fn failed_at(error: &ignore::Error) -> Option<&Path> {
+    match error {
+        ignore::Error::WithPath { path, .. } => Some(path),
+        ignore::Error::WithDepth { err, .. } | ignore::Error::WithLineNumber { err, .. } => {
+            failed_at(err)
+        }
+        _ => None,
+    }
 }
 
 /// Whether two files are alike for this comparison.
@@ -1019,6 +1118,34 @@ mod tests {
         assert_eq!(stopped.counts(&stopped.states()).pending, 5);
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn a_folder_that_cannot_be_read_says_so_and_nothing_in_it_is_deleted() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let folder = Folder::new("compare-unreadable");
+        folder.write("left/sub/a.txt", "a");
+        folder.write("right/sub/a.txt", "a");
+        folder.write("right/sub/b.txt", "b");
+        let locked = folder.0.join("left/sub");
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
+        // Somebody who may read everything reads it anyway.
+        if std::fs::read_dir(&locked).is_ok() {
+            std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755)).unwrap();
+            return;
+        }
+        let sides = [folder.0.join("left"), folder.0.join("right")];
+        let mut compared = Compared::list(&sides, &Leaving::default());
+        compared.judge_all(&likeness(false, Leniency::default()), &mut |_, _| true);
+        let states = compared.states();
+        let sub = compared.find("sub").unwrap();
+        assert!(matches!(states[sub], State::Unreadable(_)));
+        assert!(compared.items[sub].sides[LEFT].as_ref().unwrap().unreadable);
+        let every: Vec<usize> = (0..compared.items.len()).collect();
+        let (copy, delete) = compared.alike(&every, &states, LEFT, RIGHT);
+        assert!(copy.is_empty() && delete.is_empty(), "{copy:?} {delete:?}");
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
     #[test]
     fn copying_goes_through_shared_folders_and_takes_the_rest_whole() {
         let (_folder, sides) = two("compare-plan");
@@ -1060,7 +1187,8 @@ mod tests {
         );
         let tide = compared.find("src/tide.rs").unwrap();
         assert_eq!(compared.above(tide), ["src"]);
-        let patch = compared.patch(&states);
+        let text = |patch: Patch| String::from_utf8(patch.bytes).unwrap();
+        let patch = text(compared.patch(&states));
         assert!(patch.contains("diff --git a/src/tide.rs b/src/tide.rs"));
         assert!(patch.contains("-let tide = 4;\n+let tide = 5;"));
         assert!(patch.contains("--- /dev/null\n+++ b/docs/only-right.md"));
@@ -1074,11 +1202,57 @@ mod tests {
         )
         .unwrap();
         assert!(
-            compared
-                .patch(&states)
+            text(compared.patch(&states))
                 .contains("Binary files a/src/tide.rs and b/src/tide.rs differ")
         );
         assert!(compared.differs(tide, &states, LEFT, RIGHT));
+    }
+
+    #[test]
+    fn a_patch_keeps_the_bytes_of_the_files_and_git_applies_it() {
+        let folder = Folder::new("compare-patch-bytes");
+        // Windows-1251 with the line endings of Windows.
+        let old: &[u8] = b"\xef\xe5\xf0\xe2\xe0\r\ntwo\r\nthree\r\n";
+        let new: &[u8] = b"\xef\xe5\xf0\xe2\xe0\r\n2\r\nthree\r\n";
+        for (side, bytes) in [("left", old), ("right", new)] {
+            std::fs::create_dir_all(folder.0.join(side)).unwrap();
+            std::fs::write(folder.0.join(side).join("a.txt"), bytes).unwrap();
+        }
+        let sides = [folder.0.join("left"), folder.0.join("right")];
+        let mut compared = Compared::list(&sides, &Leaving::default());
+        compared.judge_all(&likeness(false, Leniency::default()), &mut |_, _| true);
+        let patch = compared.patch(&compared.states());
+        assert!(patch.large.is_empty() && patch.unread.is_empty());
+        let wanted: &[u8] = b" \xef\xe5\xf0\xe2\xe0\r\n-two\r\n+2\r\n";
+        assert!(patch.bytes.windows(wanted.len()).any(|part| part == wanted));
+        std::fs::write(folder.0.join("changes.patch"), &patch.bytes).unwrap();
+        crate::testing::git(&sides[LEFT], &["apply", "../changes.patch"]);
+        assert_eq!(std::fs::read(sides[LEFT].join("a.txt")).unwrap(), new);
+    }
+
+    #[test]
+    fn a_patch_leaves_out_what_is_too_large_and_names_what_cannot_be_read() {
+        let folder = Folder::new("compare-patch-out");
+        folder.write("left/small.txt", "a\n");
+        folder.write("right/small.txt", "b\n");
+        folder.write("left/big.log", "");
+        folder.write("right/big.log", "");
+        // A file of 33 MB that takes no room on the disk.
+        let big = std::fs::File::options()
+            .write(true)
+            .open(folder.0.join("right/big.log"))
+            .unwrap();
+        big.set_len(WHOLE + 1024 * 1024).unwrap();
+        let sides = [folder.0.join("left"), folder.0.join("right")];
+        let mut compared = Compared::list(&sides, &Leaving::default());
+        compared.judge_all(&likeness(false, Leniency::default()), &mut |_, _| true);
+        let states = compared.states();
+        let patch = compared.patch(&states);
+        assert_eq!(patch.large, ["big.log"]);
+        assert!(String::from_utf8_lossy(&patch.bytes).contains("-a\n+b\n"));
+        std::fs::remove_file(folder.0.join("left/small.txt")).unwrap();
+        std::fs::create_dir(folder.0.join("left/small.txt")).unwrap();
+        assert_eq!(compared.patch(&states).unread, ["small.txt"]);
     }
 
     #[test]

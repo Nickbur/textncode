@@ -69,6 +69,19 @@ fn two_folders(name: &str) -> (Window, PathBuf) {
 }
 
 #[test]
+fn a_window_that_the_system_holds_is_not_passed_over() {
+    let (mut window, _) = two_folders("receive-held");
+    assert!(window.app.update(crate::ui::receiving::all_reachable));
+    // While a window handles an event, as during the menu of its frame or a
+    // drag of it on Windows, it can't be reached.
+    let held = window.update(|_, _, cx| crate::ui::receiving::all_reachable(cx));
+    assert!(!held);
+    assert_eq!(window.app.update(|cx| workbenches(cx).len()), 1);
+    let found = window.update(|_, _, cx| workbenches(cx).len());
+    assert_eq!(found, 0, "workbenches passes the held window over");
+}
+
+#[test]
 fn every_folder_has_its_window() {
     let (mut window, other) = two_folders("receive");
     window.set(|settings| settings.start_empty = false);

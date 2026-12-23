@@ -35,6 +35,7 @@ mod huge;
 mod keeping;
 mod lists;
 mod moving;
+mod moving_parts;
 mod navigating;
 mod nesting;
 mod noting;
@@ -46,6 +47,7 @@ mod rebasing;
 mod receiving;
 mod refusing;
 mod reviewing;
+mod rows_keys;
 mod searching;
 mod several;
 mod tree_keys;
@@ -101,6 +103,9 @@ impl Window {
             gpui_kit::init(cx);
             config::install(data.clone(), cx);
             config::update(cx, |settings| settings.fetch_seconds = 0);
+            // Everything stands at its end at once; the tests of motion turn
+            // it on.
+            cx.set_reduce_motion(true);
         });
         let sessions = crate::config::sessions_dir(&data);
         let store = match Store::all(&sessions).into_iter().next() {
@@ -830,6 +835,45 @@ fn finding_stays_inside_a_selection_and_makes_cursors() {
 }
 
 #[test]
+fn the_minimap_ends_where_the_scrollbar_ends() {
+    // Every line wraps on the screen, so it has more rows than the file lines.
+    let line = format!("{}\n", "words of a long line ".repeat(16));
+    let mut window = Window::plain("wrapped", &[("a.txt", &line.repeat(200))]);
+    window.open("a.txt");
+    assert!(window.settings().word_wrap);
+    let height = f32::from(window.place("minimap").size.height);
+    let scroll_to = |window: &mut Window, share: f64| {
+        window.update(|this, _, cx| {
+            let editor = this.text().unwrap().editor.clone();
+            editor.update(cx, |editor, cx| {
+                let row = f64::from(f32::from(editor.line_height().unwrap()));
+                let rows = editor.display_map().display_row_count() as f64;
+                let shown = f64::from(f32::from(editor.input_bounds().size.height)) / row;
+                editor.set_scroll_y_f64(-(rows - shown) * share * row, cx);
+            });
+        });
+        window.tab(|tab, cx| {
+            let (map, rows) = super::minimap::map_of(tab.editor.read(cx), height).unwrap();
+            (map.view + map.view_height, rows)
+        })
+    };
+    let (_, rows) = scroll_to(&mut window, 0.);
+    assert!(rows > 400, "the lines are wrapped: {rows} rows");
+    let (half, _) = scroll_to(&mut window, 0.5);
+    assert!(
+        half < height - 20.,
+        "halfway the map is not at its end: {half} of {height}"
+    );
+    let (end, _) = scroll_to(&mut window, 1.);
+    // The first row on the map is a whole one, so the end is within a row.
+    let line = super::minimap::LINE;
+    assert!(
+        (end - height).abs() < line,
+        "at the end the map is: {end} of {height}"
+    );
+}
+
+#[test]
 fn the_view_of_the_text_follows_the_settings() {
     let mut window = Window::plain("view", &[("a.rs", &"fn a() {\n    b();\n}\n".repeat(80))]);
     window.open("a.rs");
@@ -1041,6 +1085,9 @@ fn the_rail_goes_from_the_search_to_the_scripts() {
     let tops =
         ["rail.Search", "rail.Files", "rail.Git", "rail.npm"].map(|item| window.place(item).top());
     assert!(tops.is_sorted(), "{tops:?}");
+    // Settings closes the rail; About is a page of the Settings window.
+    assert!(window.place("rail.Settings").top() > tops[3]);
+    assert!(!window.is_drawn("rail.About"));
 }
 
 #[test]

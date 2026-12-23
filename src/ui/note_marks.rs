@@ -2,6 +2,7 @@
 //! goes along while one types, and the card a click on it opens.
 
 use super::controls::{drawing, hint, steady_scrollbar};
+use super::motion::{From, appear};
 use super::notes::Card;
 use super::text_tab::TextTab;
 use super::theme::{CONTROL, POPOVER, hsla, palette, u};
@@ -281,10 +282,10 @@ impl Workbench {
             )
             .child(steady_scrollbar("note.card.bar", &self.notes.scroll));
         let is_below = line.bottom() < window.viewport_size().height * 0.6;
-        let (corner, at) = if is_below {
-            (Anchor::TopLeft, point(left, line.bottom()))
+        let (corner, at, from) = if is_below {
+            (Anchor::TopLeft, point(left, line.bottom()), From::Above)
         } else {
-            (Anchor::BottomLeft, point(left, line.top()))
+            (Anchor::BottomLeft, point(left, line.top()), From::Below)
         };
         Some(
             deferred(
@@ -292,7 +293,7 @@ impl Workbench {
                     .anchor(corner)
                     .position(at)
                     .snap_to_window()
-                    .child(panel),
+                    .child(appear(panel, "note-card-appear", from)),
             )
             .with_priority(1),
         )

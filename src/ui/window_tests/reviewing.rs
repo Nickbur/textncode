@@ -3,6 +3,7 @@
 
 use super::*;
 use crate::ui::reviewing::Stop;
+use gpui_kit::component::diff::{DiffLineRange, DiffSide};
 
 const OLD: &str = "fn tide() {\n    rise();\n    turn();\n    fall();\n}\n\nfn ebb() {}\n";
 /// The body stands further in, one line of it is another, and a blank line
@@ -401,4 +402,129 @@ fn compared_folders_are_gone_through_file_by_file() {
     wait(&mut window);
     assert!(!window.read(|this| this.is_viewed(&stop("a.txt"))));
     assert!(window.read(|this| this.is_viewed(&stop("in/b.txt"))));
+}
+
+impl Window {
+    /// The bytes of a file as the index has them.
+    fn staged(&self, repository: &str, name: &str) -> Vec<u8> {
+        let git = crate::git::Git::discover(&self.path(repository)).unwrap();
+        git.file_at("", name).unwrap()
+    }
+
+    fn put(&mut self, name: &str, bytes: &[u8]) {
+        std::fs::write(self.path(name), bytes).unwrap();
+        self.update(|this, window, cx| {
+            this.look_all(cx);
+            this.refresh_diffs(window, cx);
+        });
+        self.wait(500);
+    }
+
+    fn selects(&mut self, range: DiffLineRange) {
+        let state = self.read(|this| this.active_tab().unwrap().diff().unwrap().state.clone());
+        state.update(&mut self.cx, |state, cx| {
+            state.set_selected_lines(Some(range), cx);
+        });
+        self.settle();
+    }
+}
+
+fn cyrillic(text: &str) -> Vec<u8> {
+    encoding_rs::WINDOWS_1251.encode(text).0.into_owned()
+}
+
+#[test]
+fn lines_of_a_file_in_another_encoding_are_staged_and_reverted_in_it() {
+    let old = "Перший рядок журналу\r\nдругий рядок журналу\r\nтретій рядок журналу\r\n";
+    let edited = old.replace("другий", "інший");
+    let new = format!("{edited}четвертий рядок журналу\r\n");
+    let mut window = Window::plain("cp1251", &[("a.txt", "")]);
+    std::fs::write(window.path("a.txt"), cyrillic(old)).unwrap();
+    make_repository(&window.folder);
+    window.git(&["add", "."]);
+    window.git(&["commit", "--quiet", "--message", "One"]);
+    window.update(|this, _, cx| this.find_repositories(cx));
+    window.put("a.txt", &cyrillic(&new));
+    window.act(Act::ShowChange("a.txt".into()));
+    window.click("Stage change");
+    assert_eq!(window.staged("", "a.txt"), cyrillic(&edited));
+    window.wait(500);
+    window.click("Revert change");
+    assert_eq!(
+        std::fs::read(window.path("a.txt")).unwrap(),
+        cyrillic(&edited)
+    );
+    // The same text in another encoding can't be mixed into the file.
+    window.put("a.txt", new.as_bytes());
+    window.click("Stage change");
+    assert!(window.notice().contains("differ in encoding"));
+    assert_eq!(window.staged("", "a.txt"), cyrillic(&edited));
+}
+
+#[test]
+fn a_new_and_a_deleted_file_are_added_and_removed_as_a_whole() {
+    let files = [("old.txt", "one\r\ntwo\r\n", "one\r\ntwo\r\n")];
+    let mut window = Window::changed("whole", &files);
+    std::fs::remove_file(window.path("old.txt")).unwrap();
+    window.put("new.txt", b"fresh\n");
+    let staged = |window: &mut Window| window.git(&["diff", "--cached", "--name-status"]);
+    window.act(Act::ShowChange("new.txt".into()));
+    window.click("Stage change");
+    assert_eq!(staged(&mut window), "A\tnew.txt");
+    window.act(Act::ShowStaged("new.txt".into()));
+    window.click("Unstage change");
+    assert_eq!(staged(&mut window), "");
+    window.act(Act::ShowChange("old.txt".into()));
+    window.click("Stage change");
+    assert_eq!(staged(&mut window), "D\told.txt");
+    window.act(Act::ShowStaged("old.txt".into()));
+    window.click("Unstage change");
+    assert_eq!(staged(&mut window), "");
+    window.act(Act::ShowChange("old.txt".into()));
+    window.click("Revert change");
+    assert_eq!(window.file("old.txt"), "one\r\ntwo\r\n");
+}
+
+#[test]
+fn a_comparison_stages_into_its_own_repository() {
+    let files = [("one/a.txt", "a\n"), ("two/a.txt", "a\n")];
+    let mut window = Window::plain("own-repository", &files);
+    for name in ["one", "two"] {
+        let folder = window.path(name);
+        make_repository(&folder);
+        git(&folder, &["add", "."]);
+        git(&folder, &["commit", "--quiet", "--message", "One"]);
+        std::fs::write(folder.join("a.txt"), "b\n").unwrap();
+    }
+    window.update(|this, _, cx| this.find_repositories(cx));
+    window.wait(500);
+    window.act(Act::ShowChange("a.txt".into()));
+    window.update(|this, _, cx| this.turn_to(1, cx));
+    window.click("Stage change");
+    assert_eq!(window.staged("one", "a.txt"), b"b\n");
+    assert_eq!(window.staged("two", "a.txt"), b"a\n");
+}
+
+#[test]
+fn lines_selected_over_both_sides_of_the_inline_view_are_staged() {
+    let files = [("a.txt", "a\nb\nc\n", "a\nB\nc\n")];
+    let mut window = Window::changed("inline-selection", &files);
+    window.act(Act::ShowChange("a.txt".into()));
+    window.click("diff.inline");
+    let from_removed_to_added =
+        DiffLineRange::new("a.txt", DiffSide::Original, 2, 2).with_end_side(DiffSide::Modified);
+    window.selects(from_removed_to_added);
+    window.click("Stage lines");
+    assert_eq!(window.staged("", "a.txt"), b"a\nB\nc\n");
+}
+
+#[test]
+fn lines_ended_by_a_lone_return_are_not_taken_apart() {
+    let files = [("a.log", "x\ry\nz\n", "x\ry\nZ\n")];
+    let mut window = Window::changed("lone-return", &files);
+    window.act(Act::ShowChange("a.log".into()));
+    window.click("Stage change");
+    assert!(window.notice().contains("can't be told apart"));
+    window.click("Revert change");
+    assert_eq!(window.file("a.log"), "x\ry\nZ\n");
 }

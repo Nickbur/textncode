@@ -88,7 +88,13 @@ impl Workbench {
         cx: &mut Context<Self>,
     ) {
         let folder = path.parent().unwrap_or(path);
-        let entries = tree::entries(folder, false, TreeOrder::Name);
+        let root = self
+            .project
+            .as_ref()
+            .map(|project| project.folder.as_path())
+            .filter(|root| folder.starts_with(root))
+            .unwrap_or(folder);
+        let entries = tree::entries(root, folder, false, TreeOrder::Name);
         let act = |entry: &tree::Entry| {
             if entry.folder {
                 Act::ShowInTree(entry.path.clone())

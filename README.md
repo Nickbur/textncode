@@ -170,6 +170,20 @@ formatting, the wording, Clippy's warnings, the licenses of the dependencies and
 release binary. A debug build (`cargo run`) is a separate app, textncode-dev, with its own data folder, so it never
 touches an installed text\ncode.
 
+## Code signing policy
+
+Free code signing provided by [SignPath.io](https://about.signpath.io), certificate by
+[SignPath Foundation](https://signpath.org).
+
+- Committers and reviewers: [Mykola Burakov](https://github.com/Nickbur)
+- Approvers: [Mykola Burakov](https://github.com/Nickbur)
+
+SignPath signs the Windows program `textncode.exe` and its installer `textncode-win-x64.exe`, built from the source code
+of this repository by [`release.yml`](.github/workflows/release.yml) on GitHub's servers. I approve each signing request
+by hand. A release signed this way says so on its release page.
+
+Privacy: text\ncode has no telemetry. What it sends over the network, and when, is listed under [Your data](#your-data).
+
 ## License
 
 text\ncode is dual-licensed under [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE), at your option.

@@ -7,6 +7,7 @@
 
 use super::changes::CommitForm;
 use super::tabs::{Content, Tab};
+use super::working::Busy;
 use super::{Section, Workbench, config};
 use crate::files::disk::Kept;
 use crate::files::nesting::Nesting;
@@ -486,6 +487,9 @@ impl Workbench {
         for (index, one) in asked.into_iter().enumerate() {
             turns[index % AT_ONCE].push(one);
         }
+        for (git, _) in turns.iter().flatten() {
+            self.begin_busy(Busy::Reading, &git.root, cx);
+        }
         for turn in turns.into_iter().filter(|turn| !turn.is_empty()) {
             cx.spawn(async move |this, cx| {
                 for (git, number) in turn {
@@ -496,10 +500,11 @@ impl Workbench {
                             (status, Refs::read(&git).unwrap_or_default())
                         })
                         .await;
-                    if this
-                        .update(cx, |this, cx| this.seen(&root, number, seen, cx))
-                        .is_err()
-                    {
+                    let seen = this.update(cx, |this, cx| {
+                        this.end_busy(Busy::Reading, &root, cx);
+                        this.seen(&root, number, seen, cx);
+                    });
+                    if seen.is_err() {
                         return;
                     }
                 }
@@ -692,11 +697,27 @@ impl Workbench {
         done: impl FnOnce(&mut Self, &mut Context<Self>) + 'static,
         cx: &mut Context<Self>,
     ) {
+        self.change_as(label, false, work, done, cx);
+    }
+
+    /// The same, and with `remote` the work talks to a server: the sync
+    /// buttons of the repository turn meanwhile.
+    pub(super) fn change_as(
+        &mut self,
+        label: Option<&'static str>,
+        remote: bool,
+        work: impl FnOnce(&Git) -> git::Result<String> + Send + 'static,
+        done: impl FnOnce(&mut Self, &mut Context<Self>) + 'static,
+        cx: &mut Context<Self>,
+    ) {
         let Some(git) = self.repository().cloned() else {
             return;
         };
         if self.is_git_waiting(&git.root, cx) {
             return;
+        }
+        if remote {
+            self.begin_busy(Busy::Remote, &git.root, cx);
         }
         let several = self.repositories().len() > 1;
         let job = label.map(|label| {
@@ -718,6 +739,9 @@ impl Workbench {
         cx.spawn(async move |this, cx| {
             let (result, clash) = working.await;
             let _ = this.update(cx, |this, cx| {
+                if remote {
+                    this.end_busy(Busy::Remote, &root, cx);
+                }
                 let stopped = job.is_some_and(|job| {
                     this.done_working(&job, cx);
                     job.is_stopped()

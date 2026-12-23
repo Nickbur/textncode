@@ -3,6 +3,7 @@
 use super::act::Act;
 use super::command::Cmd;
 use super::dialogs::{Dialog, Leave};
+use super::list_keys;
 use super::palette::Offer;
 use super::settings_window::{self, Page};
 use super::tabs::Content;
@@ -126,6 +127,11 @@ impl Workbench {
             cmd,
             Cmd::Tree(_) | Cmd::DeleteFiles | Cmd::DeleteFilesForGood | Cmd::RenameInTree
         );
+        if matches!(cmd, Cmd::Tree(_) | Cmd::SelectAll)
+            && let Some(keys) = self.list_with_keys(window)
+        {
+            return self.list_command(keys, cmd, window, cx);
+        }
         if own || shared && self.tree_has_keys(window) {
             return self.tree_command(cmd, window, cx);
         }
@@ -406,6 +412,16 @@ impl Workbench {
             self.close_find(window, cx);
         } else if self.shows_choice() {
             self.tree.choice.end();
+            cx.notify();
+        } else if !self.changes.chosen.is_empty() && self.changes_keys.is_focused(window) {
+            self.changes.chosen.clear();
+            cx.notify();
+        } else if let Some(list_keys::Keys::Folders(id)) = self.list_with_keys(window)
+            && self.folders(id).is_some_and(|tab| !tab.choice.is_empty())
+        {
+            if let Some(tab) = self.folders_mut(id) {
+                tab.choice.end();
+            }
             cx.notify();
         } else if self.forget_cut(window, cx) {
         } else if self

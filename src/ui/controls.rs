@@ -75,6 +75,17 @@ pub fn icon_button(
     tip: impl Into<SharedString>,
     cx: &App,
 ) -> Stateful<Div> {
+    let icon = drawing(name, 16., hsla(palette(cx).muted));
+    icon_button_with(id, icon, tip, cx)
+}
+
+/// The same with an icon of its own, such as one that turns.
+pub fn icon_button_with(
+    id: impl Into<SharedString>,
+    icon: impl IntoElement,
+    tip: impl Into<SharedString>,
+    cx: &App,
+) -> Stateful<Div> {
     let p = palette(cx);
     let id: SharedString = id.into();
     let tip: SharedString = tip.into();
@@ -91,7 +102,16 @@ pub fn icon_button(
         .hover(move |style| style.bg(p.hover()))
         .active(move |style| style.bg(p.chosen()))
         .tooltip(hint(tip))
-        .child(drawing(name, 16., hsla(p.muted)))
+        .child(icon)
+}
+
+/// The frame of the row that the keys of a list are about.
+pub fn row_frame(cx: &App) -> Div {
+    div()
+        .absolute()
+        .inset_0()
+        .border_1()
+        .border_color(hsla(palette(cx).accent).opacity(0.7))
 }
 
 /// The same for a command.

@@ -161,11 +161,20 @@ impl Shelf {
     }
 
     fn settle(&mut self, is_new: bool, now: i64) -> bool {
+        self.expire(now);
         if is_new {
-            self.make_room(now, ROOM);
             self.write_index();
         }
         is_new
+    }
+
+    /// The two weeks end also while nothing new is written.
+    fn expire(&mut self, now: i64) {
+        let before = self.all().count();
+        self.make_room(now, ROOM);
+        if self.all().count() != before {
+            self.write_index();
+        }
     }
 
     /// Old copies go, and the oldest ones when there are too many.
@@ -198,8 +207,10 @@ impl Shelf {
 
     /// The copies of a file, the newest first. One that is just what the file
     /// holds now is no earlier version.
-    pub fn of(&mut self, path: &Path) -> Vec<Earlier> {
-        self.read_index();
+    pub fn of(&mut self, path: &Path, now: i64) -> Vec<Earlier> {
+        if self.read_index() {
+            self.expire(now);
+        }
         let mut copies = self.files.get(path).cloned().unwrap_or_default();
         let is_now = copies.last().is_some_and(|last| {
             Stamp::of(path).is_some_and(|stamp| stamp.size == last.size)
@@ -295,7 +306,7 @@ mod tests {
         }
 
         fn texts(&mut self) -> Vec<String> {
-            let copies = self.shelf.of(&self.file());
+            let copies = self.shelf.of(&self.file(), NOON);
             copies
                 .iter()
                 .map(|copy| String::from_utf8(self.shelf.read(copy.number).unwrap()).unwrap())
@@ -372,6 +383,21 @@ mod tests {
     }
 
     #[test]
+    fn two_weeks_end_without_a_new_copy() {
+        let mut place = Place::new("earlier-expired");
+        place.write("one", NOON);
+        place.write("two", NOON + 100);
+        let (file, later) = (place.file(), NOON + TWO_WEEKS + 50);
+        assert!(place.shelf.of(&file, later).is_empty(), "one is too old");
+        assert!(!place.shelf.copy(1).exists() && place.shelf.copy(2).exists());
+        // Looking at a file that was not written ends them as well.
+        place.again();
+        assert!(!place.shelf.look(&[], later + 100));
+        assert_eq!(place.shelf.size(), 0);
+        assert!(!place.shelf.copy(2).exists());
+    }
+
+    #[test]
     fn copies_follow_a_file_that_moves() {
         let mut place = Place::new("earlier-moved");
         place.write("one", NOON);
@@ -381,7 +407,7 @@ mod tests {
         assert_eq!(place.texts(), ["one"]);
         place.shelf.moved(&old, &new);
         assert!(place.texts().is_empty());
-        assert_eq!(place.shelf.of(&new.join("tide.rs")).len(), 2);
+        assert_eq!(place.shelf.of(&new.join("tide.rs"), NOON + 1).len(), 2);
         place
             .shelf
             .moved(&new.join("tide.rs"), &old.join("tide.rs"));

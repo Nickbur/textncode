@@ -7,7 +7,6 @@ use super::files::Saving;
 use super::huge_editor::{HugeEditor, HugeEvent, Step};
 use super::huge_find::Hunt;
 use super::moves::Paragraph;
-use super::restore::typed_in;
 use super::text_tab::{Trouble, indentation};
 use super::{Workbench, config};
 use crate::files::disk::{self, Stamp};
@@ -16,7 +15,7 @@ use crate::huge::document::{Document, Selection, Text};
 use crate::huge::save::{self, Failure};
 use crate::huge::source::Original;
 use crate::huge::typing::Habits;
-use crate::journal::Entry;
+use crate::journal::{self, Base, Entry};
 use crate::keeping::Unsaved;
 use crate::session::Tab;
 use crate::text::editorconfig::Rules;
@@ -60,6 +59,7 @@ enum Wanted {
 struct Waiting {
     /// The name of their file, which stays until they are in the text.
     name: String,
+    base: Base,
     entries: Vec<Entry>,
 }
 
@@ -75,6 +75,9 @@ pub(crate) struct HugeTab {
     pub language: &'static Language,
     /// The file as it was when it was looked at last.
     pub stamp: Stamp,
+    /// The file as it is now, while it is looked at in the background; `stamp`
+    /// takes it once that is done, so a save meanwhile still sees the change.
+    looking_at: Option<Stamp>,
     pub read_only: bool,
     pub trouble: Option<Trouble>,
     pub dirty: bool,
@@ -181,6 +184,7 @@ impl HugeTab {
             saved_format: packed.saved_format,
             language: packed.language,
             stamp: packed.stamp,
+            looking_at: None,
             read_only: packed.read_only,
             trouble: packed.trouble,
             dirty,
@@ -270,7 +274,9 @@ impl HugeTab {
             modified: self.stamp.modified,
             selection: (selection.start as usize, selection.end as usize),
             top,
-            encoding: self.format.charset.name().to_string(),
+            encoding: self.saved_format.charset.name().to_string(),
+            save_encoding: (self.format.charset != self.saved_format.charset)
+                .then(|| self.format.charset.name().to_string()),
             mark: self.format.mark,
             ending: self.format.ending,
             language: Some(self.language.name.to_string()),
@@ -287,15 +293,19 @@ impl HugeTab {
 
     /// Put these changes in once the file is looked through. Until then nothing
     /// else can be changed.
-    pub fn wait_for(&mut self, kept: &Tab, entries: Vec<Entry>, cx: &mut App) {
+    pub fn wait_for(&mut self, kept: &Tab, base: Base, entries: Vec<Entry>, cx: &mut App) {
         let (start, end) = (kept.selection.0 as u64, kept.selection.1 as u64);
         self.wanted = Some(Wanted::Offsets(start..end, kept.top));
         self.waiting = Some(Arc::new(Waiting {
             name: kept.unsaved.clone().unwrap_or_default(),
+            base,
             entries,
         }));
         self.format.ending = kept.ending;
         self.format.mark = kept.mark;
+        if let Some(charset) = kept.save_encoding.as_deref().and_then(Charset::named) {
+            self.format.charset = charset;
+        }
         self.dirty = true;
         self.editor.update(cx, |editor, _| editor.is_locked = true);
     }
@@ -303,7 +313,7 @@ impl HugeTab {
     /// Everything that was typed, in the order of the text.
     fn typed(&self, cx: &App) -> String {
         match &self.waiting {
-            Some(waiting) => typed_in(&waiting.entries),
+            Some(waiting) => journal::typed(waiting.base, &waiting.entries),
             None => self.editor.read(cx).document.typed(),
         }
     }
@@ -527,10 +537,11 @@ impl Workbench {
             cx.notify();
         }
         // While the file is read or written it is looked at again afterwards.
-        if now == huge.stamp || huge.busy.is_some() || huge.reading(cx).is_some() {
+        let is_known = now == huge.stamp || huge.looking_at == Some(now);
+        if is_known || huge.busy.is_some() || huge.reading(cx).is_some() {
             return;
         }
-        huge.stamp = now;
+        huge.looking_at = Some(now);
         let original = huge.original(cx);
         let (charset, dirty) = (huge.saved_format.charset, huge.dirty);
         let line = huge.place(cx).line;
@@ -541,7 +552,7 @@ impl Workbench {
         cx.spawn(async move |this, cx| {
             let found = looking.await;
             let _ = this.update(cx, |this, cx| {
-                this.changed_outside(id, &original, found, cx)
+                this.changed_outside(id, &original, now, found, cx)
             });
         })
         .detach();
@@ -551,12 +562,14 @@ impl Workbench {
         &mut self,
         id: u64,
         original: &Arc<Original>,
+        now: Stamp,
         found: std::io::Result<Outside>,
         cx: &mut Context<Self>,
     ) {
         let Some(huge) = self.huge_tab_mut(id) else {
             return;
         };
+        huge.looking_at = None;
         if !Arc::ptr_eq(&huge.original(cx), original) {
             return;
         }
@@ -570,8 +583,14 @@ impl Workbench {
                 self.read_rest(id, cx);
             }
             Ok(Outside::Another(new)) if !huge.dirty => self.take_file(id, new, cx),
-            Ok(Outside::Overwritten) => huge.trouble = Some(Trouble::Overwritten),
-            Ok(_) => huge.trouble = Some(Trouble::ChangedOnDisk),
+            Ok(Outside::Overwritten) => {
+                huge.stamp = now;
+                huge.trouble = Some(Trouble::Overwritten);
+            }
+            Ok(_) => {
+                huge.stamp = now;
+                huge.trouble = Some(Trouble::ChangedOnDisk);
+            }
             Err(e) => {
                 log::warn!("cannot read a large file again: {e}");
                 // The other program may still hold it; it is tried again.

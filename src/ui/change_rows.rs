@@ -6,17 +6,20 @@ use super::changes::{Fold, List, Row};
 use super::command::{Cmd, Do};
 use super::commit::{How, Offers, offers, sync_hint, too_long};
 use super::controls::{
-    button, change_letter, drawing, file_icon, folder_icon, hint, icon_button, inactive,
-    text_button,
+    button, change_colour, change_letter, drawing, file_icon, folder_icon, hint, icon_button,
+    inactive, row_frame, text_button,
 };
 use super::files_view::{SEARCH_HERE, TERMINAL_HERE};
+use super::list_keys::walks;
+use super::motion::{FoldArrow, fade_in, turning};
 use super::project::{Repository, under};
 use super::reviewing::{Stop, view_label, viewed_mark};
 use super::tabs::{BESIDE_BRANCH, Content, reveal_label};
 use super::theme::{CONTROL, hsla, palette, tabular_numbers, u};
+use super::working::Busy;
 use super::{Workbench, config};
 use crate::files::name_of;
-use crate::git::status::{Change, Entry, Status};
+use crate::git::status::{Change, Entry, Status, Tally};
 use crate::git::{Operation, Step};
 use gpui_kit::component::input::Textarea;
 use gpui_kit::component::native_menu::NativeMenu;
@@ -94,12 +97,9 @@ fn names_in(list: List, path: &str, status: &Status) -> Vec<String> {
         .collect()
 }
 
-pub(super) fn arrow(open: bool) -> &'static str {
-    if open {
-        "chevron-down"
-    } else {
-        "chevron-right"
-    }
+/// The arrow of a fold, which turns as it opens and closes.
+pub(super) fn arrow(open: bool, cx: &App) -> FoldArrow {
+    FoldArrow::new(drawing("chevron-right", 14., hsla(palette(cx).muted)), open)
 }
 
 /// The place in front of a file or a folder, with an arrow when something
@@ -107,17 +107,49 @@ pub(super) fn arrow(open: bool) -> &'static str {
 pub(super) fn arrow_place(open: Option<bool>, selector: String, cx: &App) -> Stateful<Div> {
     let place = div().id("arrow").size(u(14.)).flex_none();
     match open {
-        Some(open) => place.debug_selector(move || selector).child(drawing(
-            arrow(open),
-            14.,
-            hsla(palette(cx).muted),
-        )),
+        Some(open) => place
+            .debug_selector(move || selector)
+            .child(arrow(open, cx)),
         None => place,
     }
 }
 
 impl Workbench {
+    /// A row of the section; one that a fold brought just now fades in.
     pub(super) fn change_row(
+        &mut self,
+        row: Row,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let key = row.key();
+        let framed = self.changes_keys.is_focused(window) && self.changes.reached == Some(key);
+        let pressed = row.clone();
+        let view = self.change_row_view(row, window, cx);
+        // A click with Shift or Ctrl chooses files; any click gives the list
+        // the keys and the row the frame. It comes before the row's own.
+        let view = div()
+            .relative()
+            .w_full()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, event: &MouseDownEvent, window, cx| {
+                    if walks(&pressed) {
+                        this.press_change(&pressed, event.modifiers, window, cx);
+                    }
+                }),
+            )
+            .child(view)
+            .when(framed, |row| row.child(row_frame(cx)))
+            .into_any_element();
+        let fresh = self.changes.fresh.borrow().of(&key);
+        match fresh {
+            Some(number) => fade_in(div().w_full().child(view), number).into_any_element(),
+            None => view,
+        }
+    }
+
+    fn change_row_view(
         &mut self,
         row: Row,
         window: &mut Window,
@@ -187,6 +219,24 @@ impl Workbench {
         }
     }
 
+    /// Show a changed file: its diff, or the merge of a conflict.
+    pub(super) fn open_change(
+        &mut self,
+        index: usize,
+        list: List,
+        name: &str,
+        preview: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.aim(index, cx);
+        match list {
+            List::Conflicts => self.open_merge(name, window, cx),
+            List::Staged => self.show_change(name, true, preview, window, cx),
+            _ => self.show_change(name, false, preview, window, cx),
+        }
+    }
+
     /// The branch of a repository, with a star when something is changed.
     pub(super) fn branch_button(
         &self,
@@ -229,6 +279,41 @@ impl Workbench {
             .child(div().min_w_0().truncate().child(name))
     }
 
+    /// What changed in a repository, after its name: "(+2 -1 ~3)". A clean
+    /// one has nothing there, and a count of nothing is left out.
+    pub(super) fn tally_mark(&self, repository: &Repository, cx: &App) -> Option<Stateful<Div>> {
+        let tally = repository.status.as_ref()?.tally();
+        let parts = tally_parts(tally);
+        if parts.is_empty() {
+            return None;
+        }
+        let p = palette(cx);
+        let selector = format!("repository.tally.{}", repository.name);
+        let counts = parts
+            .into_iter()
+            .enumerate()
+            .map(|(at, (sign, count, change))| {
+                div()
+                    .when(at > 0, |part| part.ml(u(4.)))
+                    .text_color(change_colour(change, cx))
+                    .child(format!("{sign}{count}"))
+            });
+        Some(
+            div()
+                .id(SharedString::from(selector.clone()))
+                .debug_selector(move || selector)
+                .flex()
+                .flex_none()
+                .text_size(u(11.))
+                .font_features(tabular_numbers())
+                .text_color(hsla(p.muted))
+                .tooltip(hint(tally_words(tally)))
+                .child("(")
+                .children(counts)
+                .child(")"),
+        )
+    }
+
     pub(super) fn sync_button(
         &self,
         index: usize,
@@ -268,7 +353,11 @@ impl Workbench {
                     this.aim(index, cx);
                     this.act(Act::Sync, window, cx);
                 }))
-                .child(drawing(icon, 14., hsla(p.muted)))
+                .child(turning(
+                    drawing(icon, 14., hsla(p.muted)),
+                    "sync-turn",
+                    self.turns(Busy::Remote, &repository.git.root),
+                ))
                 .children(distance(status.behind, status.ahead, hsla(p.muted))),
         )
     }
@@ -318,7 +407,7 @@ impl Workbench {
                     this.repository_menu(event.position, window, cx);
                 }),
             )
-            .child(drawing(arrow(open), 14., hsla(p.muted)))
+            .child(arrow(open, cx))
             .child(drawing("repository", 14., hsla(p.muted)))
             .child(
                 div()
@@ -365,6 +454,8 @@ impl Workbench {
             Offers::Publish => ("Publish branch", "cloud", true),
         };
         let is_sync = offer == Offers::Sync;
+        let turns = !matches!(offer, Offers::Commit { .. })
+            && self.turns(Busy::Remote, &repository.git.root);
         let name = repository.name.clone();
         let ink = hsla(if ready { p.button_fg } else { p.muted });
         let selector = format!("git.button.{name}");
@@ -391,7 +482,7 @@ impl Workbench {
                     Offers::Sync | Offers::Publish => this.act(Act::Sync, window, cx),
                 }
             }))
-            .child(drawing(icon, 14., ink))
+            .child(turning(drawing(icon, 14., ink), "git-button-turn", turns))
             .child(label)
             .when(is_sync, |button| {
                 button.children(distance(status.behind, status.ahead, ink))
@@ -608,7 +699,7 @@ impl Workbench {
             .hover(move |style| style.bg(p.hover()))
             .cursor_pointer()
             .on_click(cx.listener(move |this, _, _, cx| this.fold(fold.clone(), cx)))
-            .child(drawing(arrow(open), 14., hsla(p.muted)))
+            .child(arrow(open, cx))
             .child(div().flex_1().min_w_0().truncate().child(list.title()))
             .children(buttons)
             .child(
@@ -666,7 +757,7 @@ impl Workbench {
                     this.changed_folder_menu(list, &path, event.position, window, cx);
                 })
             })
-            .child(drawing(arrow(open), 14., hsla(p.muted)))
+            .child(arrow(open, cx))
             .child(folder_icon(&name_of(Path::new(path)), open, cx))
             .child(
                 div()
@@ -700,6 +791,9 @@ impl Workbench {
             }
             _ => false,
         };
+        // The choice is marked; without one, the file the diff shows.
+        let chosen = self.changes.chosen.contains(&(index, list, name.clone()));
+        let marked = chosen || shown && self.changes.chosen.is_empty();
         let tip = match &entry.old_name {
             Some(old) => format!("{}: {old} to {name}", entry.change.word()),
             None => format!("{}: {name}", entry.change.word()),
@@ -717,7 +811,7 @@ impl Workbench {
             .opacity(0.)
             .group_hover(group.clone(), |style| style.opacity(1.))
             .when(entry.change != Change::Deleted, |row| row.child(open))
-            .child(self.row_buttons(index, list, &name, vec![name.clone()], cx));
+            .child(self.row_buttons(index, list, &name, self.files_for(index, list, &name), cx));
         let is_viewed =
             list != List::Conflicts && repository.reviewed.has(list == List::Staged, &name);
         let left = if as_tree { 29. } else { 17. };
@@ -740,19 +834,24 @@ impl Workbench {
             .flex()
             .items_center()
             .gap(u(5.))
-            .when(shown, |row| row.bg(p.chosen()))
-            .when(!shown, |row| row.hover(move |style| style.bg(p.hover())))
+            .when(marked, |row| row.bg(p.chosen()))
+            .when(!marked, |row| row.hover(move |style| style.bg(p.hover())))
             .tooltip(hint(tip))
             .cursor_pointer()
             .on_click(cx.listener({
                 let name = name.clone();
                 move |this, event: &ClickEvent, window, cx| {
+                    // With Shift or Ctrl the click only chooses.
+                    let with = event.modifiers();
+                    if with.shift || with.secondary(cx) {
+                        return;
+                    }
+                    this.changes.chosen.clear();
                     let preview = event.click_count() < 2;
-                    this.aim(index, cx);
-                    match list {
-                        List::Conflicts => this.open_merge(&name, window, cx),
-                        List::Staged => this.show_change(&name, true, preview, window, cx),
-                        _ => this.show_change(&name, false, preview, window, cx),
+                    this.open_change(index, list, &name, preview, window, cx);
+                    // A preview leaves the keys in the list, as the tree does.
+                    if preview {
+                        this.give_keys_to_changes(window, cx);
                     }
                 }
             }))
@@ -761,7 +860,13 @@ impl Workbench {
                 cx.listener(move |this, event: &MouseDownEvent, window, cx| {
                     cx.stop_propagation();
                     this.aim(index, cx);
-                    this.change_menu(list, &name, event.position, window, cx);
+                    match this.files_for(index, list, &name).as_slice() {
+                        [_] => this.change_menu(list, &name, event.position, window, cx),
+                        several => {
+                            let names = several.to_vec();
+                            this.chosen_menu(list, names, event.position, window, cx);
+                        }
+                    }
                 }),
             )
             .child(arrow)
@@ -853,6 +958,26 @@ impl Workbench {
         menu.show(at, window, cx);
     }
 
+    /// The menu of several chosen files of one list: what their folder offers.
+    fn chosen_menu(
+        &self,
+        list: List,
+        names: Vec<String>,
+        at: Point<Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let act = |act: Act| Box::new(Do(act));
+        let count = names.len();
+        let menu = folder_acts(list, "", &names)
+            .into_iter()
+            .filter(|(_, what)| !matches!(what, Act::Ignore(_)))
+            .fold(NativeMenu::new(), |menu, (label, what)| {
+                menu.menu(format!("{label} {count} files"), act(what))
+            });
+        self.view_item(menu, list, &names).show(at, window, cx);
+    }
+
     fn change_menu(
         &self,
         list: List,
@@ -932,11 +1057,69 @@ fn message_row(repository: &Repository, window: &Window, cx: &App) -> Div {
         }))
 }
 
+/// The counts of a tally that are not nothing, with their sign and the change
+/// whose colour they take.
+fn tally_parts(tally: Tally) -> Vec<(char, usize, Change)> {
+    [
+        ('+', tally.added, Change::Added),
+        ('-', tally.deleted, Change::Deleted),
+        ('~', tally.changed, Change::Modified),
+    ]
+    .into_iter()
+    .filter(|(_, count, _)| *count > 0)
+    .collect()
+}
+
+/// "2 new, 1 deleted and 3 changed files".
+fn tally_words(tally: Tally) -> String {
+    let said: Vec<String> = [
+        (tally.added, "new"),
+        (tally.deleted, "deleted"),
+        (tally.changed, "changed"),
+    ]
+    .into_iter()
+    .filter(|(count, _)| *count > 0)
+    .map(|(count, word)| format!("{count} {word}"))
+    .collect();
+    let total = tally.added + tally.deleted + tally.changed;
+    let files = if total == 1 { "file" } else { "files" };
+    match said.split_last() {
+        Some((last, [])) => format!("{last} {files}"),
+        Some((last, rest)) => format!("{} and {last} {files}", rest.join(", ")),
+        None => String::new(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     // The glob of GPUI brings a `test` of its own along.
     use std::prelude::v1::test;
+
+    #[test]
+    fn a_tally_says_only_what_there_is() {
+        let tally = |added, deleted, changed| Tally {
+            added,
+            deleted,
+            changed,
+        };
+        let signs = |tally| {
+            tally_parts(tally)
+                .into_iter()
+                .map(|(sign, count, _)| format!("{sign}{count}"))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(signs(tally(2, 1, 3)), ["+2", "-1", "~3"]);
+        assert_eq!(signs(tally(0, 0, 4)), ["~4"]);
+        assert!(signs(tally(0, 0, 0)).is_empty());
+        assert_eq!(
+            tally_words(tally(2, 1, 3)),
+            "2 new, 1 deleted and 3 changed files"
+        );
+        assert_eq!(tally_words(tally(1, 0, 0)), "1 new file");
+        assert_eq!(tally_words(tally(0, 1, 1)), "1 deleted and 1 changed files");
+        assert_eq!(tally_words(tally(0, 0, 0)), "");
+    }
 
     #[test]
     fn a_folder_offers_what_its_files_do() {

@@ -42,9 +42,17 @@ pub(super) enum Done {
 /// Undoing goes back this far.
 const KEPT: usize = 50;
 
-/// The row a step goes to from `at`.
-fn next_row(rows: &[Row], at: Option<usize>, step: TreeStep) -> Option<usize> {
-    let last = rows.len().checked_sub(1)?;
+/// Whether one name is the other in other letters, on a volume that reads both
+/// as the same file.
+fn is_only_recased(from: &Path, to: &Path) -> bool {
+    let lower = |path: &Path| path.to_string_lossy().to_lowercase();
+    lower(from) == lower(to) && same_file::is_same_file(from, to).unwrap_or(false)
+}
+
+/// The row a step goes to from `at`, in a list whose rows stand this deep:
+/// the tree, and the other lists the same keys go through.
+pub(super) fn next_row(depths: &[usize], at: Option<usize>, step: TreeStep) -> Option<usize> {
+    let last = depths.len().checked_sub(1)?;
     let going_up = matches!(step, TreeStep::Up | TreeStep::ChooseUp);
     let going_down = matches!(step, TreeStep::Down | TreeStep::ChooseDown);
     match at {
@@ -55,11 +63,11 @@ fn next_row(rows: &[Row], at: Option<usize>, step: TreeStep) -> Option<usize> {
         Some(at) if going_up => Some(at.saturating_sub(1)),
         Some(at) if going_down => Some((at + 1).min(last)),
         Some(at) if step == TreeStep::Close => {
-            let depth = rows[at].depth;
-            (0..at).rev().find(|above| rows[*above].depth < depth)
+            let depth = depths[at];
+            (0..at).rev().find(|above| depths[*above] < depth)
         }
         Some(at) if step == TreeStep::Open => {
-            let inside = at < last && rows[at + 1].depth > rows[at].depth;
+            let inside = at < last && depths[at + 1] > depths[at];
             inside.then_some(at + 1)
         }
         _ => None,
@@ -200,7 +208,8 @@ impl Workbench {
                 return;
             }
         }
-        let Some(to) = next_row(&rows, at, step) else {
+        let depths: Vec<usize> = rows.iter().map(|row| row.depth).collect();
+        let Some(to) = next_row(&depths, at, step) else {
             return;
         };
         let path = rows[to].path.clone();
@@ -253,7 +262,7 @@ impl Workbench {
     fn move_back(&mut self, moved: Vec<(PathBuf, PathBuf)>, cx: &mut Context<Self>) {
         let (mut back, mut stays, mut refused) = (Vec::new(), Vec::new(), Vec::new());
         for (from, to) in moved.into_iter().rev() {
-            let is_free = std::fs::symlink_metadata(&from).is_err();
+            let is_free = std::fs::symlink_metadata(&from).is_err() || is_only_recased(&from, &to);
             if !is_free || std::fs::symlink_metadata(&to).is_err() {
                 stays.push(to);
                 continue;
@@ -306,7 +315,8 @@ mod tests {
         tree.toggle(&folder.0.join("docs"));
         // docs, old, map.md, a.rs
         let rows = tree.rows();
-        let step = |at, step| next_row(&rows, at, step);
+        let depths: Vec<usize> = rows.iter().map(|row| row.depth).collect();
+        let step = |at, step| next_row(&depths, at, step);
         assert_eq!(step(None, TreeStep::Down), Some(0));
         assert_eq!(step(None, TreeStep::ChooseUp), Some(3));
         assert_eq!(step(Some(0), TreeStep::Up), Some(0));

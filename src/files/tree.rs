@@ -5,6 +5,7 @@ use super::nesting::{Nested, Nesting};
 use super::{name_of, relative};
 use crate::settings::TreeOrder;
 use ignore::WalkBuilder;
+use ignore::gitignore::{Gitignore, GitignoreBuilder};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
@@ -59,7 +60,7 @@ impl Tree {
     }
 
     fn read(&mut self, folder: &Path) {
-        let entries = entries(folder, self.show_ignored, self.order);
+        let entries = entries(&self.root, folder, self.show_ignored, self.order);
         self.read.insert(folder.to_path_buf(), entries);
     }
 
@@ -195,24 +196,34 @@ impl Tree {
     }
 }
 
-/// What a folder holds, folders first. `.git` is never shown.
-pub fn entries(folder: &Path, show_ignored: bool, order: TreeOrder) -> Vec<Entry> {
+/// What a folder of the project in `root` holds, folders first. `.git` is
+/// never shown. What is ignored follows [`walker`].
+pub fn entries(root: &Path, folder: &Path, show_ignored: bool, order: TreeOrder) -> Vec<Entry> {
+    let is_in_repository = in_repository(root);
     let kept: HashSet<PathBuf> = WalkBuilder::new(folder)
         // A project that is not under git yet has its `.gitignore` already.
         .require_git(false)
+        .parents(is_in_repository)
         .max_depth(Some(1))
         .hidden(false)
         .build()
         .flatten()
         .map(ignore::DirEntry::into_path)
         .collect();
+    // Outside a repository those of the project above this folder still count.
+    let above = if is_in_repository {
+        Vec::new()
+    } else {
+        ignores_between(root, folder)
+    };
     let mut entries: Vec<Entry> = std::fs::read_dir(folder)
         .into_iter()
         .flatten()
         .flatten()
         .map(|entry| Entry {
             folder: entry.path().is_dir(),
-            ignored: !kept.contains(&entry.path()),
+            ignored: !kept.contains(&entry.path())
+                || is_ignored_above(&above, &entry.path(), entry.path().is_dir()),
             link: entry
                 .file_type()
                 .is_ok_and(|kind| kind.is_symlink())
@@ -239,11 +250,41 @@ pub fn entries(folder: &Path, show_ignored: bool, order: TreeOrder) -> Vec<Entry
     entries
 }
 
+/// The `.gitignore` files from the folder above `folder` up to `root`, the
+/// nearest first.
+fn ignores_between(root: &Path, folder: &Path) -> Vec<Gitignore> {
+    folder
+        .ancestors()
+        .skip(1)
+        .take_while(|above| above.starts_with(root))
+        .filter_map(|above| {
+            let file = above.join(".gitignore");
+            let mut rules = GitignoreBuilder::new(above);
+            (file.is_file() && rules.add(&file).is_none())
+                .then(|| rules.build().ok())
+                .flatten()
+        })
+        .collect()
+}
+
+/// The nearest file that speaks of a path decides.
+fn is_ignored_above(ignores: &[Gitignore], path: &Path, is_dir: bool) -> bool {
+    ignores
+        .iter()
+        .map(|rules| rules.matched_path_or_any_parents(path, is_dir))
+        .find(|found| !found.is_none())
+        .is_some_and(|found| found.is_ignore())
+}
+
+fn in_repository(root: &Path) -> bool {
+    root.ancestors().any(|folder| folder.join(".git").exists())
+}
+
 /// Everything in a project but what `.gitignore` leaves out. That of a folder
 /// above counts only inside a repository: many people have one in their home
 /// folder that is about something else.
 pub fn walker(root: &Path) -> WalkBuilder {
-    let is_in_repository = root.ancestors().any(|folder| folder.join(".git").exists());
+    let is_in_repository = in_repository(root);
     let mut walker = WalkBuilder::new(root);
     walker
         .require_git(false)
@@ -287,11 +328,14 @@ pub fn check_name(folder: &Path, name: &str, keeps: Option<&Path>) -> Result<Pat
     let path = name
         .split(['/', '\\'])
         .fold(folder.to_path_buf(), |path, part| path.join(part));
-    // Only the case of a name changes on a volume that takes both for one.
+    // Only the case of a name changes on a volume that takes both for one. A
+    // volume that tells them apart may hold another file under the new name.
     let same = keeps.is_some_and(|old| {
         old.to_string_lossy().to_lowercase() == path.to_string_lossy().to_lowercase()
+            && same_file::is_same_file(old, &path).unwrap_or(false)
     });
-    if path.exists() && !same {
+    // A link whose target is gone is taken as well.
+    if path.symlink_metadata().is_ok() && !same {
         return Err(NameError::Taken);
     }
     Ok(path)
@@ -357,7 +401,7 @@ mod tests {
             file.unwrap().set_modified(old).unwrap();
         }
         let names = |order: TreeOrder| -> Vec<String> {
-            entries(&folder.0, true, order)
+            entries(&folder.0, &folder.0, true, order)
                 .iter()
                 .map(|entry| name_of(&entry.path))
                 .collect()
@@ -393,7 +437,7 @@ mod tests {
                 .unwrap();
             assert!(made.status.success());
         }
-        let found = entries(&folder.0, true, TreeOrder::Name);
+        let found = entries(&folder.0, &folder.0, true, TreeOrder::Name);
         let link = found
             .iter()
             .find(|entry| name_of(&entry.path) == "link")
@@ -402,6 +446,25 @@ mod tests {
         assert_eq!(link.link.as_deref().map(name_of), Some("docs".into()));
         assert_eq!(target.file_name(), link.link.as_ref().unwrap().file_name());
         assert!(found.iter().any(|entry| entry.link.is_none()));
+    }
+
+    #[test]
+    fn a_gitignore_above_the_project_counts_only_in_a_repository() {
+        let above = Folder::new("tree-above");
+        above.write(".gitignore", "*\n");
+        above.write("project/.gitignore", "*.log\n");
+        above.write("project/src/main.rs", "");
+        above.write("project/src/build.log", "");
+        let root = above.0.join("project");
+        let ignored = |folder: &Path| -> Vec<String> {
+            let found = entries(&root, folder, true, TreeOrder::Name);
+            let found = found.into_iter().filter(|entry| entry.ignored);
+            found.map(|entry| name_of(&entry.path)).collect()
+        };
+        assert!(ignored(&root).is_empty(), "{:?}", ignored(&root));
+        assert_eq!(ignored(&root.join("src")), ["build.log"]);
+        crate::testing::make_repository(&above.0);
+        assert_eq!(ignored(&root).len(), 2, "git leaves everything out here");
     }
 
     #[test]
@@ -440,7 +503,7 @@ mod tests {
         folder.write("app/target/big.bin", "");
         folder.write("app/main.rs", "");
         assert_eq!(files(&folder.0, 100), ["app/.gitignore", "app/main.rs"]);
-        let inside = entries(&folder.0.join("app"), true, TreeOrder::Name);
+        let inside = entries(&folder.0, &folder.0.join("app"), true, TreeOrder::Name);
         let ignored: Vec<_> = inside.iter().filter(|entry| entry.ignored).collect();
         assert_eq!((ignored.len(), ignored[0].folder), (1, true));
         // The list above says nothing about a project of its own.
@@ -517,5 +580,19 @@ mod tests {
         );
         let old = folder.0.join("README.md");
         assert!(check_name(&folder.0, "readme.md", Some(&old)).is_ok());
+        // Where the volume tells the case apart, the other file stays.
+        let (small, large) = (folder.write("x.txt", "x"), folder.0.join("X.txt"));
+        std::fs::write(&large, "X").unwrap();
+        let renamed = check_name(&folder.0, "X.txt", Some(&small));
+        if folder.read("x.txt") == "x" {
+            assert_eq!(renamed, Err(NameError::Taken));
+        } else {
+            assert_eq!(renamed, Ok(large));
+        }
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink("gone.txt", folder.0.join("link.txt")).unwrap();
+            assert_eq!(check("link.txt"), Err(NameError::Taken));
+        }
     }
 }

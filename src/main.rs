@@ -142,13 +142,24 @@ fn main() -> Result<()> {
         // There is no tray and nothing to do without a window.
         cx.set_quit_mode(QuitMode::LastWindowClosed);
         ui::config::install(data.clone(), cx);
+        ui::follow_system_motion(cx);
         #[cfg(debug_assertions)]
         if let Some(stage) = stage {
             stage.begin(cx);
+            cx.activate(true);
             return;
         }
+        // macOS ends the program past `receiving::quit` when it is quit from the
+        // Dock or at a logout; nothing can be asked then, but all is written.
+        cx.on_app_quit(|cx| {
+            receiving::write_down(cx);
+            async {}
+        })
+        .detach();
         receiving::expect(&paths, wait, cx);
         ui::restore_windows(paths, apart, comparing, cx);
+        // Started from a terminal, macOS leaves the program behind it.
+        cx.activate(true);
         if sandbox.is_none() {
             ui::updates::watch(cx);
         }
@@ -161,8 +172,13 @@ fn main() -> Result<()> {
 /// Do what other launches and Finder ask for, as long as the program runs.
 async fn listen(data: &Path, dropped: &Mutex<Vec<PathBuf>>, cx: &mut AsyncApp) {
     let mut is_quitting = false;
+    let mut holding = receiving::Holding::default();
     loop {
         cx.background_executor().timer(LOOK).await;
+        let is_reachable = cx.update(receiving::all_reachable);
+        if holding.waits(is_reachable, std::time::Instant::now()) {
+            continue;
+        }
         let mut wishes = instance::take(data);
         let paths = std::mem::take(&mut *dropped.lock().expect("no thread panics with it"));
         if !paths.is_empty() {

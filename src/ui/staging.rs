@@ -104,6 +104,8 @@ impl Workbench {
 
     /// A push that stands still at a third of the way.
     pub(crate) fn seem_to_push(&mut self, cx: &mut Context<Self>) {
+        let root = self.root();
+        self.begin_busy(super::working::Busy::Remote, &root, cx);
         let job = self.begin_working("Pushing", cx);
         job.begin(&["push"]);
         job.hear("Writing objects:  34% (34/100)\r");

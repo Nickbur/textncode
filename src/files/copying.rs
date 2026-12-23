@@ -210,7 +210,16 @@ impl Progress<'_> {
                     return Step::Made;
                 }
             };
-            for entry in entries.flatten() {
+            for entry in entries {
+                // A name the folder couldn't give is refused, so that a move
+                // keeps its source.
+                let entry = match entry {
+                    Ok(entry) => entry,
+                    Err(e) => {
+                        self.refuse(from, &e);
+                        continue;
+                    }
+                };
                 if self.copy(&entry.path(), &to.join(entry.file_name())) == Step::Stopped {
                     return Step::Stopped;
                 }

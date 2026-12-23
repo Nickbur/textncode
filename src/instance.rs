@@ -428,10 +428,10 @@ mod tests {
         let token = token(&folder.0).unwrap();
         assert!(token.exists() && token.to_string_lossy().ends_with(".waits"));
         // Nobody holds this name, so nobody shows the comparison.
-        wait_for("textncode-test-nobody-runs", &token, Duration::ZERO);
+        wait_for(&guard(&folder, "nobody-runs"), &token, Duration::ZERO);
         assert!(!token.exists());
         // The program runs: the wait ends when the tab is closed.
-        let id = "textncode-test-a-tab-closes";
+        let id = &guard(&folder, "a-tab-closes");
         let _running = SingleInstance::new(id).unwrap();
         let token = super::token(&folder.0).unwrap();
         let closing = token.clone();

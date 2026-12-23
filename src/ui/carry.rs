@@ -10,6 +10,7 @@ use super::tabs::Content;
 use super::text_tab::{Contents, TextTab};
 use super::versions::Subject;
 use super::{Workbench, frame, receiving, show_window};
+use crate::files::disk::{Stamp, WHOLE};
 use crate::keeping::Unsaved;
 use crate::session::{self, Found, Store};
 use gpui_kit::*;
@@ -244,6 +245,20 @@ impl Workbench {
         cx: &mut Context<Self>,
     ) {
         let charset = super::config::settings(cx).charset();
+        // What is put into a text is held whole, like a paste: a file read in
+        // parts (spec 3.2) is opened in a tab of its own instead.
+        let large = paths
+            .iter()
+            .find(|path| Stamp::of(path).is_some_and(|stamp| stamp.size > WHOLE));
+        if let Some(path) = large {
+            let name = crate::files::name_of(path);
+            self.notify(
+                format!("{name} is too large to be put into a text; open it"),
+                None,
+                cx,
+            );
+            return;
+        }
         let read = |path: &Path| match crate::files::disk::read(path, None, charset, false) {
             Ok(loaded) => Ok(loaded.decoded.text),
             Err(_) => Err(crate::files::name_of(path)),

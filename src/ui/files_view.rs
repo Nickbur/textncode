@@ -5,6 +5,7 @@ use super::command::{Cmd, Do, Run};
 use super::controls::{
     button, change_colour, change_letter, file_icon, folder_icon, hint, icon_button,
 };
+use super::motion::{FreshRows, fresh_row, key};
 use super::tabs::reveal_label;
 use super::theme::{hsla, palette, u};
 use super::{Workbench, config};
@@ -39,6 +40,8 @@ pub(super) struct TreeView {
     pub(super) done: Vec<super::tree_keys::Done>,
     /// What is done now undoes something, and is not kept for undoing.
     pub(super) undoing: bool,
+    /// The rows a folder that opened brought, which fade in.
+    pub(super) fresh: FreshRows,
     /// The tree had the keys when a question came, and gets them back.
     pub(super) keys_before: bool,
 }
@@ -53,6 +56,7 @@ impl TreeView {
             choosing: false,
             done: Vec::new(),
             undoing: false,
+            fresh: FreshRows::default(),
             keys_before: false,
         }
     }
@@ -386,6 +390,8 @@ impl Workbench {
         let folder = project.folder.clone();
         let rows = Rc::new(project.tree.rows());
         self.tree.choice.keep(&rows);
+        let keys = rows.iter().map(|row| key(&row.path));
+        self.take_rows(|this| Some(&this.tree.fresh), keys, cx);
         let has_keys = self.tree_has_keys(window);
         if let Some(path) = self.tree.reveal.take()
             && let Some(index) = rows.iter().position(|row| row.path == path)
@@ -430,7 +436,10 @@ impl Workbench {
             cx.processor(move |this, range: std::ops::Range<usize>, _, cx| {
                 rows[range]
                     .iter()
-                    .map(|row| this.tree_row(row, has_keys, cx))
+                    .map(|row| {
+                        let view = this.tree_row(row, has_keys, cx);
+                        fresh_row(view, key(&row.path), Some(&this.tree.fresh))
+                    })
                     .collect::<Vec<_>>()
             }),
         )

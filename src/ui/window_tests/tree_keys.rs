@@ -239,3 +239,21 @@ fn two_files_are_compared_with_what_is_typed() {
     assert_eq!(new, "b\nmore", "the unsaved text counts");
     assert!(dirty);
 }
+
+#[test]
+fn a_name_that_changed_only_its_letters_goes_back() {
+    let mut window = Window::plain("keys-recase", &[("map.md", "map")]);
+    let names = |window: &mut Window| {
+        let mut names: Vec<String> = std::fs::read_dir(&window.folder)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        names
+    };
+    let (old, new) = (window.path("map.md"), window.path("Map.md"));
+    window.update(|this, _, cx| this.rename_to(&old, &new, cx));
+    assert_eq!(names(&mut window), ["Map.md"]);
+    window.update(|this, _, cx| this.undo_files(cx));
+    assert_eq!(names(&mut window), ["map.md"]);
+}

@@ -49,11 +49,16 @@ pub fn scripts(text: &str) -> Vec<Script> {
 /// The way npm is told to run a script; `None` for a name a command line
 /// can't carry.
 pub fn command(name: &str) -> Option<String> {
-    let plain = |c: char| c.is_alphanumeric() || "-_.:/@+*".contains(c);
-    if name.chars().all(plain) && !name.is_empty() {
-        Some(format!("npm run {name}"))
-    } else if name.is_empty() || name.contains(['"', '\'', '%', '$', '`', '\\', '!', '\n']) {
+    // A terminal takes a control character for a key that was pressed, and
+    // PowerShell takes typographic quotes for plain ones.
+    // unslop-allow: these are the characters a name is refused for
+    let breaks = |c: char| c.is_control() || "\"'%$`\\!\u{201c}\u{201d}\u{201e}".contains(c);
+    // zsh expands `*`, and PowerShell reads a leading `@` as its own.
+    let plain = |c: char| c.is_alphanumeric() || "-_.:/@+".contains(c);
+    if name.is_empty() || name.contains(breaks) {
         None
+    } else if name.chars().all(plain) && !name.starts_with('@') {
+        Some(format!("npm run {name}"))
     } else {
         Some(format!("npm run \"{name}\""))
     }
@@ -192,5 +197,16 @@ mod tests {
         assert_eq!(command("a\" & calc"), None);
         assert_eq!(command("%PATH%"), None);
         assert_eq!(command(""), None);
+    }
+
+    #[test]
+    fn a_name_is_never_read_as_something_else() {
+        assert_eq!(command("test:*").unwrap(), "npm run \"test:*\"");
+        assert_eq!(command("@all").unwrap(), "npm run \"@all\"");
+        assert_eq!(command("lint@ci").unwrap(), "npm run lint@ci");
+        // unslop-allow: the quotes PowerShell would read as its own
+        for name in ["a\u{3}rm x", "a\rb", "a\u{201d}; calc; \u{201c}"] {
+            assert_eq!(command(name), None, "{name:?}");
+        }
     }
 }

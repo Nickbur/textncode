@@ -24,6 +24,20 @@ impl Window {
 }
 
 #[test]
+fn a_quit_past_the_menu_still_writes_everything_down() {
+    let mut window = Window::scenario("several");
+    window.choose("repository.tides");
+    window.click("git.message.tides");
+    window.type_in("Half a mess");
+    let data = window.app.update(|cx| {
+        crate::ui::receiving::write_down(cx);
+        config::shared(cx).read(cx).data.clone()
+    });
+    let folders = std::fs::read_to_string(crate::config::folders_path(&data));
+    assert!(folders.unwrap().contains("Half a mess"));
+}
+
+#[test]
 fn a_message_that_was_not_used_waits_for_the_next_run() {
     let mut window = Window::scenario("several");
     window.choose("repository.tides");

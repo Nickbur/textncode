@@ -178,6 +178,50 @@ fn two_folders_are_compared_in_a_tab() {
 }
 
 #[test]
+fn other_rules_and_compare_again_decide_every_file_anew() {
+    let mut window = Window::plain(
+        "compare-rules",
+        &[
+            ("harbor/tide.rs", "let tide = 4;\n"),
+            ("fork/tide.rs", "let tide = 5;\n"),
+        ],
+    );
+    let sides = window.sides();
+    // One size and one time: by size and date the two are the same.
+    let time = std::time::SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+    let put = |path: PathBuf, text: &str| {
+        std::fs::write(&path, text).unwrap();
+        let file = std::fs::File::options().write(true).open(&path).unwrap();
+        file.set_modified(time).unwrap();
+    };
+    put(sides[0].join("tide.rs"), "let tide = 4;\n");
+    put(sides[1].join("tide.rs"), "let tide = 5;\n");
+    window.compare(sides.clone());
+    if !window.folders(|tab| tab.quick) {
+        window.click("folders.quick");
+        window.compared();
+    }
+    let differs = |window: &mut Window| {
+        window
+            .shown_rows()
+            .contains(&("tide.rs".to_string(), State::Different))
+    };
+    assert!(!differs(&mut window), "the same by size and date");
+    window.click("folders.quick");
+    window.compared();
+    assert!(differs(&mut window), "what they hold differs");
+    // Changed in a way that leaves the size and the time as they were.
+    put(sides[0].join("tide.rs"), "let tide = 5;\n");
+    window.click("folders.again");
+    window.compared();
+    assert!(!differs(&mut window));
+    put(sides[0].join("tide.rs"), "let tide = 6;\n");
+    window.click("folders.again");
+    window.compared();
+    assert!(differs(&mut window));
+}
+
+#[test]
 fn a_double_click_compares_two_files_and_opens_one() {
     let mut window = Window::plain("compare-open", &SIDES);
     window.compare(window.sides());
@@ -245,6 +289,28 @@ fn files_are_copied_across_and_a_side_made_alike() {
         .read(|this| this.ask_alike(id, LEFT, RIGHT, true))
         .unwrap();
     assert!(question.text.contains("like the left already"));
+}
+
+#[test]
+fn a_name_that_differs_only_in_case_is_written_over_and_not_deleted() {
+    let mut window = Window::plain(
+        "compare-case",
+        &[("harbor/Readme.md", "new\n"), ("fork/README.md", "old\n")],
+    );
+    let sides = window.sides();
+    // A volume that tells the case apart has two files here: nothing to test.
+    if !sides[1].join("Readme.md").exists() {
+        return;
+    }
+    window.compare(sides.clone());
+    window.click("Right like left");
+    window.click("Make alike");
+    window.wait(500);
+    window.until_seen(|window| window.shown_rows().is_empty());
+    assert_eq!(
+        std::fs::read_to_string(sides[1].join("Readme.md")).unwrap(),
+        "new\n"
+    );
 }
 
 #[test]
@@ -389,6 +455,23 @@ fn two_files_are_edited_side_by_side_and_carried_across() {
     assert!(window.file("harbor/tide.rs").contains("// let Wind"));
     assert_eq!(window.file("fork/tide.rs"), TIDES[0].1);
     assert!(window.pair(|pair, _| !pair.is_dirty()));
+}
+
+#[test]
+fn what_was_typed_into_a_side_outlives_the_other_side() {
+    let mut window = Window::plain("compare-gone", &TIDES);
+    let sides = vec![window.path("harbor/tide.rs"), window.path("fork/tide.rs")];
+    window.act(Act::Compare(sides.clone()));
+    window.wait(500);
+    window.caret(1, 0);
+    window.type_in("// ");
+    window.wait(500);
+    // The right side had nothing unsaved, and its file is gone.
+    std::fs::remove_file(&sides[1]).unwrap();
+    let mut window = window.again();
+    assert_eq!(window.titles(), ["tide.rs"]);
+    assert!(window.text().starts_with("// let tide"));
+    assert!(window.read(|this| this.active_tab().unwrap().is_dirty()));
 }
 
 impl Window {
@@ -868,4 +951,82 @@ fn a_launch_waits_for_compared_pictures_as_well() {
     assert!(token.exists() && window.is_drawn("picture.before"));
     window.run(Cmd::CloseTab);
     assert!(!token.exists());
+}
+
+#[test]
+fn compared_files_stay_unwrapped_when_wrapping_is_turned_on() {
+    let long = format!("{}\nend\n", "tide ".repeat(400));
+    let files = [("a.txt", long.as_str()), ("b.txt", long.as_str())];
+    let mut window = Window::plain("compare-wrap", &files);
+    window.set(|settings| settings.word_wrap = false);
+    let sides = vec![window.path("a.txt"), window.path("b.txt")];
+    window.act(Act::Compare(sides));
+    window.wait(500);
+    window.set(|settings| settings.word_wrap = true);
+    window.wait(500);
+    let rows_apart = window.pair(|pair, cx| {
+        [LEFT, RIGHT].map(|side| {
+            let editor = pair.sides[side].editor.read(cx);
+            let top = |row| editor.row_bounds(row).unwrap().top();
+            (top(1) - top(0)) / editor.line_height().unwrap()
+        })
+    });
+    assert_eq!(rows_apart, [1., 1.]);
+}
+
+#[test]
+fn the_keys_go_through_the_rows_of_two_folders() {
+    let mut window = Window::plain("compare-keys", &SIDES);
+    window.compare(window.sides());
+    let paths = |window: &mut Window| {
+        window.folders(|tab| {
+            let rows = tab.rows();
+            let items = &tab.compared.items;
+            rows.iter()
+                .map(|row| items[row.item].path.clone())
+                .collect::<Vec<_>>()
+        })
+    };
+    let current = |window: &mut Window| {
+        let current = window.folders(|tab| tab.choice.current().map(Path::to_path_buf));
+        current.map(|path| path.to_string_lossy().into_owned())
+    };
+    let chosen = |window: &mut Window| window.folders(|tab| tab.choice.len());
+    let rows = paths(&mut window);
+    window.click("folders.row.src");
+    assert!(paths(&mut window).len() > rows.len(), "the folder opened");
+    window.keys("left");
+    assert_eq!(paths(&mut window), rows, "and closed with the key");
+    window.keys("right");
+    window.keys("right");
+    let opened = paths(&mut window);
+    let inside = opened
+        .iter()
+        .position(|path| path == "src")
+        .map(|at| opened[at + 1].clone());
+    assert_eq!(current(&mut window), inside, "into the folder");
+    window.keys("left");
+    assert_eq!(current(&mut window).as_deref(), Some("src"), "back to it");
+    window.keys("home");
+    let first = paths(&mut window)[0].clone();
+    assert_eq!(current(&mut window), Some(first));
+    window.keys("shift-down shift-down");
+    assert_eq!(chosen(&mut window), 3);
+    window.keys("ctrl-a");
+    assert_eq!(chosen(&mut window), paths(&mut window).len());
+    window.keys("escape");
+    assert_eq!(chosen(&mut window), 0);
+    window.keys("end");
+    let last = paths(&mut window).last().cloned();
+    assert_eq!(current(&mut window), last);
+    // src is still open.
+    window.click("folders.row.src/tide.rs");
+    window.keys("enter");
+    window.wait(500);
+    assert!(
+        window
+            .titles()
+            .iter()
+            .any(|title| title == "tide.rs - tide.rs")
+    );
 }

@@ -47,7 +47,7 @@ pub fn of_path(git: &Git, name: &str, is_folder: bool, skip: usize) -> Result<Ve
         args.push("--follow");
     }
     args.extend(["--", name]);
-    let text = git.read(&args)?;
+    let text = git.read_literal(&args)?;
     Ok(commits(&text)
         .skip(again)
         .map(|(commit, rest)| {
@@ -210,6 +210,16 @@ mod tests {
         assert_eq!(found[1].old_name.as_deref(), Some("src/a.txt"));
         assert_eq!(found[2].name, "src/a.txt");
         assert_eq!(of_path(&git, "src/berth.txt", false, 2).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn a_name_with_brackets_has_only_its_own_versions() {
+        let folder = Folder::repository("versions-brackets");
+        folder.commit("Own", &[("pages/[id].vue", "a\n")]);
+        folder.commit("Another file", &[("pages/d.vue", "b\n")]);
+        let repository = Git::discover(&folder.0).unwrap();
+        let found = of_path(&repository, "pages/[id].vue", false, 0).unwrap();
+        assert_eq!(told(&found), [("Own".to_string(), Some((1, 0)))]);
     }
 
     #[test]

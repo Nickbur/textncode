@@ -146,6 +146,8 @@ struct Shelf {
 pub struct Book {
     file: PathBuf,
     shelf: Arc<Mutex<Shelf>>,
+    /// The file there couldn't be read nor put aside, so nothing goes over it.
+    is_locked: bool,
 }
 
 pub fn now() -> i64 {
@@ -159,35 +161,50 @@ pub fn is_related(one: &Path, other: &Path) -> bool {
     one.starts_with(other) || other.starts_with(one)
 }
 
-fn read(file: &Path) -> Kept {
+fn is_old(note: &Note, now: i64) -> bool {
+    matches!(note.state, State::Closed { at } if at + TWO_WEEKS < now)
+}
+
+/// The notes of a file, and whether the file has to be left as it is.
+fn read(file: &Path) -> (Kept, bool) {
     let text = match std::fs::read_to_string(file) {
         Ok(text) => text,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Kept::default(),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return (Kept::default(), false),
         Err(e) => {
             log::warn!("the notes can't be read: {e}");
             String::new()
         }
     };
-    serde_json::from_str(&text).unwrap_or_else(|e| {
-        // Somebody wrote these; the next note must not write over them.
-        let aside = file.with_extension(format!("broken-{}.json", now()));
-        log::error!("the notes can't be read and are put aside: {e}");
-        if let Err(e) = std::fs::rename(file, aside) {
-            log::error!("nor can they be put aside: {e}");
+    match serde_json::from_str::<Kept>(&text) {
+        Ok(mut kept) => {
+            let now = now();
+            Arc::make_mut(&mut kept.notes).retain(|note| !is_old(note, now));
+            (kept, false)
         }
-        Kept::default()
-    })
+        Err(e) => {
+            // Somebody wrote these; the next note must not write over them.
+            let aside = file.with_extension(format!("broken-{}.json", now()));
+            log::error!("the notes can't be read and are put aside: {e}");
+            let moved = std::fs::rename(file, aside);
+            if let Err(e) = &moved {
+                log::error!("nor can they be put aside: {e}");
+            }
+            (Kept::default(), moved.is_err())
+        }
+    }
 }
 
 impl Book {
     pub fn open(file: PathBuf) -> Book {
+        let (kept, is_locked) = read(&file);
         let shelf = Shelf {
-            kept: read(&file),
+            kept,
             ..Shelf::default()
         };
         Book {
             file,
             shelf: Arc::new(Mutex::new(shelf)),
+            is_locked,
         }
     }
 
@@ -224,11 +241,13 @@ impl Book {
         if *shelf.kept.notes == *before {
             return result;
         }
-        let written = serde_json::to_vec_pretty(&shelf.kept)
-            .map_err(std::io::Error::from)
-            .and_then(|bytes| crate::session::put(&self.file, &bytes));
-        if let Err(e) = written {
-            log::error!("the notes can't be written: {e}");
+        if !self.is_locked {
+            let written = serde_json::to_vec_pretty(&shelf.kept)
+                .map_err(std::io::Error::from)
+                .and_then(|bytes| crate::session::put(&self.file, &bytes));
+            if let Err(e) = written {
+                log::error!("the notes can't be written: {e}");
+            }
         }
         Self::tell(&mut shelf);
         result
@@ -272,10 +291,8 @@ impl Book {
                 state: State::New,
                 answers: Vec::new(),
             };
-            let is_old =
-                |note: &Note| matches!(note.state, State::Closed { at } if at + TWO_WEEKS < now);
             let notes = Arc::make_mut(&mut kept.notes);
-            notes.retain(|note| !is_old(note));
+            notes.retain(|note| !is_old(note, now));
             notes.push(note);
             kept.last
         })
@@ -553,6 +570,38 @@ mod tests {
             .collect();
         assert_eq!(aside.len(), 1);
         assert_eq!(std::fs::read_to_string(aside[0].path()).unwrap(), half);
+    }
+
+    #[test]
+    fn closed_notes_are_gone_after_two_weeks_also_without_a_new_one() {
+        let folder = Folder::new("notes-expired");
+        let file = folder.0.join("notes.json");
+        let book = Book::open(file.clone());
+        let old = book.write(subject(&folder, "a.rs", 1), "x", None, now());
+        let new = book.write(subject(&folder, "a.rs", 1), "y", None, now());
+        book.close(old, now() - TWO_WEEKS - 10).unwrap();
+        book.close(new, now() - 10).unwrap();
+        let ids: Vec<u64> = Book::open(file)
+            .notes()
+            .iter()
+            .map(|note| note.id)
+            .collect();
+        assert_eq!(ids, [new]);
+    }
+
+    #[test]
+    fn notes_that_cannot_be_put_aside_are_not_written_over() {
+        let folder = Folder::new("notes-locked");
+        let file = folder.write("notes.json", "{");
+        // A folder in every place the file could go to.
+        let started = now();
+        for second in started..started + 30 {
+            std::fs::create_dir(file.with_extension(format!("broken-{second}.json"))).unwrap();
+        }
+        let book = Book::open(file.clone());
+        let id = book.write(subject(&folder, "a.rs", 1), "x", None, 1);
+        assert_eq!(book.notes()[0].id, id, "it is there for this run");
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "{");
     }
 
     #[test]

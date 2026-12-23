@@ -704,18 +704,23 @@ impl Workbench {
     /// The settings were changed in some window.
     pub(super) fn settings_changed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let settings = config::settings(cx).clone();
-        for tab in self.text_tabs() {
-            // Everything is wrapped again by this, and a file that is opened
-            // changes the settings, too.
-            let wraps = tab.wraps.replace(settings.word_wrap) != settings.word_wrap;
-            tab.editor.update(cx, |editor, cx| {
-                if wraps {
-                    editor.set_soft_wrap(settings.word_wrap, window, cx);
-                }
-                editor.set_show_whitespaces(settings.show_whitespace, window, cx);
-                editor.set_auto_close(settings.auto_close, window, cx);
-                editor.set_indent_guides(settings.indent_guides, window, cx);
-            });
+        for tab in self.tabs() {
+            // Two compared files stay line beside line, so they never wrap.
+            let is_beside = matches!(tab.content, Content::Pair(_));
+            for text in tab.texts() {
+                // Everything is wrapped again by this, and a file that is
+                // opened changes the settings, too.
+                let wraps =
+                    !is_beside && text.wraps.replace(settings.word_wrap) != settings.word_wrap;
+                text.editor.update(cx, |editor, cx| {
+                    if wraps {
+                        editor.set_soft_wrap(settings.word_wrap, window, cx);
+                    }
+                    editor.set_show_whitespaces(settings.show_whitespace, window, cx);
+                    editor.set_auto_close(settings.auto_close, window, cx);
+                    editor.set_indent_guides(settings.indent_guides, window, cx);
+                });
+            }
         }
         for huge in self.tabs().filter_map(super::tabs::Tab::huge_tab) {
             huge.editor.update(cx, |_, cx| cx.notify());

@@ -2,7 +2,7 @@
 //! the marks beside the line numbers, and taking over a part of the changes,
 //! for staging and reverting them one by one.
 
-use similar::{Algorithm, DiffOp, TextDiff};
+use similar::{Algorithm, DiffOp, DiffableStrRef, TextDiff};
 use std::ops::Range;
 use std::time::Duration;
 
@@ -23,7 +23,7 @@ pub enum Side {
     New,
 }
 
-fn compare<'a>(old: &'a str, new: &'a str) -> TextDiff<'a, 'a, str> {
+fn compare<'a, T: DiffableStrRef + ?Sized>(old: &'a T, new: &'a T) -> TextDiff<'a, 'a, T::Output> {
     TextDiff::configure()
         .algorithm(Algorithm::Patience)
         .timeout(PATIENCE)
@@ -84,6 +84,22 @@ pub fn patch(name: &str, old: Option<&str>, new: Option<&str>, context: usize) -
         .context_radius(context)
         .to_string();
     format!("{}{body}", head(name, old.is_some(), new.is_some()))
+}
+
+/// The same of the bytes of two files, as they are: the line endings and the
+/// encoding stay, so that `git apply` and `patch` find the lines in the files
+/// (spec 18.6).
+pub fn patch_bytes(name: &str, old: Option<&[u8]>, new: Option<&[u8]>, context: usize) -> Vec<u8> {
+    let mut out = head(name, old.is_some(), new.is_some()).into_bytes();
+    let diff = compare(old.unwrap_or_default(), new.unwrap_or_default());
+    let mut unified = diff.unified_diff();
+    unified.context_radius(context);
+    // Hunk by hunk: the writer of the whole diff goes through text and turns
+    // bytes of other encodings into U+FFFD.
+    for hunk in unified.iter_hunks() {
+        hunk.to_writer(&mut out).expect("a Vec takes every byte");
+    }
+    out
 }
 
 /// The lines a patch begins with.

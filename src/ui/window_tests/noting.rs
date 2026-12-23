@@ -413,3 +413,15 @@ fn versions_and_two_files_have_notes_too() {
     window.click("note.mark.4");
     assert!(window.is_drawn("note.card") && window.is_drawn("note.1"));
 }
+
+#[test]
+fn a_note_below_the_last_line_break_is_on_the_last_line() {
+    let mut window = repository("note-end");
+    window.open("sub/b.txt");
+    window.caret(10, 0);
+    window.write_note("Ten");
+    assert_eq!(window.note(1).quote(), ["nine"]);
+    assert!(window.is_drawn("note.mark.9"));
+    let place = window.read(|this| this.notes.places[&1].clone());
+    assert_eq!(place, crate::notes::place::Place::Same(8..9));
+}

@@ -7,6 +7,7 @@ use super::{Workbench, config};
 use crate::earlier::{Earlier, Shelf};
 use crate::text::encoding::{self, Format};
 use gpui_kit::{App, AppContext as _, Context, Window};
+use ignore::gitignore::Gitignore;
 use jiff::Timestamp;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -43,6 +44,19 @@ pub(super) fn number_of(id: &str) -> Option<u64> {
     id.strip_prefix(COPY)?.parse().ok()
 }
 
+/// Whether a `.gitignore` between `root` and the file leaves it out: a folder
+/// without a repository has its rules too.
+fn is_left_out(root: &Path, path: &Path) -> bool {
+    let folders = path.ancestors().skip(1);
+    folders
+        .take_while(|folder| folder.starts_with(root))
+        .any(|folder| {
+            let rules = Gitignore::new(folder.join(".gitignore")).0;
+            path.strip_prefix(folder)
+                .is_ok_and(|inside| rules.matched_path_or_any_parents(inside, false).is_ignore())
+        })
+}
+
 /// Whether the file belongs to a repository no window shows. What that one
 /// leaves out nobody has asked, so nothing of it is copied.
 fn is_in_a_repository(path: &Path) -> bool {
@@ -50,7 +64,7 @@ fn is_in_a_repository(path: &Path) -> bool {
     folders.any(|folder| folder.join(".git").exists())
 }
 
-fn now() -> i64 {
+pub(super) fn now() -> i64 {
     Timestamp::now().as_second()
 }
 
@@ -102,9 +116,11 @@ impl Workbench {
         }
         let before = encoding::encode(before, format).unwrap_or_default();
         let path = path.to_path_buf();
+        let folder = self.project.as_ref().map(|project| project.folder.clone());
         self.on_shelf(
             move |shelf| {
-                if is_in_a_repository(&path) {
+                let is_ignored = folder.is_some_and(|folder| is_left_out(&folder, &path));
+                if is_ignored || is_in_a_repository(&path) {
                     return false;
                 }
                 let had = shelf.put(&path, &before, now());
@@ -142,7 +158,7 @@ impl Workbench {
             .collect();
         for (id, path) in shown {
             let shelf = config::shelf(cx);
-            let reading = cx.background_spawn(async move { shelf.open().of(&path) });
+            let reading = cx.background_spawn(async move { shelf.open().of(&path, now()) });
             cx.spawn(async move |this, cx| {
                 let copies = reading.await;
                 let _ = this.update(cx, |this, cx| this.take_earlier(id, copies, cx));

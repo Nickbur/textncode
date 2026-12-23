@@ -3,6 +3,7 @@
 //! text that was not asked for.
 
 use super::controls::{key_caps, lit, match_style, steady_scrollbar};
+use super::motion::{From, appear};
 use super::theme::{POPOVER, hsla, mono, palette, u};
 use super::{Workbench, config};
 use crate::text::language::Language;
@@ -267,10 +268,18 @@ impl Workbench {
                         view.child(steady_scrollbar("words-bar", &menu.scroll))
                     }),
             );
-        let (corner, at) = if is_below {
-            (Anchor::TopLeft, point(place.left(), place.bottom()))
+        let (corner, at, from) = if is_below {
+            (
+                Anchor::TopLeft,
+                point(place.left(), place.bottom()),
+                From::Above,
+            )
         } else {
-            (Anchor::BottomLeft, point(place.left(), place.top()))
+            (
+                Anchor::BottomLeft,
+                point(place.left(), place.top()),
+                From::Below,
+            )
         };
         Some(
             deferred(
@@ -278,7 +287,7 @@ impl Workbench {
                     .anchor(corner)
                     .position(at)
                     .snap_to_window()
-                    .child(panel),
+                    .child(appear(panel, "words-appear", from)),
             )
             .with_priority(1),
         )

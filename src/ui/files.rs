@@ -315,12 +315,23 @@ impl Workbench {
         cx.spawn_in(window, async move |this, cx| {
             if let Some(path) = asking.await {
                 let _ = this.update_in(cx, |this, window, cx| {
+                    let there = disk::Stamp::of(&path);
                     this.name_tab(id, path, cx);
                     // What stands there is written over: the dialog of the
                     // system has asked about that.
                     if let Some(text) = this.tab_mut(id).and_then(|tab| tab.text_tab_mut()) {
                         text.stamp = None;
                         text.trouble = None;
+                    }
+                    // A large text is still read from its old file, which has
+                    // to be as it was; only a change of that file is behind.
+                    if let Some(huge) = this.huge_tab_mut(id) {
+                        if let Some(there) = there {
+                            huge.stamp = there;
+                        }
+                        if huge.trouble == Some(Trouble::ChangedOnDisk) {
+                            huge.trouble = None;
+                        }
                     }
                     this.save_tab(id, window, cx);
                 });

@@ -6,6 +6,7 @@ use super::act::Act;
 use super::controls::{button, field, hint, inactive, main_button, text_button, tick};
 use super::files::{Saving, judge_name};
 use super::history_filter::{Narrow, days_of};
+use super::motion::{From, appear};
 use super::theme::{POPOVER, hsla, mono, palette, u};
 use crate::git::{self, GitError};
 use gpui_kit::component::input::{InputEvent, InputState};
@@ -526,7 +527,7 @@ impl Workbench {
                         this.accept(window, cx);
                     }
                 }))
-                .child(panel),
+                .child(appear(panel, "dialog-appear", From::Here)),
         ))
     }
 

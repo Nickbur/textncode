@@ -18,7 +18,6 @@ macro_rules! icons {
 
 // Drawn on the 16 grid with lines of 1.5 and round ends.
 icons![
-    "about",
     "branch",
     "check",
     "chevron-down",
@@ -56,6 +55,8 @@ icons![
     "reflog",
     "refresh",
     "repository",
+    "ring",
+    "ring-arc",
     "scripts",
     "search",
     "settings",

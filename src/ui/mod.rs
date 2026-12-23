@@ -34,9 +34,11 @@ mod huge_editor;
 mod huge_find;
 mod huge_tab;
 mod huge_view;
+mod list_keys;
 mod menus;
 mod merge;
 mod minimap;
+mod motion;
 mod moves;
 mod note_marks;
 mod note_places;
@@ -98,6 +100,8 @@ use std::path::PathBuf;
 use std::rc::Rc;
 use std::time::Duration;
 use theme::{hsla, palette, u};
+
+pub use motion::follow_system as follow_system_motion;
 
 pub const MIN_SIDEBAR: f32 = 200.;
 pub const MAX_SIDEBAR: f32 = 480.;
@@ -211,6 +215,23 @@ pub(crate) struct Workbench {
     notice_ids: u64,
     /// A git command that takes a while: "Fetching".
     pub(crate) working: Option<working::Working>,
+    /// The repositories git talks to a server for.
+    remote_work: working::Waits,
+    /// The lists of the Git section have the keys.
+    repositories_keys: FocusHandle,
+    changes_keys: FocusHandle,
+    /// The tabs opened just now, which grow into their place.
+    tab_fresh: motion::FreshRows,
+    /// How wide each tab was drawn, for the place it leaves when it closes.
+    tab_widths: Rc<std::cell::RefCell<std::collections::HashMap<u64, Pixels>>>,
+    /// Names the motions of the window: a closed tab, the sidebar.
+    motions: u64,
+    /// Whether the sidebar was shown when the window was drawn last, and how
+    /// it changed just now: shown, or hidden while it still shrinks.
+    sidebar_drawn: Option<bool>,
+    sidebar_turn: Option<(bool, u64)>,
+    /// The repositories whose status is read again.
+    reading: working::Waits,
     /// A save of the session that waits for the typing to pause.
     settling: bool,
     last_fetch: std::time::Instant,
@@ -309,6 +330,15 @@ impl Workbench {
             notices: Vec::new(),
             notice_ids: 0,
             working: None,
+            remote_work: working::Waits::default(),
+            repositories_keys: cx.focus_handle(),
+            changes_keys: cx.focus_handle(),
+            tab_fresh: motion::FreshRows::default(),
+            tab_widths: Rc::default(),
+            motions: 0,
+            sidebar_drawn: None,
+            sidebar_turn: None,
+            reading: working::Waits::default(),
             settling: false,
             last_fetch: std::time::Instant::now(),
             watch: None,
@@ -565,13 +595,15 @@ impl Render for Workbench {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = palette(cx);
         self.name_window(window, cx);
+        let turn = self.turn_sidebar(cx);
+        let closing = turn.is_some_and(|(shown, _)| !shown);
         let body = div()
             .flex_1()
             .min_h_0()
             .flex()
             .child(self.rail(cx))
-            .when(self.sidebar, |row| {
-                row.child(self.sidebar_view(window, cx))
+            .when(self.sidebar || closing, |row| {
+                row.child(self.moving_sidebar(turn, window, cx))
                     .child(self.sidebar_edge(cx))
             })
             .child(self.main_view(window, cx));

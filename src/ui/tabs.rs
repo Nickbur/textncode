@@ -13,6 +13,7 @@ use super::diff_tab::DiffTab;
 use super::history::{HistoryTab, ReflogTab};
 use super::huge_tab::{HugeTab, Packed, Place};
 use super::merge::MergeTab;
+use super::motion::{APPEAR, grow};
 use super::preview::{self, PreviewTab};
 use super::text_tab::{Contents, TextTab};
 use super::theme::{hsla, palette, u};
@@ -240,6 +241,17 @@ pub(crate) struct Group {
     pub tabs: Vec<Tab>,
     pub active: usize,
     pub scroll: ScrollHandle,
+    /// Tabs closed just now, which give their place up over a short time.
+    pub(super) gone: Vec<Gone>,
+}
+
+/// The place of a tab that was closed, while it shrinks away.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Gone {
+    /// The tab it stood after; `None` at the start.
+    after: Option<u64>,
+    width: Pixels,
+    number: u64,
 }
 
 /// A place in a file to go to once it is open.
@@ -960,10 +972,27 @@ impl Workbench {
     }
 
     pub(super) fn close_now(&mut self, ids: &[u64], window: &mut Window, cx: &mut Context<Self>) {
+        let moves = !cx.reduce_motion();
         for id in ids {
             let Some((group, index)) = self.place(|tab| tab.id == *id) else {
                 continue;
             };
+            let width = self.tab_widths.borrow_mut().remove(id);
+            let number = self.next_motion();
+            let held = &mut self.groups[group];
+            if let Some(width) = width.filter(|_| moves) {
+                let after = index.checked_sub(1).map(|before| held.tabs[before].id);
+                // A tab closed with this one keeps its place for those after it.
+                for gone in held.gone.iter_mut().filter(|gone| gone.after == Some(*id)) {
+                    gone.after = after;
+                }
+                held.gone.push(Gone {
+                    after,
+                    width,
+                    number,
+                });
+                self.forget_gone(number, cx);
+            }
             let held = &mut self.groups[group];
             let tab = held.tabs.remove(index);
             self.waiters.remove(id);
@@ -982,6 +1011,25 @@ impl Workbench {
         self.active_changed(window, cx);
         self.settle(window, cx);
         cx.notify();
+    }
+
+    pub(super) fn next_motion(&mut self) -> u64 {
+        self.motions += 1;
+        self.motions
+    }
+
+    /// The place of a closed tab is free once it has shrunk away.
+    fn forget_gone(&self, number: u64, cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(APPEAR).await;
+            let _ = this.update(cx, |this, cx| {
+                for group in &mut this.groups {
+                    group.gone.retain(|gone| gone.number != number);
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     pub(super) fn close_others(&mut self, id: u64, window: &mut Window, cx: &mut Context<Self>) {
@@ -1028,6 +1076,8 @@ impl Workbench {
             .flex()
             .when(self.stacked, Styled::flex_col)
             .child(measure);
+        let ids: Vec<u64> = self.tabs().map(|tab| tab.id).collect();
+        self.take_rows(|this| Some(&this.tab_fresh), ids, cx);
         if self.groups.len() == 1 {
             return area.child(self.group_view(0, window, cx));
         }
@@ -1142,6 +1192,18 @@ impl Workbench {
             .border_color(hsla(p.line))
             .child(
                 div()
+                    .on_children_prepainted({
+                        let order: Vec<Option<u64>> = self.strip_order(group);
+                        let widths = self.tab_widths.clone();
+                        move |places, _, _| {
+                            let mut widths = widths.borrow_mut();
+                            for (id, place) in order.iter().zip(places) {
+                                if let Some(id) = id {
+                                    widths.insert(*id, place.size.width);
+                                }
+                            }
+                        }
+                    })
                     .id(("strip", group))
                     .flex_1()
                     .min_w_0()
@@ -1153,12 +1215,7 @@ impl Workbench {
                             strip.overflow_x_scroll().track_scroll(&held.scroll)
                         }
                     })
-                    .children(
-                        held.tabs
-                            .iter()
-                            .enumerate()
-                            .map(|(index, tab)| self.tab_view(group, index, tab, label, cx)),
-                    )
+                    .children(self.strip_tabs(group, label, window, cx))
                     .child(free),
             )
             .when(group == self.group, |row| {
@@ -1175,6 +1232,71 @@ impl Workbench {
                         }),
                 )
             })
+    }
+
+    /// The tabs of a group, and the places of those closed just now, which
+    /// shrink away. A tab opened just now grows into its place.
+    fn strip_tabs(
+        &self,
+        group: usize,
+        label: f32,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> Vec<AnyElement> {
+        let held = &self.groups[group];
+        let p = palette(cx);
+        let line = hsla(p.line);
+        let gone_after = |after: Option<u64>| {
+            held.gone
+                .iter()
+                .filter(move |gone| gone.after == after)
+                .map(move |gone| {
+                    let (width, number) = (gone.width, gone.number);
+                    div()
+                        .h(u(TAB))
+                        .flex_none()
+                        .border_r_1()
+                        .border_color(line)
+                        .with_animation(("gone", number as usize), grow(), move |place, done| {
+                            place.w(width * (1. - done)).opacity(1. - done)
+                        })
+                        .into_any_element()
+                })
+        };
+        let mut views: Vec<AnyElement> = gone_after(None).collect();
+        for (index, tab) in held.tabs.iter().enumerate() {
+            let view = self.tab_view(group, index, tab, label, cx);
+            let widest = u(label + 110.).to_pixels(window.rem_size());
+            let view = match self.tab_fresh.borrow().of(&tab.id) {
+                Some(number) => view
+                    .overflow_hidden()
+                    .with_animation(("fresh-tab", number as usize), grow(), move |view, done| {
+                        view.max_w(widest * done).opacity(done)
+                    })
+                    .into_any_element(),
+                None => view.into_any_element(),
+            };
+            views.push(view);
+            views.extend(gone_after(Some(tab.id)));
+        }
+        views
+    }
+
+    /// Which tab each child of a strip is, in the order of [`Self::strip_tabs`].
+    fn strip_order(&self, group: usize) -> Vec<Option<u64>> {
+        let held = &self.groups[group];
+        let gone = |after: Option<u64>| {
+            held.gone
+                .iter()
+                .filter(move |gone| gone.after == after)
+                .map(|_| None)
+        };
+        let mut order: Vec<Option<u64>> = gone(None).collect();
+        for tab in &held.tabs {
+            order.push(Some(tab.id));
+            order.extend(gone(Some(tab.id)));
+        }
+        order
     }
 
     /// How wide the name on a tab may be: less when there are many.

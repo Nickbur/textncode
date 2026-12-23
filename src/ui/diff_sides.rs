@@ -365,6 +365,39 @@ impl Hidden {
     }
 }
 
+/// A side as its file has it, for taking single lines of it over.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(super) enum Raw {
+    /// There is no such file.
+    #[default]
+    Missing,
+    /// The bytes are those of the text that is shown.
+    Same,
+    /// Another encoding, or bytes that mean nothing in it.
+    Other(Arc<Vec<u8>>),
+}
+
+impl Raw {
+    fn of(side: &Side) -> Raw {
+        match side {
+            Side::Nothing => Raw::Missing,
+            Side::Bytes(bytes) if std::str::from_utf8(bytes).is_err() => {
+                Raw::Other(Arc::new(bytes.clone()))
+            }
+            _ => Raw::Same,
+        }
+    }
+
+    /// The bytes of a side that is shown as `text`; `None` without a file.
+    pub fn bytes<'a>(&'a self, text: &'a str) -> Option<&'a [u8]> {
+        match self {
+            Raw::Missing => None,
+            Raw::Same => Some(text.as_bytes()),
+            Raw::Other(bytes) => Some(bytes),
+        }
+    }
+}
+
 /// What a comparison has found.
 #[derive(Default)]
 pub(super) struct Found {
@@ -375,6 +408,7 @@ pub(super) struct Found {
     /// Both texts, for staging parts of them; empty for large files.
     pub old: Arc<String>,
     pub new: Arc<String>,
+    pub raw: [Raw; 2],
     /// How they stand beside each other; large files have none.
     pub map: Option<Arc<DiffMap>>,
     pub is_binary: bool,
@@ -466,13 +500,17 @@ fn compare_texts(
             Some(Found::default())
         });
     }
+    let raw = [Raw::of(&sides.old), Raw::of(&sides.new)];
     let (old, new) = (sides.old.text(), sides.new.text());
     let new = match (&old, new) {
         (Some(old), Some(new)) => Some(aligned(old, new)),
         (_, new) => new,
     };
     if !ways.overlook.is_nothing() {
-        return Some(compare_leaving_out(name, old, new, ways));
+        return Some(Found {
+            raw,
+            ..compare_leaving_out(name, old, new, ways)
+        });
     }
     let changes = diff::changes(
         old.as_deref().unwrap_or_default(),
@@ -497,6 +535,7 @@ fn compare_texts(
         changes,
         old,
         new,
+        raw,
         map: Some(Arc::new(map)),
         ..Found::default()
     })

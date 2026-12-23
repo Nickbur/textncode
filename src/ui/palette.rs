@@ -7,6 +7,7 @@ use super::command::{self, Cmd};
 use super::controls::{change_letter, drawing, field, file_icon, key_caps, lit, steady_scrollbar};
 use super::history_filter::Narrow;
 use super::huge_tab::Place;
+use super::motion::{From, appear};
 use super::tabs::Target;
 use super::theme::{POPOVER, hsla, palette, tabular_numbers, u};
 use super::{Workbench, config, editing};
@@ -1092,7 +1093,11 @@ impl Workbench {
                     MouseButton::Left,
                     cx.listener(|this, _, window, cx| this.close_palette(window, cx)),
                 )
-                .child(panel.on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())),
+                .child(appear(
+                    panel.on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation()),
+                    "palette-appear",
+                    From::Above,
+                )),
         ))
     }
 
