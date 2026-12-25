@@ -710,7 +710,7 @@ mod tests {
         let folder = Folder::new("notes-heard");
         let book = Book::open(folder.0.join("notes.json"));
         let mut cx = std::task::Context::from_waker(Waker::noop());
-        let mut next = Box::pin(book.changed(0));
+        let mut next = std::pin::pin!(book.changed(0));
         assert!(next.as_mut().poll(&mut cx).is_pending());
         let id = book.write(subject(&folder, "a.rs", 1), "Why?", None, 1);
         assert_eq!(next.as_mut().poll(&mut cx), Poll::Ready(1));
